@@ -114,4 +114,5 @@ it('turns the judge preset and the factory route on in the factory\'s example pr
   expect(example).toMatch(/^    guardModule: <absolute path of lib\/dist\/judgeGuard\.js /m)
   expect(example).toMatch(/^    maskModule: <absolute path of lib\/dist\/decisionMask\.js /m)
   expect(example).toMatch(/^    recordsModule: <absolute path of lib\/dist\/jobLog\.js /m)
+  expect(example).toMatch(/^    tierModule: <absolute path of lib\/dist\/gateTier\.js /m)
 })

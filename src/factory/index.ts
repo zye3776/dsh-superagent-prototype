@@ -31,6 +31,7 @@ import { JobRecorder } from './records.ts'
 import { ReviewPage, ReviewRoute } from './review.ts'
 import { FactoryRepoSave, GlabProgram, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from './save.ts'
 import { ExecFileRunner, OrcaLauncher, ReviewTalks } from './talk.ts'
+import { FactoryTierModule } from './tier.ts'
 import { SharedTokenFile } from './token.ts'
 import { TrendWriter } from './trends.ts'
 import { ModelJudge } from './verdict.ts'
@@ -49,6 +50,8 @@ export const Config = s.object({
     .description('The factory\'s built judge guard file, lib/dist/judgeGuard.js in the factory\'s folder. Absolute path, no default; every tool call of a judge Session is checked with it, and without it no judge Session is opened and the route answers 503.'),
   recordsModule: s.string().pattern(/^\//)
     .description('The factory\'s built job log file, lib/dist/jobLog.js in the factory\'s folder. Absolute path, no default; every job log line and every comment of the review page is masked with it before it is written, and the review page reads the records and the decision guideline\'s versions with it. A review talk\'s files are masked with it too, and its tool server is lib/dist/proposeServer.js next to it. Without it no job log line or comment is written and the review page answers 503.'),
+  tierModule: s.string().pattern(/^\//)
+    .description('The factory\'s built tier sorter file, lib/dist/gateTier.js in the factory\'s folder. Absolute path, no default; every action a worker asks about first (POST /ask) is sorted with it into the checking tier the factory\'s gate would give the real call. Without it an ask has no gate tier and the judge\'s grade sets its tier; it is never a reason to refuse.'),
   approvalSeconds: s.number().min(PendingApprovals.MIN_SECONDS).max(PendingApprovals.MAX_SECONDS).step(1).default(PendingApprovals.DEFAULT_SECONDS)
     .description('How long an approval a worker asked for before acting (POST /ask) is held for the factory\'s hook to claim (POST /claim), in seconds. Held in memory only; a restart drops them.'),
   review: s.object({
@@ -88,7 +91,8 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   const tokens = new SharedTokenFile(config.tokenFile ?? SharedTokenFile.DEFAULT_PATH)
   // The judge's helpers are Claude Code and Codex processes its ask_helper tool starts (helpers.ts), not DSH agents, so no global guard is needed for them.
   const route = new AssessRoute(config.projects ?? [], tokens, new ModelJudge(judges), undefined,
-    new DecisionWriter(new FactoryMaskModule(config.maskModule)), new PendingApprovals(config.approvalSeconds ?? PendingApprovals.DEFAULT_SECONDS), job)
+    new DecisionWriter(new FactoryMaskModule(config.maskModule)), new PendingApprovals(config.approvalSeconds ?? PendingApprovals.DEFAULT_SECONDS),
+    new FactoryTierModule(config.tierModule, text => ctx.logger.warn(text)), job)
   ctx.effect(() => route.register(ctx), 'factory: assess, ask and claim routes')
   ctx.logger.info('dsh-superagent-factory serves POST %s, %s and %s for %d project(s)', AssessRoute.PATH, AssessRoute.ASK_PATH, AssessRoute.CLAIM_PATH, route.projectCount)
   // A review talk's folder is outside every repository; its propose server is the factory's `lib/dist/proposeServer.js`, next to the job log file.
@@ -127,6 +131,7 @@ export {
   type ReviewTalksOptions, type StepWords,
   type TalkServer, type TalkStart, type TalkState,
 } from './talk.ts'
+export { FactoryTierModule, type GateTierOfAsk, type TierSortFields, type TierSource } from './tier.ts'
 export { SharedTokenFile } from './token.ts'
 export { TokenTally, type TalliedEvent } from './usage.ts'
 export { JudgeAnswer, JudgeQuestion, ModelJudge, UnusableAnswer } from './verdict.ts'

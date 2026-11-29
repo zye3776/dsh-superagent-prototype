@@ -16,8 +16,14 @@
  * time (`approvals.ts`) under the factory's own `request_key` of that exact call. A worker holds no shared token, so `/ask` asks for none and sends
  * none back. Instead it sends its session's ask key (`AskKey` in `token.ts`), which only a holder of the token can make for that `session_id`: an ask
  * without the right key for the body's `session_id` is refused with 401 before any judge is asked, so no caller can put questions into another
- * session's judge thread. A decision that is not an approve leaves an approval held earlier for the same call as it is: only that session's own newer
+ * session's judge thread. A worker cannot set its ask's tier either: the route sorts every ask itself, on the raw call, with the factory's own tier
+ * sorter (`tier.ts`, the plugin's `tierModule` setting), the working folder the ask names (`cwd`, an absolute path) and the session's temp folder
+ * (`scratchpad_dir`, outside the project), so the ask is judged and recorded at the tier the factory's gate would give the real call. A tier a
+ * worker writes into its ask is not read. A decision that is not an approve leaves an approval held earlier for the same call as it is: only that session's own newer
  * approve replaces it.
+ * A decision `/assess` writes for a request drops the approval held for that request's `request_key` (same session and project): the real call
+ * has now been decided, so the same call sent again is judged again and not allowed on the older approval. An ask that was still with the judge
+ * when `/assess` decided holds nothing when its approve comes back. Only `/assess` does this, never an ask, and never a refused request.
  * `POST /claim` is for the factory's hook (shared token, as `/assess`): when the same call reaches the hook, it posts the call's key and gets the held
  * approval's `decision_id`, once, with no model call. With nothing to claim the hook posts to `/assess` as before.
  */
@@ -25,10 +31,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { PendingApprovals, type ApprovalClaim } from './approvals.ts'
 import { AssessRefusal, DecisionWriter, TierChoice, type Decision, type DecisionLine, type Tier } from './decisions.ts'
 import type { JobAnswer } from './job.ts'
+import { FactoryTierModule, type TierSource } from './tier.ts'
 import { AskKey, SharedTokenFile } from './token.ts'
 
 export { AssessRefusal, DecisionsFile, TierChoice, type Decision, type DecisionLine, type DecisionRead, type Tier } from './decisions.ts'
@@ -76,8 +83,8 @@ export class TempFactsShape {
  * worker session that asks, which gets a judge Session of its own. `temp` holds the request's temp-folder facts for the judge: left out by a caller
  * that sends none, `null` when the hook could not work them out. `context` is background a worker gave with an ask: its own claim, never evidence.
  * `tier` is the checking tier the factory's gate sorted the request into by plain code (1 project direction, 2 third-party tools, 3 low risk), and
- * `tier_rule` the name of its rule: both `null` when the gate left the request unsorted, and left out by a caller that sends none. An `/ask` never
- * carries them: a worker cannot set its own tier.
+ * `tier_rule` the name of its rule: both `null` when the gate left the request unsorted, and left out by a caller that sends none. A worker cannot
+ * set them: the route sorts each `/ask` itself (`AssessRoute.ask`) and reads no tier from the ask's body.
  */
 export interface AssessRequest {
   request_id: string; project: string; session_id: string; temp?: TempFacts | null; context?: string; tier?: Tier | null; tier_rule?: string | null
@@ -86,10 +93,17 @@ export interface AssessRequest {
 /**
  * What a worker posts to `/ask` before it acts: the call it is about to make (`session_id`, `tool_name` and `tool_input`, exactly as its tool call
  * will carry them), `description` (what the action is and why) and, when it has some, `context` (background the judge would not see otherwise).
+ * `cwd` is the folder the action will run in: an absolute path; left out, the project counts as that folder. It need not lie inside the project:
+ * a git worktree of the project is in another folder, and the factory counts it as the project.
+ * `scratchpad_dir` is the worker session's own temp folder: an absolute path apart from the project (not it, not inside it, not around it); left out
+ * or `null` when the session has none. The route reads both only to sort the ask into its checking tier.
  */
-export interface AskRequest { project: string; session_id: string; tool_name: string; tool_input: unknown; description: string; context?: string }
+export interface AskRequest {
+  project: string; session_id: string; tool_name: string; tool_input: unknown; description: string; context?: string
+  cwd?: string; scratchpad_dir?: string | null
+}
 /** What the factory's hook posts to `/claim`: its own `request_id`, and what identifies the request an approval may be held for. */
-export interface ClaimRequest extends ApprovalClaim { request_id: string }
+export interface ClaimRequest extends ApprovalClaim { request_id: string; cwd?: string; tier?: Tier | null }
 
 /** A decision without `seconds`, which the route measures. */
 export type Verdict = Omit<Decision, 'seconds'>
@@ -144,7 +158,8 @@ export class AssessRoute {
   private readonly projects: ReadonlySet<string>
   constructor(projects: readonly string[], private readonly tokens: TokenSource = new SharedTokenFile(), private readonly judge: Judge = new StubJudge(),
     private readonly now: () => Date = () => new Date(), private readonly writer: DecisionWriter = new DecisionWriter(),
-    private readonly approvals: PendingApprovals = new PendingApprovals(undefined, () => now().getTime()), private readonly log?: AnswerLog) {
+    private readonly approvals: PendingApprovals = new PendingApprovals(undefined, () => now().getTime()),
+    private readonly tiers: TierSource = new FactoryTierModule(), private readonly log?: AnswerLog) {
     const relative = projects.filter(project => !isAbsolute(project))
     if (relative.length) throw new Error(`dsh-superagent-factory projects must be absolute paths: ${relative.join(', ')}`)
     // Normalised, so an entry written with a trailing slash or `..` still matches the absolute path a caller sends.
@@ -167,9 +182,20 @@ export class AssessRoute {
     return () => { for (const remove of removers) remove() }
   }
 
-  /** Answers one `/assess` request: 200 with the decision line and the shared token in its header, or the status of the refusal with `{ error }`. */
+  /**
+   * Answers one `/assess` request: 200 with the decision line and the shared token in its header, or the status of the refusal with `{ error }`.
+   * Once the decision is written, whatever it is, the approval held for the request's `request_key` is dropped (`PendingApprovals.settle`): this is
+   * the decision on the real call. A refused request wrote no decision and drops nothing, and so does a body without a text `request_key`.
+   * It is done here and not in `assess()`, which `/ask` runs too: an ask never cancels an approval.
+   */
   handle(req: IncomingMessage, res: ServerResponse, port: number): Promise<void> {
-    return this.answer(req, res, port, true, async body => this.assess(AssessRoute.requestOf(body)))
+    return this.answer(req, res, port, true, async body => {
+      const request = AssessRoute.requestOf(body)
+      const line = await this.assess(request)
+      const key = request.request_key
+      if (typeof key === 'string' && key !== '') this.approvals.settle({ request_key: key, session_id: request.session_id, project: request.project })
+      return line
+    })
   }
 
   /**
@@ -262,26 +288,38 @@ export class AssessRoute {
    * `{ decision, pending_until }`, where `decision` is the decision line as written and `pending_until` the moment the held approval expires
    * (ISO-8601, UTC), or `null` when the judge did not approve: then nothing new is held, and an approve held earlier for the same call stays
    * claimable until it expires (a weak ask cannot cancel it; a newer approve of the same call replaces it).
+   * `pending_until` is also `null` for an approve when `/assess` decided the same call while this ask was with the judge: the real call is
+   * already over, so nothing is held for it. The ask notes where the settlements stood before the judge is asked (`mark`) to tell.
    * The key is computed first, on the raw values, with the factory's own key function: the hook computes the same key for the real call. Then the
    * fields are masked with the factory's mask, as the hook masks a request, so the judge sees no secret and not who the owner is. Without the key
    * function or the mask the ask is refused with 503 before any judge is asked. The judged request has the shape of an `/assess` request, with a new
    * `request_id`, the worker's `description` as `reason`, and `context` when given. It carries no `temp`: a worker cannot state those facts itself,
    * and the hook claims no approval for a request the temp-folder rule is about.
+   * The ask is also sorted into its checking tier here, before masking, on the raw tool input, the ask's `cwd` (the project when it names none) and
+   * its `scratchpad_dir`, with the factory's own tier sorter (`tier.ts`): the same call the factory's hook makes for the real call. The judged
+   * request then carries that `tier` and `tier_rule`, so the decision is recorded at the gate's tier (`tier_set_by: 'gate'`) unless the judge
+   * raises it. An ask the sorter leaves unsorted, or one that cannot be sorted (no tier module, or one that fails), carries none: the judge's
+   * grade sets its tier. A tier problem never refuses the ask.
    */
   async ask(ask: AskRequest): Promise<string> {
     if (!this.projects.has(ask.project)) throw new AssessRefusal(403, 'The project is not listed in the factory configuration')
     const key = await this.writer.requestKey(ask.session_id, ask.tool_name, ask.tool_input)
+    const cwd = resolve(ask.cwd ?? ask.project)
+    const gate = await this.tiers.sort({ tool_name: ask.tool_name, tool_input: ask.tool_input, cwd, scratchpad_dir: ask.scratchpad_dir ?? null })
     const masked = await this.writer.maskRequest(ask.project, { session_id: ask.session_id, tool_name: ask.tool_name, tool_input: ask.tool_input,
       reason: ask.description, ...(ask.context === undefined ? {} : { context: ask.context }) })
     const { session_id: session, context } = masked
     // The masked session id names the judge Session, as it does for `/assess`, where the hook's masked record brings it.
     if (typeof session !== 'string' || session === '') throw new AssessRefusal(503, 'The request could not be masked, so it is not judged')
     if (ask.context !== undefined && typeof context !== 'string') throw new AssessRefusal(503, 'The request could not be masked, so it is not judged')
+    const since = this.approvals.mark()
     const line = await this.assess({ request_id: randomUUID(), request_key: key, project: ask.project, session_id: session, tool_name: masked.tool_name,
-      tool_input: masked.tool_input, reason: masked.reason, ...(typeof context === 'string' ? { context } : {}) })
+      tool_input: masked.tool_input, reason: masked.reason, ...(typeof context === 'string' ? { context } : {}),
+      ...(gate === null ? {} : { tier: gate.tier, tier_rule: gate.tier_rule }) })
     const decision = JSON.parse(line) as DecisionLine
     const until = decision.decision === 'approve'
-      ? this.approvals.hold({ request_key: key, session_id: session, project: ask.project, decision_id: decision.decision_id }).toISOString()
+      ? this.approvals.hold({ request_key: key, session_id: session, project: ask.project, decision_id: decision.decision_id, cwd,
+        tier: gate?.tier ?? null }, since)?.toISOString() ?? null
       : null
     // The line is put in as written, so the reply holds exactly what the decisions file holds.
     return `{"decision":${line},"pending_until":${JSON.stringify(until)}}`
@@ -294,13 +332,16 @@ export class AssessRoute {
    */
   claim(claim: ClaimRequest): string {
     if (!this.projects.has(claim.project)) throw new AssessRefusal(403, 'The project is not listed in the factory configuration')
-    const id = this.approvals.claim(claim) ?? null
+    const id = this.approvals.claim({ ...claim, ...(claim.cwd === undefined ? {} : { cwd: resolve(claim.cwd) }) }) ?? null
     return JSON.stringify({ claimed: id !== null, request_id: claim.request_id, decision_id: id, project: claim.project })
   }
 
   /**
    * Checks a parsed `/ask` body and returns only its known fields. Refuses with 400 a body that is not an object, one without `project`, `session_id`,
-   * `tool_name`, `tool_input` or `description`, and one whose `context` is present but not text.
+   * `tool_name`, `tool_input` or `description`, and one whose `context` is present but not text. Refuses too a `cwd` that is present but not an
+   * absolute path (it may lie outside the project, as a git worktree of it does), and a `scratchpad_dir` that is present but neither `null` nor an absolute path apart from the
+   * project: a temp folder that is the project, lies inside it or holds it would let a delete in the project pass as a write to the temp folder.
+   * Any other field is dropped, a `tier` or `tier_rule` among them: a worker cannot set its own tier.
    */
   static askOf(body: unknown): AskRequest {
     if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new AssessRefusal(400, 'The request body is not a JSON object')
@@ -311,10 +352,28 @@ export class AssessRoute {
     if (input === undefined) throw new AssessRefusal(400, 'The request has no tool_input')
     if (typeof description !== 'string' || description.trim() === '') throw new AssessRefusal(400, 'The request has no description')
     if ('context' in body && typeof context !== 'string') throw new AssessRefusal(400, 'The request has a malformed context')
-    return { project, session_id: session, tool_name: tool, tool_input: input, description, ...(typeof context === 'string' ? { context } : {}) }
+    const { cwd, scratchpad_dir: scratchpad } = body as Record<string, unknown>
+    if ('cwd' in body && !(typeof cwd === 'string' && isAbsolute(cwd))) throw new AssessRefusal(400, 'The request has a malformed cwd')
+    if ('scratchpad_dir' in body && scratchpad !== null
+      && !(typeof scratchpad === 'string' && isAbsolute(scratchpad) && !AssessRoute.holds(project, scratchpad) && !AssessRoute.holds(scratchpad, project))) {
+      throw new AssessRefusal(400, 'The request has a malformed scratchpad_dir')
+    }
+    return { project, session_id: session, tool_name: tool, tool_input: input, description, ...(typeof context === 'string' ? { context } : {}),
+      ...(typeof cwd === 'string' ? { cwd } : {}), ...(typeof scratchpad === 'string' ? { scratchpad_dir: scratchpad } : {}) }
   }
 
-  /** Checks a parsed `/claim` body and returns only its known fields. Refuses with 400 a body that is not an object or lacks one of the four texts. */
+  /** Whether `inner` is the folder `outer` or lies inside it, by the paths' text once `.` and `..` are worked out. Both are absolute paths. */
+  private static holds(outer: string, inner: string): boolean {
+    if (!isAbsolute(outer) || !isAbsolute(inner)) return false
+    const steps = relative(resolve(outer), resolve(inner))
+    return steps === '' || (steps !== '..' && !steps.startsWith('../') && !isAbsolute(steps))
+  }
+
+  /**
+   * Checks a parsed `/claim` body and returns only its known fields. Refuses with 400 a body that is not an object or lacks one of the four texts,
+   * one whose `cwd` is present but not an absolute path, and one whose `tier` is present but neither `null` nor the whole number 1, 2 or 3.
+   * `cwd` and `tier` are the real call's working folder and gate tier: a claim without them is answered, but claims nothing (`PendingApprovals.claim`).
+   */
   static claimOf(body: unknown): ClaimRequest {
     if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new AssessRefusal(400, 'The request body is not a JSON object')
     const { request_id: id, request_key: key, session_id: session, project } = body as Record<string, unknown>
@@ -322,7 +381,11 @@ export class AssessRoute {
     if (typeof key !== 'string' || key === '') throw new AssessRefusal(400, 'The request has no request_key')
     if (typeof session !== 'string' || session === '') throw new AssessRefusal(400, 'The request has no session_id')
     if (typeof project !== 'string' || project === '') throw new AssessRefusal(400, 'The request has no project')
-    return { request_id: id, request_key: key, session_id: session, project }
+    const { cwd, tier } = body as Record<string, unknown>
+    if ('cwd' in body && !(typeof cwd === 'string' && isAbsolute(cwd))) throw new AssessRefusal(400, 'The request has a malformed cwd')
+    if ('tier' in body && !(tier === null || TierChoice.holds(tier))) throw new AssessRefusal(400, 'The request has a malformed tier')
+    return { request_id: id, request_key: key, session_id: session, project, ...(typeof cwd === 'string' ? { cwd } : {}),
+      ...('tier' in body ? { tier: tier as Tier | null } : {}) }
   }
 
   /**

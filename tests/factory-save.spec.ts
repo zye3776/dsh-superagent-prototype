@@ -46,6 +46,8 @@ const branchesOf = () => git(bare, 'for-each-ref', '--format=%(refname:short)', 
 class TestRunner implements OrcaRunner {
   readonly calls: { program: string; args: string[]; cwd: string | undefined; env: RunOptions['env'] }[] = []
   fail: { create?: string; merge?: string } = {}
+  /** How many merges GitLab refuses while it is still checking, and the status `mr view` reports until then. */
+  checking = { refusals: 0, status: 'checking' }
   /** What `mr create` prints. */
   created = 'Creating merge request for zees-factory into main in factory\n\n!7 guideline\n https://gitlab.example/factory/-/merge_requests/7\n'
   private readonly real = new ExecFileRunner()
@@ -63,6 +65,7 @@ class TestRunner implements OrcaRunner {
     }
     if (args[0] === 'mr' && args[1] === 'merge') {
       if (this.fail.merge !== undefined) return { ok: false, error: this.fail.merge }
+      if (this.checking.refusals > 0) { this.checking.refusals--; return { ok: false, error: 'ERROR\n\nfailed to merge: 405 Method Not Allowed' } }
       const sha = args[args.indexOf('--sha') + 1]!
       // The project glab is told with --repo, as GitLab would merge in that project, into the merge request's target branch.
       const remote = args[args.indexOf('--repo') + 1]!
@@ -71,6 +74,7 @@ class TestRunner implements OrcaRunner {
       git(remote, 'update-ref', `refs/heads/${this.target}`, sha)
       return { ok: true, stdout: 'Merged!' }
     }
+    if (args[0] === 'mr' && args[1] === 'view') return { ok: true, stdout: JSON.stringify({ detailed_merge_status: this.fail.merge === undefined ? this.checking.status : 'conflict' }) }
     return { ok: false, error: 'unknown glab call' }
   }
   get glabCalls(): string[][] { return this.calls.filter(call => call.program === GLAB).map(call => call.args) }
@@ -250,6 +254,43 @@ describe('a failed step saves nothing on the save branch and says which step fai
     // The pushed branch stays, as the merge request's source.
     expect(branchesOf()).toEqual(['main', 'zees-factory/guideline-v2-20261127T101530Z', SAVE])
     expect(readdirSync(saves)).toEqual([])
+  })
+
+  it('shows glab\'s message, not the bare "ERROR" line it prints above it', async () => {
+    runner.fail.merge = 'ERROR\n\nfailed to merge: 405 Method Not Allowed\n'
+    const saved = await saverOf().accept(proposal('Two.\n'), 1)
+    expect(saved).toMatchObject({ saved: false, reason: 'Not saved: the merge step failed: failed to merge: 405 Method Not Allowed' })
+    // GitLab was not still checking (the stand-in says "conflict"), so the merge was not tried again.
+    expect(runner.glabCalls.map(args => args[1])).toEqual(['create', 'merge', 'view'])
+  })
+
+  it('tries the merge again while GitLab is still checking the new merge request, then merges', async () => {
+    runner.checking = { refusals: 2, status: 'checking' }
+    const saver = new GuidelineSaver({ records: records(), repo: new FactoryRepoSave({ glab: GLAB, root: saves, mergeWaitMs: 1 }), now: () => NOW })
+    const saved = await saver.accept(proposal('Two.\n'), 1)
+    expect(saved).toEqual({ saved: true, version: 2, mr: 'https://gitlab.example/factory/-/merge_requests/7' })
+    expect(runner.glabCalls.map(args => args[1])).toEqual(['create', 'merge', 'view', 'merge', 'view', 'merge'])
+    expect(runner.glabCalls[2]).toEqual(['mr', 'view', '7', '--repo', bare, '--output', 'json'])
+    expect(filesOnTip()).toEqual(['guideline/v1.md', 'guideline/v2.md'])
+  })
+
+  it('tries again when GitLab finds the merge request mergeable only after the refusal, and says the last attempt\'s reason when glab gave up', async () => {
+    runner.checking = { refusals: 1, status: 'mergeable' }
+    const saver = new GuidelineSaver({ records: records(), repo: new FactoryRepoSave({ glab: GLAB, root: saves, mergeWaitMs: 1 }), now: () => NOW })
+    expect(await saver.accept(proposal('Two.\n'), 1)).toMatchObject({ saved: true, version: 2 })
+    expect(runner.glabCalls.map(args => args[1])).toEqual(['create', 'merge', 'view', 'merge'])
+    expect(FactoryRepoSave.failed('merge', 'ERROR\n\nAll attempts fail:\n#1: 405 Method Not Allowed\n#2: 405 Method Not Allowed\n').error)
+      .toBe('All attempts fail: #2: 405 Method Not Allowed')
+  })
+
+  it('gives up after its tries when GitLab keeps checking, and leaves the merge request open', async () => {
+    runner.checking = { refusals: 100, status: 'unchecked' }
+    const before = tipOf()
+    const saver = new GuidelineSaver({ records: records(), repo: new FactoryRepoSave({ glab: GLAB, root: saves, mergeWaitMs: 1 }), now: () => NOW })
+    const saved = await saver.accept(proposal('Two.\n'), 1)
+    expect(saved).toEqual({ saved: false, reason: 'Not saved: the merge step failed: failed to merge: 405 Method Not Allowed', mr: 'https://gitlab.example/factory/-/merge_requests/7' })
+    expect(runner.glabCalls.filter(args => args[1] === 'merge')).toHaveLength(FactoryRepoSave.MERGE_TRIES)
+    expect([tipOf(), readdirSync(saves)]).toEqual([before, []])
   })
 
   it('masks a secret quoted in a failed step\'s message', async () => {

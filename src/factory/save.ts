@@ -316,13 +316,24 @@ export type SaveOutcome = { saved: true; commit: string; branch: string; mr: str
 export class FactoryRepoSave {
   static readonly NO_GLAB = 'glab, GitLab\'s command-line tool, was not found'
   static readonly BUSY = 'another save is running'
+  /**
+   * GitLab checks whether a new merge request can merge in the background, so a merge asked for right after `mr create` can be refused while
+   * the check runs. A refused merge is tried again while `detailed_merge_status` says the check is still running (GitLab API docs, "Merge status"),
+   * or says `mergeable`: the check ended after the refusal, so the refusal came too early. Any other status (a conflict, say) stops the save.
+   */
+  static readonly TRY_AGAIN: readonly string[] = ['unchecked', 'checking', 'preparing', 'approvals_syncing', 'mergeable']
+  /** How many times the merge is tried in all while GitLab is still checking, and how long it waits between tries by default. */
+  static readonly MERGE_TRIES = 10
+  static readonly MERGE_WAIT_MS = 2_000
   /** The `glab` program, or `undefined` when none was found. */
   readonly glab: string | undefined
   private readonly root: string
+  private readonly mergeWaitMs: number
   private running = false
-  constructor(options: { glab: string | undefined; root?: string }) {
+  constructor(options: { glab: string | undefined; root?: string; mergeWaitMs?: number }) {
     this.glab = options.glab
     this.root = resolve(options.root ?? tmpdir())
+    this.mergeWaitMs = options.mergeWaitMs ?? FactoryRepoSave.MERGE_WAIT_MS
   }
   get busy(): boolean { return this.running }
 
@@ -388,8 +399,17 @@ export class FactoryRepoSave {
         '--description', change.description, '--remove-source-branch=false', '--yes'], FactoryRemote.NETWORK_MS, { cwd: worktree, env: glabEnv })
       if (!opened.ok) return FactoryRepoSave.failed('merge request', opened.error)
       const { mr, id } = FactoryRepoSave.requestOf(opened.stdout)
-      const merged = await remote.runner.run(glab, ['mr', 'merge', id ?? change.branch, '--repo', target.repo, '--yes', '--auto-merge=false', '--sha', commit], FactoryRemote.NETWORK_MS,
+      const request = id ?? change.branch
+      let merged = await remote.runner.run(glab, ['mr', 'merge', request, '--repo', target.repo, '--yes', '--auto-merge=false', '--sha', commit], FactoryRemote.NETWORK_MS,
         { cwd: worktree, env: glabEnv })
+      // A refused merge is tried again only while GitLab says it is still checking the merge request; any other refusal stops the save at once.
+      for (let tries = 1; !merged.ok && tries < FactoryRepoSave.MERGE_TRIES; tries++) {
+        const viewed = await remote.runner.run(glab, ['mr', 'view', request, '--repo', target.repo, '--output', 'json'], FactoryRemote.NETWORK_MS, { cwd: worktree, env: glabEnv })
+        if (!viewed.ok || !FactoryRepoSave.mayTryAgain(viewed.stdout)) break
+        await new Promise(done => setTimeout(done, this.mergeWaitMs))
+        merged = await remote.runner.run(glab, ['mr', 'merge', request, '--repo', target.repo, '--yes', '--auto-merge=false', '--sha', commit], FactoryRemote.NETWORK_MS,
+          { cwd: worktree, env: glabEnv })
+      }
       if (!merged.ok) return FactoryRepoSave.failed('merge', merged.error, mr)
       // So the next read sees the merged version; when it fails, the next fetch brings it.
       await remote.fetch()
@@ -419,9 +439,24 @@ export class FactoryRepoSave {
     return parts.length >= 2 && parts[0] === GuidelineFile.FOLDER && parts.every(part => part !== '' && part !== '.' && part !== '..') && !path.includes('\\')
   }
 
-  /** A failed step, with the first line of what failed; an address's user name and password are left out. */
+  /** Whether `mr view --output json` says a refused merge may be tried again: GitLab is still checking, or found the request mergeable since. */
+  static mayTryAgain(json: string): boolean {
+    try {
+      const view = JSON.parse(json) as { detailed_merge_status?: unknown; merge_status?: unknown }
+      const status = typeof view.detailed_merge_status === 'string' ? view.detailed_merge_status : view.merge_status
+      return typeof status === 'string' && FactoryRepoSave.TRY_AGAIN.includes(status)
+    } catch { return false }
+  }
+
+  /**
+   * A failed step, with the first line of what failed that says something: glab prints a bare "ERROR" line above its message, which is skipped.
+   * A first line that ends in ":" (glab's "All attempts fail:") is followed by its last line, the last attempt's reason.
+   * An address's user name and password are left out.
+   */
   static failed(step: SaveStep, error: string, mr?: string): Extract<SaveOutcome, { saved: false }> {
-    const first = (error.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? 'it failed').replace(/\/\/[^/\s@]+@/g, '//')
+    const lines = error.split(/\r?\n/).map(line => line.trim()).filter(line => line !== '' && line !== 'ERROR')
+    const head = lines[0] ?? 'it failed'
+    const first = (head.endsWith(':') && lines.length > 1 ? `${head} ${lines.at(-1)!}` : head).replace(/\/\/[^/\s@]+@/g, '//')
     return { saved: false, step, error: first, mr }
   }
 }

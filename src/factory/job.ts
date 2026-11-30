@@ -22,7 +22,7 @@ export interface JobGuideline { versionOf(sessionId?: string): Promise<string | 
  * - `job_start` is written once, at the first call of any method (`stop` too), so it is always the job's first line. It goes to the folder DSH was
  *   started in when that is a listed project, and carries the main session's id when `noteMainSession` came first. DSH opens its sessions only after
  *   it starts, so the id cannot be known when the plugin starts. With a `guideline`, it also carries the decision guideline version that session
- *   runs under, or the current one when no main session was noted.
+ *   runs under, or, when no main session was noted, the version that was current when the job was made (DSH's start), not the one at its first line.
  * - `job_start`, `job_stop` and the two message kinds go to that same project (the "home" project); the other kinds go to the project they concern.
  *   Without a home project the home lines are left out: `JobRecorder.start` has already said why, once.
  * - Nothing is written after `stop`. No method ever rejects: a line that is refused is told to `warn`, and each message is told only once.
@@ -35,6 +35,8 @@ export class FactoryJob {
   private readonly folder: string | undefined
   private readonly warn: (message: string) => void
   private readonly guideline: JobGuideline | undefined
+  /** The current version, read when the job was made, so a version accepted later does not label a job that started before it. */
+  private readonly startVersion: Promise<string | undefined>
   private chain: Promise<void> = Promise.resolve()
   private started = false
   private stopped = false
@@ -44,6 +46,7 @@ export class FactoryJob {
   constructor(recorder: JobRecorder, folder: string | undefined, warn: (message: string) => void, newId: () => string = randomUUID, guideline?: JobGuideline) {
     this.recorder = recorder
     this.guideline = guideline
+    this.startVersion = FactoryJob.read(() => guideline?.versionOf())
     this.folder = folder
     this.warn = warn
     this.id = newId()
@@ -112,10 +115,14 @@ export class FactoryJob {
     if (this.started) return
     this.started = true
     if (this.folder === undefined) return
-    let guidelineVersion: string | undefined
-    try { guidelineVersion = await this.guideline?.versionOf(this.mainSession) } catch { /* the line is written without it */ }
+    const session = this.mainSession
+    const guidelineVersion = session === undefined ? await this.startVersion : await FactoryJob.read(() => this.guideline?.versionOf(session))
     const line = await this.recorder.start(this.folder, message => { this.once(message) }, { jobId: this.id, dshSessionId: this.mainSession, guidelineVersion })
     this.home = line?.project
+  }
+  /** A version lookup that never rejects: a failed one gives `undefined`, and the line is written without it. */
+  private static async read(lookup: () => Promise<string | undefined> | undefined): Promise<string | undefined> {
+    try { return await lookup() } catch { return undefined }
   }
   private async recorded(step: JobStep): Promise<void> {
     try { await this.recorder.record(step) } catch (error) {

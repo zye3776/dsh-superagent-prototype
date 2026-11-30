@@ -114,6 +114,18 @@ it('writes the main session\'s version on job_start, or the current version when
   expect(starts.map(line => [line.job_id, line.dsh_session_id, line.guideline_version])).toEqual([['job-1', 'main-1', 'v2'], ['job-2', undefined, 'v3']])
 })
 
+it('labels a job with the version current when it was made, not one accepted before its first line (3.14 finding)', async () => {
+  const guideline = new Guideline(), sections = section(guideline)
+  const job = new FactoryJob(new JobRecorder(new FactoryRecordsModule(recordsModule(root)), [project]), project, () => {}, () => 'job-early',
+    { versionOf: id => sections.jobVersion(id) })
+  await Promise.resolve()
+  guideline.current = V3
+  await job.answered({ project, requestId: 'request-1', decisionId: 'decision-1', decision: 'approve' })
+  await job.stop()
+  const start = JSON.parse(readFileSync(join(project, FactoryRecordFile.FOLDER, FactoryRecordFile.ACTIONS), 'utf8').split('\n')[0]!) as JobLogLine
+  expect([start.kind, start.job_id, start.guideline_version]).toEqual(['job_start', 'job-early', 'v2'])
+})
+
 it('adds no section and leaves guideline_version out when there is no guideline, and says why once', async () => {
   const guideline = new Guideline(), warnings: string[] = []
   guideline.current = null

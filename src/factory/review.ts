@@ -202,6 +202,7 @@ export class ReviewPage {
   static readonly NO_REPORT_YET = 'No trend report yet'
   static readonly NONE_WRITTEN = 'None was written.'
   static trendHead(version: number): string { return `Trend report for v${version}` }
+  static readonly HOME = 'DSH home'
   static writeTrend(version: number): string { return `Write trend report for v${version}` }
   static noTrend(version: number): string { return `No trend report yet for v${version}.` }
   static writingTrend(version: number): string { return `Writing the trend report for v${version}…` }
@@ -275,6 +276,8 @@ export class ReviewPage {
     `body:has(> h1)::before { content: ""; grid-row: 1; grid-column: 1 / -1; height: 44px; border-bottom: 1px solid ${ReviewPage.LINE}; }`,
     'body > h1, body > .tabs, body > .crumb, body > .head { grid-row: 1; height: 44px; }',
     'body > h1 { grid-column: 1; display: flex; align-items: center; margin: 0; padding: 0 4px 0 16px; font-size: 13px; font-weight: 600; }',
+    `.home { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 0 8px 0 -6px; border-radius: 6px; color: ${ReviewPage.INK2}; }`,
+    `.home:hover { color: ${ReviewPage.INK}; background: ${ReviewPage.HOVER}; }`,
     'body > .tabs { grid-column: 2; display: flex; gap: 4px; padding: 0 12px; }',
     `.tabs a { display: flex; align-items: center; padding: 0 12px; color: ${ReviewPage.INK2}; text-decoration: none; border-bottom: 2px solid transparent; }`,
     `.tabs a.on { color: ${ReviewPage.INK}; font-weight: 600; border-bottom-color: ${ReviewPage.BRAND}; }`,
@@ -308,6 +311,12 @@ export class ReviewPage {
     'body > .theme + .notice { grid-row: 2; }',
     `.notice.refused { border-color: ${ReviewPage.NO}; }`,
     '.notice .small { font-size: 11px; }',
+    // A waiting guideline change is the one notice that needs the owner, so it is drawn in the brand colour and bold, with how many wait.
+    `body > #proposal-notice { padding: 10px 16px; border-left: 4px solid ${ReviewPage.BRAND}; background: color-mix(in oklab, ${ReviewPage.BRAND} 14%, ${ReviewPage.BG}); font-size: 13px; font-weight: 600; }`,
+    // The count badge: in the notice a span, on the Guideline tab drawn from the tab's data-waiting, so the tab's own text stays "Guideline".
+    `.count, .tabs a[data-waiting]::after { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; color: ${ReviewPage.ON_BRAND}; background: ${ReviewPage.BRAND}; }`,
+    '.tabs a[data-waiting]::after { content: attr(data-waiting); margin-left: 6px; }',
+    '#proposal-notice .count { margin-right: 8px; }',
     'body > p { grid-row: 4; grid-column: 1 / -1; margin: 0; padding: 16px; }',
     // The panels.
     // The three panels always fit the window's width: the middle gives way first, and in a narrow window the side panels narrow too, down to 160px and 240px.
@@ -416,6 +425,12 @@ export class ReviewPage {
    * The light/dark switch: an icon button at the right end of the top bar, a moon while the page is light and a sun while it is dark (the style
    * shows the one that fits). It is named by what a click does; the name here is the one for a light page, and the page's script corrects it.
    */
+  /** The house icon at the start of the top bar: back to DSH's own home page, which shares this sign-in. */
+  private static homeLink(): string {
+    return `<a class="home" href="/" aria-label="${ReviewPage.HOME}" title="${ReviewPage.HOME}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" \
+stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h5v-6h4v6h5V9.5"/></svg></a>`
+  }
+
   private static themeSwitch(): string {
     const icon = (name: string, shape: string) => `<svg class="${name}" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shape}</svg>`
     return `<button type="button" id="theme-switch" class="theme" aria-label="${ReviewPage.TO_DARK}" title="${ReviewPage.TO_DARK}">${
@@ -563,8 +578,14 @@ export class ReviewPage {
     try {
       const answer = await fetch(${JSON.stringify(ReviewRoute.PROPOSAL_PATH)}, { credentials: 'same-origin' })
       if (answer.ok) {
-        const { waiting } = await answer.json()
+        const { waiting, save } = await answer.json()
+        // The latest save, for the trend panel and the proposal view to follow (their own parts of the script listen for it).
+        if (save && typeof save === 'object') document.dispatchEvent(new CustomEvent('review-save', { detail: save }))
         const newest = Array.isArray(waiting) ? waiting[0] : undefined
+        const count = Array.isArray(waiting) ? waiting.length : 0
+        const badge = document.getElementById('proposal-count'), tab = document.getElementById('guideline-tab')
+        if (badge) badge.textContent = String(count)
+        if (tab) { if (count > 0) { tab.dataset.waiting = String(count); tab.title = ${'`'}${'$'}{count} waiting for your answer${'`'} } else { delete tab.dataset.waiting; tab.removeAttribute('title') } }
         if (newest && typeof newest.href === 'string') { link.href = newest.href; notice.hidden = false } else notice.hidden = true
       }
     } catch {}
@@ -584,7 +605,8 @@ export class ReviewPage {
     return `(() => {
   const accept = document.getElementById('accept-proposal'), reject = document.getElementById('reject-proposal'), notice = document.getElementById('answer-notice')
   if (!accept || !reject || !notice) return
-  let busy = false
+  // Rendered disabled while this proposal's Accept runs, started from this page or an earlier one.
+  let busy = accept.disabled, watching = accept.disabled
   const show = (text, mr, refused) => {
     notice.replaceChildren()
     notice.classList.toggle('refused', refused === true)
@@ -608,6 +630,16 @@ export class ReviewPage {
     } catch { show(${JSON.stringify(ReviewPage.NOT_ANSWERED)}, undefined, true) }
     busy = false; accept.disabled = false; reject.disabled = false
   }
+  // The poll's news of this proposal's Accept: running keeps the buttons off; its end goes to the new version, or shows why it was not saved.
+  document.addEventListener('review-save', event => {
+    const run = event.detail
+    if (run.kind !== 'accept' || run.project !== accept.dataset.project || run.job_id !== accept.dataset.job || run.ts !== accept.dataset.ts) return
+    if (run.state === 'running') { watching = true; busy = true; accept.disabled = true; reject.disabled = true; show(run.text); return }
+    if (!watching) return
+    watching = false
+    if (run.state === 'saved' && typeof run.href === 'string') { window.location.assign(run.href); return }
+    show(run.text, run.mr, true); busy = false; accept.disabled = false; reject.disabled = false
+  })
   accept.addEventListener('click', () => { void send('accept') })
   reject.addEventListener('click', () => { void send('reject') })
 })()`
@@ -622,7 +654,8 @@ export class ReviewPage {
     return `(() => {
   const button = document.getElementById('write-trend'), notice = document.getElementById('trend-notice')
   if (!button || !notice) return
-  let busy = false
+  // Rendered disabled while this version's report is being written, asked for from this page or an earlier one.
+  let busy = button.disabled, watching = button.disabled
   const show = (text, mr, refused) => {
     notice.replaceChildren()
     notice.classList.toggle('refused', refused === true)
@@ -646,6 +679,16 @@ export class ReviewPage {
       show(typeof body.error === 'string' && body.error !== '' ? body.error : 'Not saved: the review page answered HTTP ' + reply.status, body.mr, true)
     } catch { show(${JSON.stringify(ReviewPage.NOT_ANSWERED)}, undefined, true) }
     busy = false; button.disabled = false
+  })
+  // The poll's news of this version's report: running keeps the button off; its end goes to the report, or shows why it was not saved.
+  document.addEventListener('review-save', event => {
+    const run = event.detail
+    if (run.kind !== 'report' || String(run.version) !== button.dataset.version) return
+    if (run.state === 'running') { watching = true; busy = true; button.disabled = true; show(run.text); return }
+    if (!watching) return
+    watching = false
+    if (run.state === 'saved' && typeof run.href === 'string') { window.location.assign(run.href); return }
+    show(run.text, run.mr, true); busy = false; button.disabled = false
   })
 })()`
   }
@@ -702,7 +745,7 @@ ${this.commentField(job, view.step, comments)}
     const head = talk === undefined ? line : `<div class="head">${line}${talk.end}`
     const left = ReviewPage.left(view)
     const where = `${name}${view.outside ? ` · ${ReviewPage.OUTSIDE}` : job === undefined ? '' : ` · Job ${job.number}`}`
-    return this.document(`${ReviewPage.tabs('jobs')}
+    return this.document(`${ReviewPage.tabs('jobs', (view.waiting ?? []).length)}
 ${ReviewPage.fold(where, 'Projects and jobs', left)}
 ${head}
 ${ReviewPage.themeSwitch()}${talk === undefined ? '' : `\n${talk.notice}`}
@@ -783,7 +826,7 @@ ${panel}
    * Without a proposal open, the right panel shows the picked version's trend report, and for the current version the button that writes it
    * ("Write trend report for v<N>"); an older version without one says that none was written.
    */
-  guideline(read: GuidelineRead, picked: GuidelineVersion | undefined, waiting: readonly GuidelineProposal[] = [], open?: GuidelineProposal): string {
+  guideline(read: GuidelineRead, picked: GuidelineVersion | undefined, waiting: readonly GuidelineProposal[] = [], open?: GuidelineProposal, run?: SaveRun): string {
     let crumb = ReviewPage.TAB_GUIDELINE
     let left = ''
     let middle: string
@@ -791,7 +834,7 @@ ${panel}
     if (open !== undefined) {
       crumb += ` › Proposal from ${ReviewPage.escape(TalkTexts.nameOf(open.project))} job ${open.number}`
       left = read.versions.map(each => ReviewPage.versionRow(each, read, undefined)).join('\n')
-      middle = ReviewPage.proposalView(read, open)
+      middle = ReviewPage.proposalView(read, open, run)
     } else if (read.folder === null) {
       middle = `<p>${ReviewPage.escape(ReviewPage.NO_GUIDELINE_FOLDER)}</p>${read.reason === null ? '' : `\n<p class="meta">${ReviewPage.escape(read.reason)}</p>`}`
     } else if (picked === undefined) {
@@ -802,7 +845,7 @@ ${panel}
       middle = `<h2>Guideline v${picked.version}${picked.version === read.current?.version ? ' · current' : ''}</h2>
 <p class="meta">${ReviewPage.escape(ReviewPage.sourceOf(picked))}</p>
 ${ReviewPage.prose(picked.text)}`
-      right = ReviewPage.reportPanel(read, picked)
+      right = ReviewPage.reportPanel(read, picked, run)
     }
     const proposals = waiting.map(each => {
       const on = open !== undefined && each.project === open.project && each.job_id === open.job_id
@@ -811,7 +854,7 @@ ${ReviewPage.prose(picked.text)}`
     })
     const list = `${proposals.length === 0 ? '' : `${proposals.join('\n')}\n`}${left}`
     const where = open !== undefined ? `Proposal · ${ReviewPage.escape(TalkTexts.nameOf(open.project))} job ${open.number}` : picked !== undefined ? `v${picked.version}` : ReviewPage.TAB_GUIDELINE
-    return this.document(`${ReviewPage.tabs('guideline')}
+    return this.document(`${ReviewPage.tabs('guideline', waiting.length)}
 ${list === '' ? '' : ReviewPage.fold(where, 'Guideline versions', list)}
 ${ReviewPage.crumbLine(crumb)}
 ${ReviewPage.themeSwitch()}
@@ -826,18 +869,22 @@ ${middle}
 </div>`, true)
   }
 
-  /** The trend report panel of `picked`: its report in full, or that there is none; for the current version, the button that writes it. */
-  private static reportPanel(read: GuidelineRead, picked: GuidelineVersion): string {
+  /**
+   * The trend report panel of `picked`: its report in full, or that there is none; for the current version, the button that writes it. While that
+   * version's report is being written (`run`), the notice says so and the button is disabled; after it failed, the notice says why.
+   */
+  private static reportPanel(read: GuidelineRead, picked: GuidelineVersion, run?: SaveRun): string {
     const report = ReviewPage.reportOf(read, picked.version)
     const current = picked.version === read.current?.version
+    const mine = run?.kind === 'report' && run.version === picked.version ? run : undefined
     const button = current
-      ? `<p class="answer"><button type="button" id="write-trend" class="primary" data-version="${picked.version}" \
+      ? `<p class="answer"><button type="button" id="write-trend" class="primary" data-version="${picked.version}"${mine?.state === 'running' ? ' disabled' : ''} \
 data-writing="${ReviewPage.escape(ReviewPage.writingTrend(picked.version))}"${report === undefined ? '' : ` data-replace="${ReviewPage.escape(report.date === null ? ReviewPage.REPLACE_UNDATED : ReviewPage.replaceTrend(ReviewPage.day(report.date)))}"`}>\
 ${ReviewPage.escape(ReviewPage.writeTrend(picked.version))}</button></p>`
       : ''
     const pill = report === undefined ? '' : ` <span class="pill">${ReviewPage.escape(ReviewPage.writtenWhen(report))}</span>`
     // The panel's header holds its title, when the report was written, and the button (EXPERIENCE: "the header has 'Write trend report for v<N>'").
-    const head = `<div class="head"><h2>${ReviewPage.escape(ReviewPage.trendHead(picked.version))}</h2>${pill}${button}</div>${current ? '\n<div id="trend-notice" class="notice" role="status" hidden></div>' : ''}`
+    const head = `<div class="head"><h2>${ReviewPage.escape(ReviewPage.trendHead(picked.version))}</h2>${pill}${button}</div>${current ? `\n${ReviewPage.runNotice('trend-notice', mine)}` : ''}`
     if (report === undefined) return `${head}\n<p class="meta">${ReviewPage.escape(current ? ReviewPage.noTrend(picked.version) : ReviewPage.NONE_WRITTEN)}</p>`
     return `${head}\n<pre class="report-text">${ReviewPage.escape(report.text.trim())}</pre>`
   }
@@ -880,7 +927,10 @@ ${ReviewPage.escape(ReviewPage.writeTrend(picked.version))}</button></p>`
    * A proposal before → after: the current version as the page reads it now on the left, the proposed text on the right, each whole and line by line.
    * A removed line is a `<del>`, an added line an `<ins>`, so the change is marked for assistive technology too, not only by its tint.
    */
-  private static proposalView(read: GuidelineRead, open: GuidelineProposal): string {
+  private static proposalView(read: GuidelineRead, open: GuidelineProposal, run?: SaveRun): string {
+    // The Accept of this very proposal, while it runs or after it failed.
+    const mine = run?.kind === 'accept' && run.project === open.project && run.job_id === open.job_id && run.ts === open.ts ? run : undefined
+    const off = mine?.state === 'running' ? ' disabled' : ''
     const current = read.current
     const { before, after } = new TextDiff(current?.text ?? '', open.text).sides()
     const lines = (side: readonly DiffLine[]) => side.map(line => {
@@ -893,13 +943,24 @@ ${ReviewPage.escape(ReviewPage.writeTrend(picked.version))}</button></p>`
     const data = `data-project="${ReviewPage.escape(open.project)}" data-job="${ReviewPage.escape(open.job_id)}" data-ts="${ReviewPage.escape(open.ts)}" data-base="${current?.version ?? ''}" data-saving="${ReviewPage.escape(saving)}"`
     return `<h2>Proposed change · from the review talk on ${ReviewPage.escape(TalkTexts.nameOf(open.project))} job ${open.number}</h2>
 <p class="meta">Proposed ${ReviewPage.escape(ReviewPage.when(open.ts))}</p>
-<div id="answer-notice" class="notice" role="status" hidden></div>
-<p class="answer"><span>${ReviewPage.NOTHING_SAVED}</span> <button type="button" id="accept-proposal" class="primary" ${data}>${ReviewPage.accept(next)}</button> \
-<button type="button" id="reject-proposal" class="plain">${ReviewPage.REJECT}</button></p>
+${ReviewPage.runNotice('answer-notice', mine)}
+<p class="answer"><span>${ReviewPage.NOTHING_SAVED}</span> <button type="button" id="accept-proposal" class="primary" ${data}${off}>${ReviewPage.accept(next)}</button> \
+<button type="button" id="reject-proposal" class="plain"${off}>${ReviewPage.REJECT}</button></p>
 <div class="halves">
 <section aria-label="Current version"><h3>${current === null ? ReviewPage.escape(ReviewPage.NO_GUIDELINE) : `Guideline v${current.version} · current`}</h3><pre class="diff">${lines(before)}</pre></section>
 <section aria-label="Proposed version"><h3>Proposed v${next}</h3><pre class="diff">${lines(after)}</pre></section>
 </div>`
+  }
+
+  /**
+   * A save's notice, with `id`: hidden when no save of this view runs or failed; the saving words while it runs; the reason, marked as refused, and
+   * the merge request's link after it failed. A save that ended well shows nothing here: the page it went to shows the result.
+   */
+  private static runNotice(id: string, run: SaveRun | undefined): string {
+    if (run === undefined || run.state === 'saved') return `<div id="${id}" class="notice" role="status" hidden></div>`
+    const link = run.state === 'failed' && run.mr?.startsWith('https://') === true
+      ? ` <a href="${ReviewPage.escape(run.mr)}" rel="noreferrer" target="_blank">${ReviewPage.escape(ReviewPage.OPEN_MR)}</a>` : ''
+    return `<div id="${id}" class="notice${run.state === 'failed' ? ' refused' : ''}" role="status"><span>${ReviewPage.escape(run.text)}</span>${link}</div>`
   }
 
   /** The Accept button's label. The number is the one the page reads now; the save numbers the version from the remote's main at the time. */
@@ -911,10 +972,12 @@ ${ReviewPage.escape(ReviewPage.writeTrend(picked.version))}</button></p>`
   }
 
   /** The two tabs, the picked one marked. */
-  private static tabs(on: 'jobs' | 'guideline'): string {
-    const tab = (which: 'jobs' | 'guideline', href: string, label: string) =>
-      `<a class="tab${which === on ? ' on' : ''}" href="${ReviewPage.escape(href)}"${which === on ? ' aria-current="page"' : ''}>${label}</a>`
-    return `<nav class="tabs" aria-label="Tabs">${tab('jobs', ReviewRoute.PATH, ReviewPage.TAB_JOBS)}${tab('guideline', ReviewRoute.guidelineAddress(), ReviewPage.TAB_GUIDELINE)}</nav>`
+  private static tabs(on: 'jobs' | 'guideline', waiting: number): string {
+    const tab = (which: 'jobs' | 'guideline', href: string, label: string, extra = '') =>
+      `<a class="tab${which === on ? ' on' : ''}" href="${ReviewPage.escape(href)}"${which === on ? ' aria-current="page"' : ''}${extra}>${label}</a>`
+    // How many guideline changes wait for the owner's answer shows as a badge on the Guideline tab (drawn by the style from data-waiting).
+    const count = waiting === 0 ? '' : ` data-waiting="${waiting}" title="${waiting} waiting for your answer"`
+    return `<nav class="tabs" aria-label="Tabs">${tab('jobs', ReviewRoute.PATH, ReviewPage.TAB_JOBS)}${tab('guideline', ReviewRoute.guidelineAddress(), ReviewPage.TAB_GUIDELINE, ` id="guideline-tab"${count}`)}</nav>`
   }
 
   /**
@@ -924,7 +987,7 @@ ${ReviewPage.escape(ReviewPage.writeTrend(picked.version))}</button></p>`
   private static proposalNotice(waiting: readonly GuidelineProposal[]): string {
     const newest = waiting[0]
     const href = newest === undefined ? ReviewRoute.guidelineAddress() : ReviewRoute.proposalAddress(newest.project, newest.job_id)
-    return `<div id="proposal-notice" class="notice" role="status"${newest === undefined ? ' hidden' : ''}><a id="proposal-link" href="${ReviewPage.escape(href)}">${ReviewPage.PROPOSAL_WAITING}</a></div>`
+    return `<div id="proposal-notice" class="notice" role="status"${newest === undefined ? ' hidden' : ''}><span id="proposal-count" class="count">${waiting.length}</span><a id="proposal-link" href="${ReviewPage.escape(href)}">${ReviewPage.PROPOSAL_WAITING}</a></div>`
   }
 
   /**
@@ -1131,7 +1194,7 @@ ${ReviewPage.STYLE}
 </style>
 </head>
 <body>
-${heading ? '<h1>Review</h1>\n' : ''}${body}
+${heading ? `<h1>${ReviewPage.homeLink()}Review</h1>\n` : ''}${body}
 ${withScript ? `<script nonce="${this.nonce}">${ReviewPage.script()}</script>\n` : ''}</body>
 </html>
 `
@@ -1152,6 +1215,26 @@ interface AnonymousRoute {
 }
 /** Which of the page's six addresses a request is for. */
 type ReviewTarget = 'page' | 'comment' | 'talk' | 'proposal' | 'answer' | 'trends'
+
+/**
+ * The latest save the owner started on the Guideline tab, an Accept or a trend report, kept in memory by `ReviewRoute`. The save runs on in DSH when
+ * the page is left, so a page opened or reloaded while it runs shows it running, and one opened after it failed shows why, with the merge request.
+ * `text` is what the page says: the saving words while it runs, the reason when it failed. A DSH restart forgets it, like the waiting proposals.
+ */
+export interface SaveRun {
+  kind: 'accept' | 'report'
+  state: 'running' | 'saved' | 'failed'
+  text: string
+  /** A report's version. */
+  version?: number
+  /** An Accept's proposal: its project, job and time. */
+  project?: string
+  job_id?: string
+  ts?: string
+  /** Where the page goes once the save is done. */
+  href?: string
+  mr?: string
+}
 
 /** What the page's Accept runs: saves a proposal as the next guideline version (`GuidelineSaver`), one save at a time. */
 /**
@@ -1258,7 +1341,8 @@ export class ReviewRoute {
       else if (target === 'talk') await this.talk(req, res, port, state)
       else if (target === 'answer') await this.answer(req, res, state)
       else if (target === 'trends') await this.trends(req, res, state)
-      else if (target === 'proposal') ReviewRoute.sendJson(res, 200, { waiting: this.waiting() })
+      // The latest save rides along when there is one, so an open page follows it without a reload.
+      else if (target === 'proposal') ReviewRoute.sendJson(res, 200, { waiting: this.waiting(), ...(this.lastSave === undefined ? {} : { save: this.lastSave }) })
       else await this.show(req, res, page)
     } catch (error) {
       // A caller refused before its body was read may still be sending it: the upload is read and thrown away, so the caller receives the answer and not a broken connection.
@@ -1297,6 +1381,28 @@ export class ReviewRoute {
     return `${ReviewRoute.PATH}?${query}`
   }
 
+  /** The latest save started on the Guideline tab, while it runs and after it ended; `undefined` before the first one. */
+  get save(): SaveRun | undefined { return this.lastSave }
+  private lastSave: SaveRun | undefined
+
+  /**
+   * Runs one save of the owner's and keeps where it is in `lastSave`, so it stays on the page when the page is left or reloaded: `running` first, then
+   * `saved` with the address to go to, or `failed` with the reason. The save itself runs on whatever happens to the request that started it.
+   */
+  private async track(run: Omit<SaveRun, 'state' | 'text' | 'href' | 'mr'>, text: string, save: () => Promise<GuidelineSaved>, href: (saved: Extract<GuidelineSaved, { saved: true }>) => string):
+    Promise<GuidelineSaved> {
+    this.lastSave = { ...run, state: 'running', text }
+    let saved: GuidelineSaved
+    try { saved = await save() } catch (error) {
+      this.lastSave = { ...run, state: 'failed', text: 'Not saved: the save failed' }
+      throw error
+    }
+    this.lastSave = saved.saved
+      ? { ...run, state: 'saved', text: '', href: href(saved), ...(saved.mr === undefined ? {} : { mr: saved.mr }) }
+      : { ...run, state: 'failed', text: saved.reason, ...(saved.mr === undefined ? {} : { mr: saved.mr }) }
+    return saved
+  }
+
   /** `GET /review` for a signed-in owner. */
   private async show(req: IncomingMessage, res: ServerResponse, page: ReviewPage): Promise<void> {
     const query = new URL(req.url ?? ReviewRoute.PATH, 'http://127.0.0.1').searchParams
@@ -1327,13 +1433,13 @@ export class ReviewRoute {
     if (query.get('proposal') === '1') {
       const open = this.proposals.of(query.get('project') ?? '', query.get('job') ?? '')
       if (open === undefined) throw new ReviewRefusal(404, 'That proposal is not waiting')
-      ReviewRoute.sendPage(res, 200, page.guideline(read, undefined, waiting, open), page)
+      ReviewRoute.sendPage(res, 200, page.guideline(read, undefined, waiting, open, this.lastSave), page)
       return
     }
     const wanted = query.get('version')
     const picked = wanted === null ? read.current ?? undefined : read.versions.find(each => String(each.version) === wanted)
     if (wanted !== null && picked === undefined) throw new ReviewRefusal(404, 'That guideline version does not exist')
-    ReviewRoute.sendPage(res, 200, page.guideline(read, picked, waiting), page)
+    ReviewRoute.sendPage(res, 200, page.guideline(read, picked, waiting, undefined, this.lastSave), page)
   }
 
   /** What `GET /review/proposal` answers: each waiting proposal's job and time, and the address that opens it, newest first. No text. */
@@ -1401,7 +1507,10 @@ export class ReviewRoute {
     }
     if (this.saver === undefined) throw new ReviewRefusal(503, 'Not saved: saving a guideline version is not set up here')
     if (this.saver.busy) throw new ReviewRefusal(409, 'Not saved: a guideline version is being saved; try again when it is done')
-    const saved = await this.saver.accept(open, base as number | null)
+    const saver = this.saver
+    const before = base as number | null
+    const saved = await this.track({ kind: 'accept', project, job_id, ts }, before === null ? ReviewPage.SAVING_VERSION : ReviewPage.savingWithReport(before),
+      () => saver.accept(open, before), done => ReviewRoute.guidelineAddress(done.version))
     if (!saved.saved) { ReviewRoute.sendJson(res, 503, { error: saved.reason, ...(saved.mr === undefined ? {} : { mr: saved.mr }) }); return }
     this.proposals.remove(project, job_id, ts)
     ReviewRoute.sendJson(res, 200, { answered: 'accepted', version: saved.version, href: ReviewRoute.guidelineAddress(saved.version), ...(saved.mr === undefined ? {} : { mr: saved.mr }) })
@@ -1416,7 +1525,8 @@ export class ReviewRoute {
     if (current?.version !== version) throw new ReviewRefusal(409, 'Not saved: only the current version\'s trend report can be written. Reload the page.')
     if (this.saver === undefined) throw new ReviewRefusal(503, 'Not saved: writing a trend report is not set up here')
     if (this.saver.busy) throw new ReviewRefusal(409, 'Not saved: a guideline version or a trend report is being saved; try again when it is done')
-    const saved = await this.saver.report(version)
+    const saver = this.saver
+    const saved = await this.track({ kind: 'report', version }, ReviewPage.writingTrend(version), () => saver.report(version), () => ReviewRoute.guidelineAddress(version))
     if (!saved.saved) { ReviewRoute.sendJson(res, 503, { error: saved.reason, ...(saved.mr === undefined ? {} : { mr: saved.mr }) }); return }
     ReviewRoute.sendJson(res, 200, { written: version, href: ReviewRoute.guidelineAddress(version), ...(saved.mr === undefined ? {} : { mr: saved.mr }) })
   }

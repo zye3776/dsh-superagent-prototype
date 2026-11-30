@@ -12,7 +12,7 @@ import { JSDOM, VirtualConsole } from 'jsdom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as plugin from '../src/factory/index.ts'
 import { FactoryRecordFile, FactoryRecordsModule, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogLine, type ProjectJobs, type RecordedJob, type ReviewLine, type StepDetail, type StepSource, type TrendReport } from '../src/factory/records.ts'
-import { ReviewAccess, ReviewPage, ReviewRoute, ReviewSignIn, type GuidelineAnswerer } from '../src/factory/review.ts'
+import { ReviewAccess, ReviewPage, ReviewRoute, ReviewSignIn, type GuidelineAnswerer, type SaveRun } from '../src/factory/review.ts'
 import type { GuidelineSaved } from '../src/factory/save.ts'
 import { OrcaLauncher, ReviewTalks, TalkComments, TalkFolder, type GuidelineProposal, type OrcaRun } from '../src/factory/talk.ts'
 import { SharedTokenFile } from '../src/factory/token.ts'
@@ -416,6 +416,9 @@ it('carries its whole look in the one style its policy allows: three panels on o
   ]) expect(style).toContain(rule)
   // The markup those rules lay out: the three panels as the grid's children, and the comment field as the detail panel's own child.
   expect([...page.querySelectorAll('body > .cols.with-detail > *')].map(each => each.tagName)).toEqual(['NAV', 'MAIN', 'ASIDE'])
+  // The house icon before the title goes back to DSH's home page; it adds no text to the title.
+  const home = page.querySelector('body > h1 > a.home')!
+  expect([home.getAttribute('href'), home.getAttribute('aria-label'), home.querySelector('svg')!.getAttribute('aria-hidden')]).toEqual(['/', ReviewPage.HOME, 'true'])
   expect([page.querySelector('body > h1')!.textContent, page.querySelector('body > nav.tabs a.on')!.textContent, page.querySelector('aside.detail > .comment > textarea') === null]).toEqual(['Review', ReviewPage.TAB_JOBS, false])
   const read: GuidelineRead = { folder: '/factory/guideline', versions: [{ version: 1, date: null, from_job: null, from_version: null, text: 'Old line.\n' }], current: null, reason: null }
   read.current = read.versions[0]!
@@ -1603,6 +1606,10 @@ describe('the review talk and its proposals', () => {
       const page = dom((await call('GET', address, { cookie })).text)
       expect([page.querySelector('#proposal-notice')!.hasAttribute('hidden'), page.querySelector('#proposal-link')!.textContent, page.querySelector('#proposal-link')!.getAttribute('href')])
         .toEqual([false, ReviewPage.PROPOSAL_WAITING, ReviewRoute.proposalAddress(project, 'job-1')])
+      // One job's proposal waits (the second replaced the first): the notice and the Guideline tab both count 1, and the tab's text stays its name.
+      const tab = page.querySelector('#guideline-tab')!
+      expect([page.querySelector('#proposal-count')!.textContent, tab.getAttribute('data-waiting'), tab.getAttribute('title'), tab.textContent])
+        .toEqual(['1', '1', '1 waiting for your answer', ReviewPage.TAB_GUIDELINE])
     }
     const guideline = dom((await call('GET', ReviewRoute.guidelineAddress(), { cookie })).text)
     expect([...guideline.querySelectorAll('nav.left a')].map(link => link.className)).toEqual(['proposal', 'version on'])
@@ -1675,6 +1682,7 @@ describe('the review talk and its proposals', () => {
     expect(reviewRoute!.proposals.newest()).toEqual([])
     const page = dom((await call('GET', ReviewRoute.guidelineAddress(), { cookie })).text)
     expect(page.querySelector('#proposal-notice')!.hasAttribute('hidden')).toBe(true)
+    expect(page.querySelector('#guideline-tab')!.hasAttribute('data-waiting')).toBe(false)
     expect((await call('GET', ReviewRoute.proposalAddress(project, 'job-1'), { cookie })).status).toBe(404)
   })
 
@@ -1888,11 +1896,13 @@ describe('the review talk and its proposals', () => {
       await settle(); await settle()
       expect(page.sent).toEqual([{ url: ReviewRoute.PROPOSAL_PATH, method: 'GET', body: undefined }])
       expect([notice.hasAttribute('hidden'), page.window.document.querySelector('#proposal-link')!.getAttribute('href')]).toEqual([false, ReviewRoute.proposalAddress(project, 'job-1')])
+      const tab = page.window.document.querySelector('#guideline-tab')!
+      expect([page.window.document.querySelector('#proposal-count')!.textContent, tab.getAttribute('data-waiting')]).toEqual(['1', '1'])
       waiting = []
       expect(page.timers.map(timer => timer.ms)).toEqual([ReviewPage.POLL_MS])
       page.timers[0]!.run()
       await settle(); await settle()
-      expect([page.sent.length, notice.hasAttribute('hidden')]).toEqual([2, true])
+      expect([page.sent.length, notice.hasAttribute('hidden'), tab.hasAttribute('data-waiting')]).toEqual([2, true, false])
       page.window.close()
     }
   })
@@ -1922,6 +1932,50 @@ describe('the owner\'s answer to a proposal', () => {
   const answer = (cookie: string | undefined, body: unknown, headers: Record<string, string | undefined> = {}) =>
     call('POST', ReviewRoute.ANSWER_PATH, { origin: origin(), cookie, 'content-type': 'application/json', ...headers }, typeof body === 'string' ? body : JSON.stringify(body))
   const listed = async (cookie: string) => (JSON.parse((await call('GET', ReviewRoute.PROPOSAL_PATH, { cookie })).text) as { waiting: unknown[] }).waiting.length
+
+  /** A saver whose answer waits until the test gives it, so the test can look at the page while the save runs. */
+  class SlowSaver extends Saver {
+    private finish: ((saved: GuidelineSaved) => void) | undefined
+    override async accept(proposal: GuidelineProposal, _base: number | null): Promise<GuidelineSaved> { this.asked.push(proposal); return new Promise(done => { this.finish = done }) }
+    override async report(version: number): Promise<GuidelineSaved> { this.reports.push(version); return new Promise(done => { this.finish = done }) }
+    async started(): Promise<void> { while (this.finish === undefined) await new Promise(resolve => { setTimeout(resolve, 5) }) }
+    end(saved: GuidelineSaved): void { this.finish!(saved) }
+  }
+  const poll = async (cookie: string) => (JSON.parse((await call('GET', ReviewRoute.PROPOSAL_PATH, { cookie })).text) as { save?: SaveRun }).save
+
+  it('a trend report keeps running when the page is left: a reload shows it running, then why it was not saved, and so does the poll', async () => {
+    const saver = new SlowSaver()
+    const cookie = await waiting(saver)
+    expect(await poll(cookie)).toBeUndefined()
+    const posting = call('POST', ReviewRoute.TRENDS_PATH, { origin: origin(), cookie, 'content-type': 'application/json' }, JSON.stringify({ version: 1 }))
+    await saver.started()
+    // The owner reloads, or comes back to the tab, while it runs.
+    const running = dom((await call('GET', ReviewRoute.guidelineAddress(), { cookie })).text)
+    const notice = () => running.querySelector('#trend-notice')!
+    expect([notice().hasAttribute('hidden'), notice().textContent, (running.querySelector('#write-trend') as HTMLButtonElement).disabled]).toEqual([false, ReviewPage.writingTrend(1), true])
+    expect(await poll(cookie)).toEqual({ kind: 'report', version: 1, state: 'running', text: ReviewPage.writingTrend(1) })
+    const MR = 'https://gitlab.example/factory/-/merge_requests/8'
+    saver.end({ saved: false, reason: 'Not saved: the merge step failed: All attempts fail: #2: 405 Method Not Allowed', mr: MR })
+    expect((await posting).status).toBe(503)
+    const failed = dom((await call('GET', ReviewRoute.guidelineAddress(), { cookie })).text)
+    const after = failed.querySelector('#trend-notice')!
+    expect([after.classList.contains('refused'), after.querySelector('span')!.textContent, after.querySelector('a')!.getAttribute('href'), (failed.querySelector('#write-trend') as HTMLButtonElement).disabled])
+      .toEqual([true, 'Not saved: the merge step failed: All attempts fail: #2: 405 Method Not Allowed', MR, false])
+    expect(await poll(cookie)).toMatchObject({ kind: 'report', version: 1, state: 'failed', mr: MR })
+  })
+
+  it('an Accept keeps running when the page is left: a reload of the proposal shows it saving with both answers off, and the poll says where it went', async () => {
+    const saver = new SlowSaver()
+    const cookie = await waiting(saver)
+    const posting = answer(cookie, { project, job_id: 'job-1', ts: NOW, answer: 'accept', base: 1 })
+    await saver.started()
+    const view = dom((await call('GET', ReviewRoute.proposalAddress(project, 'job-1'), { cookie })).text)
+    expect([view.querySelector('#answer-notice')!.textContent, (view.querySelector('#accept-proposal') as HTMLButtonElement).disabled, (view.querySelector('#reject-proposal') as HTMLButtonElement).disabled])
+      .toEqual([ReviewPage.savingWithReport(1), true, true])
+    saver.end({ saved: true, version: 2, mr: 'https://gitlab.example/factory/-/merge_requests/7' })
+    expect((await posting).status).toBe(200)
+    expect(await poll(cookie)).toEqual({ kind: 'accept', project, job_id: 'job-1', ts: NOW, state: 'saved', text: '', href: ReviewRoute.guidelineAddress(2), mr: 'https://gitlab.example/factory/-/merge_requests/7' })
+  })
 
   it('Accept saves the proposal shown through the saver, drops it, and sends the page to the new version', async () => {
     const saver = new Saver()
@@ -2154,6 +2208,37 @@ describe('the owner\'s answer to a proposal', () => {
     expect([page.notice.querySelector('span')!.textContent, page.notice.querySelector('a')!.getAttribute('href'), page.notice.classList.contains('refused'), page.button.disabled])
       .toEqual(['Not saved: the trend report for v2 could not be written: the report thread gave no answer', 'https://gitlab.example/factory/-/merge_requests/8', true, false])
     page.window.close()
+  })
+
+  it('a page opened while the report is written follows it through the poll: to the report when it is saved, or to why it was not', async () => {
+    const versions: GuidelineVersion[] = [{ version: 2, date: '2026-11-22', from_job: null, from_version: 1, text: 'Two.' }]
+    const read: GuidelineRead = { folder: '/factory/guideline', versions, current: versions[0]!, reason: null, reports: [] }
+    const run: SaveRun = { kind: 'report', version: 2, state: 'running', text: ReviewPage.writingTrend(2) }
+    const html = new ReviewPage('nonce').guideline(read, versions[0], [], undefined, run)
+    let save: SaveRun = run
+    const went: string[] = []
+    const browse = () => {
+      const virtualConsole = new VirtualConsole()
+      virtualConsole.on('jsdomError', error => { if (error.message.includes('navigation')) went.push(error.message) })
+      const window = new JSDOM(html, { runScripts: 'dangerously', virtualConsole, url: 'http://127.0.0.1:3083/review?tab=guideline', beforeParse: view => {
+        (view as unknown as { setInterval: unknown }).setInterval = () => 0
+        ;(view as unknown as { fetch: unknown }).fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ waiting: [], save }) })
+      } }).window
+      return { window, button: window.document.getElementById('write-trend') as HTMLButtonElement, notice: window.document.getElementById('trend-notice')! }
+    }
+    const tick = async (window: InstanceType<typeof JSDOM>['window']) => { window.dispatchEvent(new window.Event('focus')); await settle(); await settle(); await settle() }
+    const failing = browse()
+    expect([failing.button.disabled, failing.notice.textContent]).toEqual([true, ReviewPage.writingTrend(2)])
+    save = { ...run, state: 'failed', text: 'Not saved: the merge step failed: x', mr: 'https://gitlab.example/factory/-/merge_requests/9' }
+    await tick(failing.window)
+    expect([failing.button.disabled, failing.notice.querySelector('span')!.textContent, failing.notice.classList.contains('refused'), went.length]).toEqual([false, 'Not saved: the merge step failed: x', true, 0])
+    failing.window.close()
+    save = run
+    const saving = browse()
+    save = { ...run, state: 'saved', text: '', href: ReviewRoute.guidelineAddress(2) }
+    await tick(saving.window)
+    expect(went.length).toBe(1)
+    saving.window.close()
   })
 })
 

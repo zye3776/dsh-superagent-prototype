@@ -560,7 +560,7 @@ describe('helpers and documentation lookups', () => {
     expect(brief).toContain('rests on more than 3 project files you have not read, you must check those files with ask_helper (engine "claude") instead of reading them yourself')
     expect(brief).toContain('This holds whatever risk you grade; it is waived only when the gate itself sorted the request into tier 3, where helpers are refused.')
     expect(brief).toContain('engine "codex" reads no file: it answers only from the text you give it.')
-    expect(brief).toContain('docs_lookup looks up a tool\'s or library\'s public documentation, only within the first 10 seconds of a request. Send only its name and one general question')
+    expect(brief).toContain('docs_lookup looks up a tool\'s or library\'s public documentation, at most 3 times per request and only within the first 10 seconds of it. Send only its name and one general question')
     expect(brief).not.toMatch(/subagent|wait_agent/)
     // A guard file with the judge variant but without HelperCommand: the lookup only.
     const lookups = fakeDsh(), noHelpers = await new JudgeSessions(lookups.ctx, withJudgeTools().source).open(project, 's1')
@@ -854,6 +854,22 @@ describe('helpers and documentation lookups', () => {
     await judge.ask('q', new AbortController().signal)
     expect(seen[0]).toBeUndefined()
     expect(seen[1]).toMatch(/lookups start only within the first 10 seconds of a request\. Answer with what you have/)
+  })
+
+  it('refuses a fourth documentation lookup in one question, and a new question gets three again (DW-16)', async () => {
+    const seen: (string | undefined)[][] = []
+    const lookup = { service: 'deepwiki', name: 'facebook/react', question: 'How?' }
+    const dsh = fakeDsh((_text, run) => {
+      seen.push([1, 2, 3, 4].map(() => run({ name: 'docs_lookup', arguments: lookup })))
+      return 'ok'
+    })
+    const judge = await new JudgeSessions(dsh.ctx, withJudgeTools().source, { now: () => 0 }).open(project, 's1')
+    await judge.ask('q1', new AbortController().signal)
+    await judge.ask('q2', new AbortController().signal)
+    for (const answers of seen) {
+      expect(answers.slice(0, 3)).toEqual([undefined, undefined, undefined])
+      expect(answers[3]).toMatch(/at most 3 documentation lookups per question/)
+    }
   })
 
   it('gives a judge whose Session could not be titled its tools and the helper brief all the same', async () => {

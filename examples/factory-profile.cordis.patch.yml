@@ -57,12 +57,11 @@
     # ZEES_FACTORY_DIR and its origin). Optional: left out, nothing is saved (Accept and "Write trend report" are refused) and the
     # guideline is read from main. When set, every save step uses this branch (the fetch, the commit it starts from, the "moved on"
     # check, the version number, the merge request's target and the merge), and the guideline every session starts with, the review
-    # page's versions and the trend report's input are read from it too, so sessions DSH starts see an accepted version. While Epic 3
-    # is built it names a trial branch, and main or the remote's default branch is refused; it is switched to main only when Epic 3
-    # moves to main.
-    # review:
-    #   orca: /opt/homebrew/bin/orca
-    #   saveBranch: zty3776/epic-3-guideline-trial
+    # page's versions and the trend report's input are read from it too, so sessions DSH starts see an accepted version. Since Epic 3
+    # moved to main it is main: each save merges into main through its own merge request (AD-18).
+    review:
+      # orca: /opt/homebrew/bin/orca
+      saveBranch: main
     # The factory's built tier sorter file. Every action a worker asks about first (POST /ask) is sorted with it, so the ask is
     # judged and recorded at the checking tier the factory's gate would give the real call. There is no default: without it an
     # ask has no gate tier and the judge's own grade sets its tier (nothing is refused). It is loaded on the first ask, and a

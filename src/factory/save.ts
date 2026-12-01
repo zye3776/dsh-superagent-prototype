@@ -18,12 +18,10 @@
  * When a step fails the save stops there and says which step failed; nothing done before is undone, so a merge request that was opened stays open.
  * The worktree is removed in every case. git and glab run only through the runner they are given; tests give one that reaches no real remote.
  *
- * Until Epic 3 moves to main, the branch saved to is not `main`: it is the save branch the `review.saveBranch` setting names, a trial branch on
- * the factory repository's remote (owner, 2026-11-27: "Factory repo, trial branch"). Every step above runs on that branch instead of `main`: the
- * fetch, the commit the worktree is made from, the "moved on" check, the version number, the merge request's target and the merge. While it is set
- * the guideline is read from that branch too, so an accepted version reaches the next session. Unset, nothing is saved and the guideline is read
- * from `main`. It is switched to `main` only when the owner moves Epic 3 to `main`; until then `TrialBranchGuard` refuses a save branch that is
- * `main` or the remote's default branch.
+ * The branch saved to is the save branch the `review.saveBranch` setting names, on the factory repository's remote; since Epic 3 moved to `main`
+ * that is `main` (AD-18). Every step above runs on that branch: the fetch, the commit the worktree is made from, the "moved on" check, the version
+ * number, the merge request's target and the merge. While it is set the guideline is read from that branch too, so an accepted version reaches the
+ * next session. Unset, nothing is saved and the guideline is read from `main`.
  */
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, accessSync, constants, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -209,34 +207,12 @@ export class SaveBranchName {
 }
 
 /**
- * Until Epic 3 moves to main only: the save branch is never `main` and never the remote's default branch, so no save pushes to or merges into
- * `main` while the epic is built (owner: "never push or merge to main"). It asks the remote which branch its default is (`git ls-remote --symref`);
- * when that cannot be told, the save is refused too.
- * At the move to main, delete this class and its one call in `RemoteGuidelineRecords.saveTarget`, then set `review.saveBranch` to `main`.
- */
-export class TrialBranchGuard {
-  static readonly IS_MAIN = 'the save branch (review.saveBranch) is main or the remote\'s default branch; until Epic 3 moves to main, saves go only to a trial branch'
-  static readonly NO_DEFAULT = 'the remote\'s default branch could not be told, so the save branch could not be checked against it'
-  /** Rejects with `RecordsRefusal(503)` when `remote`'s branch is `main`, `master`, `<remote>/…` or the remote's default branch (any case), or when the default cannot be told. */
-  static async check(remote: FactoryRemote): Promise<void> {
-    // Compared without case: on a file system that ignores case, `Main` would share the local copy of `main`.
-    const branch = remote.branch.toLowerCase()
-    if (branch === 'main' || branch === 'master' || branch.startsWith(`${remote.remote.toLowerCase()}/`)) throw new RecordsRefusal(503, TrialBranchGuard.IS_MAIN)
-    const listed = await remote.git(['ls-remote', '--symref', '--', remote.remote, 'HEAD'], FactoryRemote.NETWORK_MS)
-    // `ref: refs/heads/<default>\tHEAD`
-    const found = listed.ok ? /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(listed.stdout) : null
-    if (found === null) throw new RecordsRefusal(503, TrialBranchGuard.NO_DEFAULT)
-    if (found[1]!.toLowerCase() === branch) throw new RecordsRefusal(503, TrialBranchGuard.IS_MAIN)
-  }
-}
-
-/**
  * The factory's records module, but with the decision guideline read from the factory repository's remote `main` (its save branch while one is set) instead of a checkout.
  * The factory's own guideline reader is still asked first, only to find the repository (its `folder` is `<repository>/guideline`); with no repository
  * found, its answer and reason are kept. A factory folder that is not a git repository at all is no checkout of the factory repository and has no
  * remote: its own `guideline/` folder is read, as the factory's reader reads it (design default).
  *
- * The save branch (`saveBranch`, the `review.saveBranch` setting; owner, 2026-11-27: "Factory repo, trial branch") is the branch of the factory
+ * The save branch (`saveBranch`, the `review.saveBranch` setting) is the branch of the factory
  * repository's remote that Accept and "Write trend report" save to. One setting decides both sides: while it is set, the guideline is also read from
  * that branch, so the sessions, the review page, the trend report's input and the start-up fetch all see what was saved. While it is unset, the
  * guideline is read from `main` and nothing can be saved.
@@ -258,15 +234,13 @@ export class RemoteGuidelineRecords extends FactoryRecordsModule {
     this.saveBranch = options.saveBranch
   }
   /**
-   * The factory repository's remote for a save, on the save branch, checked: rejects with `RecordsRefusal(503)` while no save branch is set, and
-   * while `TrialBranchGuard` refuses it, before any save step runs.
+   * The factory repository's remote for a save, on the save branch, checked: rejects with `RecordsRefusal(503)` while no save branch is set
+   * or the factory folder is not a repository, before any save step runs.
    */
   async saveTarget(): Promise<FactoryRemote> {
     if (this.saveBranch === undefined) throw new RecordsRefusal(503, GuidelineSaver.NO_SAVE_BRANCH)
     const remote = await this.factoryRemote()
     if (!await remote.isRepository()) throw new RecordsRefusal(503, RemoteGuidelineRecords.NOT_A_REPOSITORY)
-    // Until Epic 3 moves to main only; drop this line with the guard then.
-    await TrialBranchGuard.check(remote)
     return remote
   }
   /** The factory repository's remote, on the save branch while one is set, else on `main`. Rejects with `RecordsRefusal(503)` when the repository was not found. */
@@ -513,7 +487,7 @@ export class TrendReports {
 export class GuidelineSaver {
   static readonly NOT_SAVED = 'Not saved: '
   static readonly NO_REPORTS = 'writing a trend report is not set up here'
-  /** Saves go only to the save branch the owner names, a trial branch until Epic 3 moves to main; with none named, nothing is saved (AD-18). */
+  /** Saves go only to the save branch the owner names, `main` since Epic 3 moved to main; with none named, nothing is saved (AD-18). */
   static readonly NO_SAVE_BRANCH = 'no save branch is set (review.saveBranch)'
   private readonly records: Pick<RemoteGuidelineRecords, 'saveBranch' | 'saveTarget' | 'maskerFor'>
   private readonly repo: FactoryRepoSave

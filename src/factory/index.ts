@@ -8,7 +8,7 @@
  * `job_start` names the version (`guideline.ts`). The guideline is read from the factory repository's remote `main`, never from a checkout, and the
  * page's Accept saves a new version through a merge request the fork merges at once (`save.ts`), with the trend report of the version it
  * replaces in the same commit; the page's "Write trend report" saves the current version's report the same way (`trends.ts`). Saves go only to
- * the factory repository's branch `review.saveBranch` names, a trial branch until Epic 3 moves to main, and while it is set the guideline is read
+ * the factory repository's branch `review.saveBranch` names, `main` since Epic 3 moved to main, and while it is set the guideline is read
  * from that branch instead of `main`; unset, nothing is saved.
  * It runs on its own, without the main plugin.
  */
@@ -60,7 +60,7 @@ export const Config = s.object({
     glab: s.string().pattern(/^\//)
       .description('The glab program that opens and merges the merge request of an accepted guideline version. Absolute path, optional; when set, only this file is used. Without it DSH looks for glab on PATH, then at /opt/homebrew/bin/glab, once when it starts. With none found, Accept is refused and nothing is saved.'),
     saveBranch: s.string().pattern(SaveBranchName.PATTERN)
-      .description('The branch of the factory repository\'s remote that Accept and "Write trend report" save to: a plain branch name, such as zty3776/epic-3-guideline-trial. Optional. The repository is always the factory repository, found through ZEES_FACTORY_DIR and its origin. Every save step uses this branch: the fetch, the commit the save starts from, the check that it did not move on, the version number, the merge request\'s target and the merge. While it is set, the decision guideline is read from this branch too: every session\'s starting guideline, the review page\'s versions and the trend report\'s input, so a session started after an Accept gets the new version. While it is unset, nothing is saved: Accept and "Write trend report" are refused, and the guideline is read from main. While Epic 3 is built it names a trial branch, and main or the remote\'s default branch is refused; it is switched to main only when the owner moves Epic 3 to main.'),
+      .description('The branch of the factory repository\'s remote that Accept and "Write trend report" save to: a plain branch name, such as main. Optional. The repository is always the factory repository, found through ZEES_FACTORY_DIR and its origin. Every save step uses this branch: the fetch, the commit the save starts from, the check that it did not move on, the version number, the merge request\'s target and the merge. While it is set, the decision guideline is read from this branch too: every session\'s starting guideline, the review page\'s versions and the trend report\'s input, so a session started after an Accept gets the new version. While it is unset, nothing is saved: Accept and "Write trend report" are refused, and the guideline is read from main. While Epic 3 is built it names a trial branch, and main or the remote\'s default branch is refused; it is switched to main only when the owner moves Epic 3 to main.'),
   }).default({}).description('The review page\'s review talk, its Accept and the branch Accept saves to.'),
 })
 export type FactoryConfig = ReturnType<typeof Config>

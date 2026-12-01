@@ -1,4 +1,7 @@
-/** Browser plugin entry point registering the sidebar icon, main management panel, and Plugin Manager config view. */
+/**
+ * Browser plugin entry point registering the sidebar icon, main management panel and Plugin Manager config view. The "Review" link at the foot
+ * of DSH's sidebar is a package of its own, `packages/review-link`, so a profile without this plugin still gets it.
+ */
 import { useCallback, useEffect, useRef } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -46,7 +49,7 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
 }
 
 export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
-/** Registers the panel, sidebar icon, and Plugin Manager config view; `configForms` is optional (without it, machine settings are read-only). */
+/** Registers the panel, sidebar icon and Plugin Manager config view; `configForms` is optional (without it, machine settings are read-only). */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)

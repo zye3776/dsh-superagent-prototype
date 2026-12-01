@@ -101,15 +101,18 @@ it('defines the factory\'s judge preset, off unless a profile turns it on: a she
   expect(judge.plugins.map(item => item.id)).not.toContain('delegation')
 })
 
-it('turns the judge preset and the factory route on in the factory\'s example profile, and names the guard file', () => {
+it('turns the judge preset and the factory route on in the factory\'s example profile, and names the guard file, the mask file and the job log file', () => {
   const example = readFileSync(join(import.meta.dirname, '..', 'examples', 'factory-profile.cordis.patch.yml'), 'utf8')
   expect(example).toMatch(/^- id: dsh-superagent-judge-preset\n  disabled: false$/m)
   // Story 2.25: story 2.22's helper preset is gone.
   expect(example).not.toContain('dsh-superagent-judge-helper-preset')
   expect(example).toMatch(/^- id: dsh-superagent-factory\n  disabled: false$/m)
+  // The review page's link is its own package's row, on, since the main plugin's row (which would carry it) is off here.
+  expect(example).toMatch(/^- id: dsh-superagent-review-link\n  disabled: false$/m)
   // The prototype's own runtimes, the GitHub-bound one among them, stay off in the factory's profile.
   for (const id of ['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu']) expect(example).toMatch(new RegExp(`^- id: ${id}\\n  disabled: true$`, 'm'))
   expect(example).toMatch(/^    guardModule: <absolute path of lib\/dist\/judgeGuard\.js /m)
   expect(example).toMatch(/^    maskModule: <absolute path of lib\/dist\/decisionMask\.js /m)
+  expect(example).toMatch(/^    recordsModule: <absolute path of lib\/dist\/jobLog\.js /m)
   expect(example).toMatch(/^    tierModule: <absolute path of lib\/dist\/gateTier\.js /m)
 })

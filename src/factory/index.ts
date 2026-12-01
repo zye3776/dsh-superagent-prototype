@@ -1,23 +1,43 @@
 /**
  * Factory plugin entry: mounts the `/assess` route the factory's hooks ask for a decision, and keeps the read-only judge Sessions that `ModelJudge` asks for each one.
+ * Each run of the plugin is one job in the job log: its start, each permission answer, each message into or out of the main session, and its stop
+ * (`job.ts`, `mainsession.ts`). It also mounts the owner's review page at `/review`, whose "Start review talk" prepares a job's review talk and opens
+ * it in Orca (`talk.ts`) and whose `/review/proposal` takes the talk's proposed guideline text back. The page has no sign-in of its own: DSH's connection
+ * service lets the owner's browser in with DSH's own sign-in, and while DSH has no connection service the page refuses every browser request.
+ * Every model thread it runs, the main session and each judge thread, starts with the owner's current decision guideline in its system prompt, and
+ * `job_start` names the version (`guideline.ts`). The guideline is read from the factory repository's remote `main`, never from a checkout, and the
+ * page's Accept saves a new version through a merge request the fork merges at once (`save.ts`), with the trend report of the version it
+ * replaces in the same commit; the page's "Write trend report" saves the current version's report the same way (`trends.ts`). Saves go only to
+ * the factory repository's branch `review.saveBranch` names, a trial branch until Epic 3 moves to main, and while it is set the guideline is read
+ * from that branch instead of `main`; unset, nothing is saved.
  * It runs on its own, without the main plugin.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-workspace'
 import s from '@deepseek-ai/schemastery'
 import { PendingApprovals } from './approvals.ts'
 import { AssessRoute } from './assess.ts'
 import { DecisionWriter, FactoryMaskModule } from './decisions.ts'
+import { GuidelineSection } from './guideline.ts'
+import { FactoryJob } from './job.ts'
 import { FactoryGuardModule, JudgeSessions } from './judge.ts'
+import { MainSessionWatch } from './mainsession.ts'
+import { JobRecorder } from './records.ts'
+import { ReviewPage, ReviewRoute } from './review.ts'
+import { FactoryRepoSave, GlabProgram, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from './save.ts'
+import { ExecFileRunner, OrcaLauncher, ReviewTalks } from './talk.ts'
 import { FactoryTierModule } from './tier.ts'
 import { SharedTokenFile } from './token.ts'
+import { TrendWriter } from './trends.ts'
 import { ModelJudge } from './verdict.ts'
 
 export const name = 'dsh-superagent-factory'
-export const inject = ['webServer', 'agents', 'sessionController', 'workspaceRegistry', 'permissionPresets']
+export const inject = ['webServer', 'agents', 'sessionController', 'workspaceRegistry', 'permissionPresets', 'systemPrompt']
 /** Plugin configuration of the dsh-superagent-factory entry. */
 export const Config = s.object({
   projects: s.array(s.string().pattern(/^\//)).default([])
@@ -28,27 +48,89 @@ export const Config = s.object({
     .description('The factory\'s built mask file, lib/dist/decisionMask.js in the factory\'s folder. Absolute path, no default; every decision is masked with it before it is written, and without it the route answers 503.'),
   guardModule: s.string().pattern(/^\//)
     .description('The factory\'s built judge guard file, lib/dist/judgeGuard.js in the factory\'s folder. Absolute path, no default; every tool call of a judge Session is checked with it, and without it no judge Session is opened and the route answers 503.'),
+  recordsModule: s.string().pattern(/^\//)
+    .description('The factory\'s built job log file, lib/dist/jobLog.js in the factory\'s folder. Absolute path, no default; every job log line and every comment of the review page is masked with it before it is written, and the review page reads the records and the decision guideline\'s versions with it. A review talk\'s files are masked with it too, and its tool server is lib/dist/proposeServer.js next to it. Without it no job log line or comment is written and the review page answers 503.'),
   tierModule: s.string().pattern(/^\//)
     .description('The factory\'s built tier sorter file, lib/dist/gateTier.js in the factory\'s folder. Absolute path, no default; every action a worker asks about first (POST /ask) is sorted with it into the checking tier the factory\'s gate would give the real call. Without it an ask has no gate tier and the judge\'s grade sets its tier; it is never a reason to refuse.'),
   approvalSeconds: s.number().min(PendingApprovals.MIN_SECONDS).max(PendingApprovals.MAX_SECONDS).step(1).default(PendingApprovals.DEFAULT_SECONDS)
     .description('How long an approval a worker asked for before acting (POST /ask) is held for the factory\'s hook to claim (POST /claim), in seconds. Held in memory only; a restart drops them.'),
+  review: s.object({
+    orca: s.string().pattern(/^\//)
+      .description('The orca program that opens a review talk in Orca. Absolute path, optional; when set, only this file is used. Without it DSH looks for orca on PATH, then at /opt/homebrew/bin/orca, once when it starts. With none found, "Start review talk" is refused.'),
+    glab: s.string().pattern(/^\//)
+      .description('The glab program that opens and merges the merge request of an accepted guideline version. Absolute path, optional; when set, only this file is used. Without it DSH looks for glab on PATH, then at /opt/homebrew/bin/glab, once when it starts. With none found, Accept is refused and nothing is saved.'),
+    saveBranch: s.string().pattern(SaveBranchName.PATTERN)
+      .description('The branch of the factory repository\'s remote that Accept and "Write trend report" save to: a plain branch name, such as zty3776/epic-3-guideline-trial. Optional. The repository is always the factory repository, found through ZEES_FACTORY_DIR and its origin. Every save step uses this branch: the fetch, the commit the save starts from, the check that it did not move on, the version number, the merge request\'s target and the merge. While it is set, the decision guideline is read from this branch too: every session\'s starting guideline, the review page\'s versions and the trend report\'s input, so a session started after an Accept gets the new version. While it is unset, nothing is saved: Accept and "Write trend report" are refused, and the guideline is read from main. While Epic 3 is built it names a trial branch, and main or the remote\'s default branch is refused; it is switched to main only when the owner moves Epic 3 to main.'),
+  }).default({}).description('The review page\'s review talk, its Accept and the branch Accept saves to.'),
 })
 export type FactoryConfig = ReturnType<typeof Config>
 export function apply(ctx: Context, config: FactoryConfig): void {
-  // The judge's helpers are Claude Code and Codex processes its ask_helper tool starts (helpers.ts), not DSH agents, so no global guard is needed for them.
+  // This run of the plugin is one job. Its lines are written as things happen; `FactoryJob` never rejects, so DSH works with or without them.
+  const warn = (message: string) => { ctx.logger.warn('dsh-superagent-factory: %s', message) }
+  let folder: string | undefined
+  // Asking for the start folder throws when that folder was deleted since.
+  try { folder = process.cwd() } catch { /* told below */ }
+  if (folder === undefined) warn('No job_start line was written: the folder DSH was started in is gone')
+  // The guideline comes from the factory repository's remote branch (main, or the save branch), so a version merged there reaches the next session (AD-18).
+  const runner = new ExecFileRunner()
+  // With `review.saveBranch` set, the guideline is read from that branch, where Accept saves, so a saved version reaches the next session.
+  const records = new RemoteGuidelineRecords(config.recordsModule, { runner, saveBranch: config.review?.saveBranch })
+  // Once, in the background: the first sessions read the last fetched branch until it lands. A failure only means an older copy is read.
+  void records.factoryRemote().then(async remote => {
+    if (!await remote.isRepository()) return
+    const fetched = await remote.fetch()
+    if (!fetched.ok) warn(`The ${remote.branch} branch of the factory repository could not be fetched; the guideline is read from the last fetched copy`)
+  }, () => { /* no factory repository: the guideline section says so */ })
+  // Before any session exists, so every agent DSH creates gets the guideline, judges included.
+  const guideline = new GuidelineSection(records, warn)
+  guideline.install(ctx)
+  const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) })
+  new MainSessionWatch(job).install(ctx)
+  ctx.effect(() => () => job.stop(), 'factory: job stop')
   const judges = new JudgeSessions(ctx, new FactoryGuardModule(config.guardModule))
-  const route = new AssessRoute(config.projects ?? [], new SharedTokenFile(config.tokenFile ?? SharedTokenFile.DEFAULT_PATH), new ModelJudge(judges), undefined,
+  const tokens = new SharedTokenFile(config.tokenFile ?? SharedTokenFile.DEFAULT_PATH)
+  // The judge's helpers are Claude Code and Codex processes its ask_helper tool starts (helpers.ts), not DSH agents, so no global guard is needed for them.
+  const route = new AssessRoute(config.projects ?? [], tokens, new ModelJudge(judges), undefined,
     new DecisionWriter(new FactoryMaskModule(config.maskModule)), new PendingApprovals(config.approvalSeconds ?? PendingApprovals.DEFAULT_SECONDS),
-    new FactoryTierModule(config.tierModule, text => ctx.logger.warn(text)))
+    new FactoryTierModule(config.tierModule, text => ctx.logger.warn(text)), job)
   ctx.effect(() => route.register(ctx), 'factory: assess, ask and claim routes')
   ctx.logger.info('dsh-superagent-factory serves POST %s, %s and %s for %d project(s)', AssessRoute.PATH, AssessRoute.ASK_PATH, AssessRoute.CLAIM_PATH, route.projectCount)
+  // A review talk's folder is outside every repository; its propose server is the factory's `lib/dist/proposeServer.js`, next to the job log file.
+  const talks = new ReviewTalks({ records, tokenFile: tokens.path, words: ReviewPage, orca: new OrcaLauncher({ program: OrcaLauncher.find(config.review?.orca) }) })
+  // A trend report is written by a one-off judge Session, read-only like every judge, with the guideline in its system prompt like every thread.
+  const reports = new TrendReports({ author: new TrendWriter({ opener: judges, projects: config.projects ?? [] }), records, projects: config.projects ?? [] })
+  const saver = new GuidelineSaver({ records, repo: new FactoryRepoSave({ glab: GlabProgram.find(config.review?.glab) }), reports })
+  const review = new ReviewRoute(config.projects ?? [], tokens, records, undefined, talks, saver)
+  ctx.effect(() => review.register(ctx), 'factory: review page')
+  // Optional, so `/assess` and the job log work without it: the review page asks DSH's connection service while DSH has it.
+  // `connection.authentication` too: cordis refuses `admit`'s read of it from a context that did not inject it (seen on DSH 0.2.3).
+  ctx.inject(['connection', 'connection.authentication'], child => { child.effect(() => review.signIn.use(child.connection), 'factory: review page sign-in') })
 }
 export { PendingApprovals, type ApprovalClaim, type HeldApproval } from './approvals.ts'
-export { AssessRoute, StubJudge, TempFactsShape, type AskRequest, type AssessRequest, type ClaimRequest, type Judge, type TempFacts, type TempPathFact, type TokenSource, type Verdict } from './assess.ts'
+export { AssessRoute, StubJudge, TempFactsShape, type AnswerLog, type AskRequest, type AssessRequest, type ClaimRequest, type Judge, type TempFacts, type TempPathFact, type TokenSource, type Verdict } from './assess.ts'
 export { DecisionsFile, DecisionWriter, FactoryMaskModule, TierChoice, type Decision, type DecisionLine, type DecisionMasker, type MaskSource } from './decisions.ts'
 export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher } from './docs.ts'
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
+export { GuidelineSection, type GuidelineAgent } from './guideline.ts'
+export { FactoryJob, type JobAnswer, type JobGuideline } from './job.ts'
+export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
 export { FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
+export {
+  FactoryRecordFile, FactoryRecordsModule, JobRecorder, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogKind, type JobLogLine, type JobsSource, type JobStep,
+  type ProjectJobs, type ReadJobLog, type RecordedJob, type RecordsMasker, type RecordsReader, type RecordsSource, type ReviewLine, type TrendReport, type StepAsked, type StepDetail,
+  type StepOutcome, type StepSource, type StepWhy, type TimelineStep,
+} from './records.ts'
+export { TextDiff, type DiffLine, type DiffMark, type DiffSides } from './diff.ts'
+export { JobComments, ReviewAccess, ReviewPage, ReviewRefusal, ReviewRoute, ReviewSignIn, type GuidelineAnswerer, type ReviewConnection, type ReviewTokenSource, type ReviewView } from './review.ts'
+export {
+  FactoryRemote, FactoryRepoSave, GlabProgram, GuidelineFile, GuidelineSaver, RemoteGuidelineRecords, TrendReports, type GuidelineSaved, type RepoChange, type SaveFile, type SaveOutcome, type SaveStep,
+} from './save.ts'
+export { TrendPrompt, TrendReportFile, TrendWriter, type TrendAuthor, type TrendInput, type WrittenTrend } from './trends.ts'
+export {
+  ExecFileRunner, GuidelineProposals, OrcaLauncher, ReviewTalks, TalkComments, TalkFolder, TalkOpening, TalkRefusal, TalkTexts, type GuidelineProposal, type OrcaRun, type OrcaRunner, type RunOptions,
+  type ReviewTalksOptions, type StepWords,
+  type TalkServer, type TalkStart, type TalkState,
+} from './talk.ts'
 export { FactoryTierModule, type GateTierOfAsk, type TierSortFields, type TierSource } from './tier.ts'
 export { SharedTokenFile } from './token.ts'
 export { TokenTally, type TalliedEvent } from './usage.ts'

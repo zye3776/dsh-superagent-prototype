@@ -270,26 +270,29 @@ it('refuses any method but POST, a Host header that is not loopback and a browse
 })
 
 it('is a plugin that needs the web server and DSH\'s Session services, and mounts the route for the configured projects', () => {
-  expect([plugin.name, plugin.inject]).toEqual(['dsh-superagent-factory', ['webServer', 'agents', 'sessionController', 'workspaceRegistry', 'permissionPresets']])
-  expect(plugin.Config({ guardModule: '/factory/lib/dist/judgeGuard.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, guardModule: '/factory/lib/dist/judgeGuard.js', approvalSeconds: 120 })
+  expect([plugin.name, plugin.inject]).toEqual(['dsh-superagent-factory', ['webServer', 'agents', 'sessionController', 'workspaceRegistry', 'permissionPresets', 'systemPrompt']])
+  expect(plugin.Config({ guardModule: '/factory/lib/dist/judgeGuard.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, guardModule: '/factory/lib/dist/judgeGuard.js', approvalSeconds: 120, review: {} })
   expect(() => plugin.Config({ guardModule: 'relative/judgeGuard.js' })).toThrow()
-  expect(plugin.Config({ projects: [project], tokenFile: tokenPath() })).toEqual({ projects: [project], tokenFile: tokenPath(), approvalSeconds: 120 })
-  expect(plugin.Config({ maskModule: maskPath() })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, maskModule: maskPath(), approvalSeconds: 120 })
+  expect(plugin.Config({ projects: [project], tokenFile: tokenPath() })).toEqual({ projects: [project], tokenFile: tokenPath(), approvalSeconds: 120, review: {} })
+  expect(plugin.Config({ maskModule: maskPath() })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, maskModule: maskPath(), approvalSeconds: 120, review: {} })
   expect(() => plugin.Config({ maskModule: 'relative/decisionMask.js' })).toThrow()
-  expect(plugin.Config({ tierModule: '/factory/lib/dist/gateTier.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, tierModule: '/factory/lib/dist/gateTier.js', approvalSeconds: 120 })
+  expect(plugin.Config({ tierModule: '/factory/lib/dist/gateTier.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, tierModule: '/factory/lib/dist/gateTier.js', approvalSeconds: 120, review: {} })
   expect(() => plugin.Config({ tierModule: 'relative/gateTier.js' })).toThrow()
-  expect(plugin.Config({})).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, approvalSeconds: 120 })
+  expect(plugin.Config({})).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, approvalSeconds: 120, review: {} })
   expect(plugin.Config({ approvalSeconds: 600 }).approvalSeconds).toBe(600)
   for (const seconds of [0, 601, 1.5]) expect(() => plugin.Config({ approvalSeconds: seconds }), String(seconds)).toThrow()
+  expect(plugin.Config({ review: { orca: '/opt/homebrew/bin/orca' } }).review).toEqual({ orca: '/opt/homebrew/bin/orca' })
+  expect(() => plugin.Config({ review: { orca: 'orca' } })).toThrow()
   expect(SharedTokenFile.DEFAULT_PATH).toBe(join(homedir(), '.config', 'zees-factory', 'superagent-token'))
   expect(() => plugin.Config({ projects: ['relative'] })).toThrow()
   expect(() => plugin.Config({ tokenFile: 'relative/token' })).toThrow()
   const registered: Route[] = []
   const dispose = vi.fn()
   const ctx = { webServer: { host: '127.0.0.1', port: 3083, register: (route: Route) => { registered.push(route); return dispose } },
-    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn() }, tools: { guard: vi.fn(() => () => {}) } }
+    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn(), warn: vi.fn() }, on: vi.fn(), inject: () => () => {}, tools: { guard: vi.fn(() => () => {}) } }
   plugin.apply(ctx as never, plugin.Config({ projects: [project] }))
-  expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim'])
+  // The review page's six addresses come after the assess, ask and claim routes (tests/factory-review.spec.ts).
+  expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim', '/review', '/review/comment', '/review/talk', '/review/proposal', '/review/answer', '/review/trends'])
   // Story 2.25: the judge's helpers are processes its own tool starts, not DSH agents, so the plugin puts no global guard on DSH's tools.
   expect(ctx.tools.guard).not.toHaveBeenCalled()
 })
@@ -302,7 +305,7 @@ it('is a plugin that reads the shared token from the configured token file, mask
   const registered: Route[] = []
   const dsh = fakeDsh(judgeReply)
   const ctx = { ...dsh.ctx, webServer: { host: '127.0.0.1', port: 3083, register: (route: Route) => { registered.push(route); return () => {} } },
-    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn() }, tools: { guard: vi.fn(() => () => {}) } }
+    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn(), warn: vi.fn() }, on: vi.fn(), inject: () => () => {}, tools: { guard: vi.fn(() => () => {}) } }
   // Without a guard module the plugin's route opens no judge Session and writes nothing.
   plugin.apply(ctx as never, plugin.Config({ projects: [project], tokenFile: configured, maskModule: maskPath() }))
   const unguarded = direct('127.0.0.1', { [SharedTokenFile.HEADER]: OTHER_TOKEN })
@@ -589,7 +592,7 @@ it('holds an approve for the configured approvalSeconds when it runs as the plug
   const registered: Route[] = []
   const dsh = fakeDsh(judgeReply)
   const ctx = { ...dsh.ctx, webServer: { host: '127.0.0.1', port: 3083, register: (route: Route) => { registered.push(route); return () => {} } },
-    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn() }, tools: { guard: vi.fn(() => () => {}) } }
+    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn(), warn: vi.fn() }, on: vi.fn(), inject: () => () => {}, tools: { guard: vi.fn(() => () => {}) } }
   const guardPath = join(root, 'fake-guard.mjs')
   writeFileSync(guardPath, 'export const JudgeToolGuard = { forHome: () => ({ check: () => undefined }) }\n')
   plugin.apply(ctx as never, plugin.Config({ projects: [project], tokenFile: tokenPath(), maskModule: maskPath(), guardModule: guardPath, approvalSeconds: 30 }))
@@ -1039,7 +1042,7 @@ it('sorts asks with the configured tierModule when it runs as the plugin', async
   const registered: Route[] = []
   const dsh = fakeDsh(judgeReply)
   const ctx = { ...dsh.ctx, webServer: { host: '127.0.0.1', port: 3083, register: (route: Route) => { registered.push(route); return () => {} } },
-    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn() }, tools: { guard: vi.fn(() => () => {}) } }
+    effect: (effect: () => () => void) => effect(), logger: { info: vi.fn(), warn: vi.fn() }, on: vi.fn(), inject: () => () => {}, tools: { guard: vi.fn(() => () => {}) } }
   const guardPath = join(root, 'fake-guard.mjs')
   writeFileSync(guardPath, 'export const JudgeToolGuard = { forHome: () => ({ check: () => undefined }) }\n')
   writeFileSync(tierPath(), FAKE_TIER)

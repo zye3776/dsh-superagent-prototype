@@ -51,11 +51,13 @@ export interface JudgeTools { guard: JudgeGuard; documentation: DocumentationBod
 /**
  * A judge's answer to one question: its text, the full paths of the files it read with the `read` tool while it answered, in the order it first read them, and the
  * tokens the answer used, counted by `TokenTally` from the events the judge Session recorded between the question and the end of its turn.
+ * `model` is the provider and model the Session's request header names after the answer, when it names them.
  */
 export interface JudgeReply {
   text: string; reads: string[]; tokens: number
   /** The full paths of the files the judge's helpers read for this answer and the judge did not, in the order first read. */
   helperReads?: string[]
+  model?: { provider: string; model: string }
 }
 /** A judge as the one who asks it sees it: the brief, one question at a time, and whether it ever read a file. */
 export type AskedJudge = Pick<JudgeSession, 'brief' | 'consult' | 'readPath' | 'pathOf'>
@@ -377,9 +379,12 @@ export class JudgeSession {
     // Only the events of this question: the Session also holds the events of every question before it.
     const events = agent.session.snapshotEvents().slice(before)
     const last = events.filter(event => event.type === 'assistant/message').at(-1)
+    // The model the Session asked, as its request header names it; a stand-in Session without a header names none.
+    const config = agent.session.requestHeader?.()?.config
+    const model = typeof config?.provider === 'string' && typeof config.model === 'string' ? { model: { provider: config.provider, model: config.model } } : {}
     return { text: last?.type === 'assistant/message' ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : '',
       reads: [...reads], tokens: TokenTally.of(events),
-      helperReads: question.helperReads.filter(path => !reads.includes(path)) }
+      helperReads: question.helperReads.filter(path => !reads.includes(path)), ...model }
   }
 }
 
@@ -415,9 +420,11 @@ export class JudgeSessions implements JudgeOpener {
   constructor(private readonly ctx: Pick<Context, 'sessionController' | 'workspaceRegistry' | 'permissionPresets'>, private readonly guards: GuardSource,
     private readonly options: { now?: () => number; fetcher?: Fetcher; spawner?: HelperSpawner; fence?: () => string } = {}) {}
 
+  /** How every judge Session's id begins, so other code can tell a judge from the owner's own Sessions. */
+  static readonly PREFIX = 'factory-judge-'
   /** The DSH Session id of one pair: the same on every run, and it says nothing of the project's path. */
   static idOf(project: string, sessionId: string): string {
-    return `factory-judge-${createHash('sha256').update(`${project}\n${sessionId}`).digest('hex').slice(0, 16)}`
+    return `${JudgeSessions.PREFIX}${createHash('sha256').update(`${project}\n${sessionId}`).digest('hex').slice(0, 16)}`
   }
   /** How many judges were opened so far. */
   get count(): number { return this.judges.size }

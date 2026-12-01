@@ -1,6 +1,6 @@
-# Example profile that runs only the factory's /assess route ($DSH_HOME/profiles/factory/cordis.patch.yml).
+# Example profile that runs only the factory's /assess route and its review page ($DSH_HOME/profiles/factory/cordis.patch.yml).
 # The owner's software factory posts a permission request to http://127.0.0.1:3083/assess and gets a decision back.
-# Replace the three <placeholders> before first start.
+# Replace the four <placeholders> before first start.
 - id: webserver
   config:
     host: 127.0.0.1
@@ -15,6 +15,11 @@
   disabled: true
 # The agent preset the route's judge Sessions are created with. A judge reads a project and changes nothing.
 - id: dsh-superagent-judge-preset
+  disabled: false
+# The "Review" link at the foot of DSH's sidebar, to the review page below. It is the package packages/review-link, linked into
+# the profile next to dsh-superagent (dsh plugin --profile <name> add "link:<fork>/packages/review-link"), since DSH shows a
+# plugin's browser part only for an enabled row named by its package, and this profile turns dsh-superagent's own row off.
+- id: dsh-superagent-review-link
   disabled: false
 - id: dsh-superagent-factory
   disabled: false
@@ -32,6 +37,32 @@
     # read-only shell commands run, and no secret file is read. There is no default: without it no judge Session is opened and
     # the route answers 503 and writes nothing. Like the mask file it is loaded once: restart DSH after the factory rebuilds it.
     guardModule: <absolute path of lib/dist/judgeGuard.js in the factory's folder, for example /home/me/projects/zees-software-factory/lib/dist/judgeGuard.js>
+    # The factory's built job log file. Every job log line (actions.jsonl) and every comment the owner writes on the review page
+    # (reviews.jsonl) is masked with it before it is written, and the review page at http://127.0.0.1:3083/review reads both files
+    # with it. There is no default: without it nothing is written to either file and the review page answers 503. Like the mask
+    # file it is loaded once: restart DSH after the factory rebuilds it.
+    # One run of DSH on this profile is one job: start it in the folder of a project listed below (one that has its .factory
+    # folder). Its job_start line is added to that project's actions.jsonl when something first happens (you write in a session,
+    # or a request is answered) or when DSH stops, then one line for each answer and each message into or out of the session you
+    # write in first, and job_stop when DSH stops. Started anywhere else, DSH logs one warning and records only the answers.
+    # Every session, judges included, starts with the current version of the owner's decision guideline (guideline/v<N>.md in
+    # the factory's folder) in its system prompt and keeps it until DSH stops; job_start names that version (guideline_version).
+    # The review page (the "Review" link at the foot of DSH's sidebar) uses DSH's own sign-in: it asks for no token. A job's "Start review talk" writes the
+    # talk's folder under ~/.config/zees-factory/review-talks/ and opens it in Orca as a Claude Code session; the talk's one tool is the built
+    # lib/dist/proposeServer.js next to this file, and nothing is set up by hand.
+    recordsModule: <absolute path of lib/dist/jobLog.js in the factory's folder, for example /home/me/projects/zees-software-factory/lib/dist/jobLog.js>
+    # The orca program that opens a review talk. Optional: left out, DSH looks for orca on PATH, then at /opt/homebrew/bin/orca,
+    # once when it starts; with none found, "Start review talk" is refused. When set, only this file is used.
+    # The branch Accept and "Write trend report" save to: a branch of the factory repository's remote (the factory is found through
+    # ZEES_FACTORY_DIR and its origin). Optional: left out, nothing is saved (Accept and "Write trend report" are refused) and the
+    # guideline is read from main. When set, every save step uses this branch (the fetch, the commit it starts from, the "moved on"
+    # check, the version number, the merge request's target and the merge), and the guideline every session starts with, the review
+    # page's versions and the trend report's input are read from it too, so sessions DSH starts see an accepted version. While Epic 3
+    # is built it names a trial branch, and main or the remote's default branch is refused; it is switched to main only when Epic 3
+    # moves to main.
+    # review:
+    #   orca: /opt/homebrew/bin/orca
+    #   saveBranch: zty3776/epic-3-guideline-trial
     # The factory's built tier sorter file. Every action a worker asks about first (POST /ask) is sorted with it, so the ask is
     # judged and recorded at the checking tier the factory's gate would give the real call. There is no default: without it an
     # ask has no gate tier and the judge's own grade sets its tier (nothing is refused). It is loaded on the first ask, and a

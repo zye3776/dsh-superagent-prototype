@@ -2380,7 +2380,10 @@ describe.skipIf(FACTORY === '')(realTitle, () => {
       .toEqual([['v2 · current', '2026-11-24 · from the review of job job-a1', 'No trend report yet'], ['v1', '2026-11-20', 'No trend report yet']])
     const page = dom((await call('GET', ReviewRoute.guidelineAddress(2), { cookie })).text)
     expect([page.querySelector('main h2')!.textContent, page.querySelector('main .meta')!.textContent]).toEqual(['Guideline v2 · current', '2026-11-24 · from the review of job job-a1'])
-    expect(page.querySelector('.guideline-text')!.textContent).toBe(readFileSync(join(FACTORY, 'lib', 'fixtures', 'guideline', 'v2.md'), 'utf8').split('---\n')[2])
+    // Since the mockup look (5aff523) the text is shown as headed prose: the sample's one `#` line is a heading and the rest one block as written.
+    const [heading, ...rest] = readFileSync(join(FACTORY, 'lib', 'fixtures', 'guideline', 'v2.md'), 'utf8').split('---\n')[2]!.split('\n')
+    expect([...page.querySelector('.guideline-text')!.children].map(part => [part.tagName, part.textContent]))
+      .toEqual([['H3', heading!.replace(/^#+ +/, '')], ['P', rest.join('\n').trim()]])
     // The plugin's own reader comes from the same built file and is built with no location: it finds the factory repository itself.
     expect(typeof (await new FactoryRecordsModule(built).guidelineReader()).read).toBe('function')
   })

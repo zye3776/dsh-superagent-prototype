@@ -46,6 +46,10 @@ export interface FakeDshOptions { restrictable?: readonly string[] }
  */
 export function fakeDsh(reply: FakeReply = text => `answer to: ${text}`, options: FakeDshOptions = {}) {
   const agents = new Map<string, FakeAgent>()
+  /** What DSH was asked to do to its Sessions, in the order it was asked: `restore`, `rename`, `send` (a message to an agent) and `archive`. */
+  const order: ('restore' | 'rename' | 'send' | 'archive')[] = []
+  /** The ids of the Sessions now in DSH's archive. */
+  const archived = new Set<string>()
   /** Runs `agent`'s guards on one tool call: the first refusal wins. */
   const guarded = (agent: FakeAgent, execution: FakeExecution): string | undefined => {
     for (const guard of agent.guards) {
@@ -81,6 +85,7 @@ export function fakeDsh(reply: FakeReply = text => `answer to: ${text}`, options
       followup: vi.fn((message: { content: { type: string; text: string }[] }) => {
         const text = message.content.map(block => block.text).join('')
         agent.asked.push(text)
+        order.push('send')
         // The turn is the number of the question, as a real Session starts a turn for each message it is sent.
         const turn = agent.asked.length
         events.push({ type: 'user/message', data: { message } })
@@ -102,14 +107,19 @@ export function fakeDsh(reply: FakeReply = text => `answer to: ${text}`, options
       agents.set(request.sessionId, agentOf(request.sessionId))
       return { sessionId: request.sessionId, agentPreset: request.agentPreset }
     }),
-    rename: vi.fn(async (_request: { sessionId: string; title: string }) => ({})),
+    rename: vi.fn(async (_request: { sessionId: string; title: string }) => { order.push('rename'); return {} }),
   }
-  const workspaceRegistry = { create: vi.fn(async (cwd: string) => ({ id: `workspace:${cwd}` })) }
+  const workspaceRegistry = {
+    create: vi.fn(async (cwd: string) => ({ id: `workspace:${cwd}` })),
+    // As DSH's registry: archiving an archived Session and restoring one that is not archived change nothing.
+    archiveSession: vi.fn(async (id: string) => { order.push('archive'); archived.add(id) }),
+    unarchiveSession: vi.fn(async (id: string) => { order.push('restore'); archived.delete(id) }),
+  }
   const permissionPresets = { set: vi.fn((_session: { id: string }, _name: string) => {}) }
   const ctx = { sessionController: controller, workspaceRegistry, permissionPresets } as unknown as ConstructorParameters<typeof JudgeSessions>[0]
   /** Runs the guards of Session `id` on one tool call, as DSH does before the tool runs: the first refusal wins. */
   const run = (id: string, execution: FakeExecution): string | undefined => guarded(agents.get(id)!, execution)
-  return { ctx, agents, agentOf, controller, workspaceRegistry, permissionPresets, run }
+  return { ctx, agents, agentOf, controller, workspaceRegistry, permissionPresets, run, order, archived }
 }
 export type FakeDsh = ReturnType<typeof fakeDsh>
 

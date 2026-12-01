@@ -83,6 +83,21 @@ describe('TrendWriter', () => {
     expect(dsh.permissionPresets.set.mock.calls.map(([, preset]) => preset)).toEqual([JudgeSessions.PERMISSIONS, JudgeSessions.PERMISSIONS])
     expect([...dsh.agents.values()].map(agent => [agent.allowed, agent.asked.length])).toEqual([[[[...JudgeSessions.TOOLS]], 1], [[[...JudgeSessions.TOOLS]], 1]])
     expect([...dsh.agents.values()][0]!.asked[0]).toBe(TrendPrompt.textOf(input()))
+    // Each thread is titled as a trend report of its version before it is asked, by the project folder's name, and archived once it has answered.
+    expect(dsh.controller.rename.mock.calls.map(([request]) => request.title)).toEqual(['[judge] testbed', '[trend] testbed · guideline v2', '[judge] testbed', '[trend] testbed · guideline v2'])
+    expect(dsh.order).toEqual(['rename', 'restore', 'rename', 'send', 'archive', 'rename', 'restore', 'rename', 'send', 'archive'])
+    expect([...dsh.archived].sort()).toEqual([...dsh.agents.keys()].sort())
+  })
+
+  it('refuses the report when its thread cannot be restored, and writes it all the same when the thread cannot be archived', async () => {
+    const dsh = fakeDsh(() => 'Fewer wide approvals.')
+    const writer = new TrendWriter({ opener: new JudgeSessions(dsh.ctx, fakeGuard().source), projects: [] })
+    dsh.workspaceRegistry.unarchiveSession.mockRejectedValueOnce(new Error('planted-detail'))
+    const error = await writer.write(input()).then(() => undefined, (thrown: unknown) => thrown)
+    expect(error).toBeInstanceOf(RecordsRefusal)
+    expect((error as RecordsRefusal).message).toBe('the report thread could not be asked')
+    dsh.workspaceRegistry.archiveSession.mockRejectedValueOnce(new Error('session is active'))
+    expect((await writer.write(input())).body).toContain('Fewer wide approvals.')
   })
 
   it('names the provider and model the thread\'s Session asked in the Providers line, when its request header says them', async () => {

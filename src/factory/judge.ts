@@ -25,6 +25,7 @@ import { pathToFileURL } from 'node:url'
 import { AssessRefusal } from './decisions.ts'
 import { DocsLookup, type DocumentationBodies, type Fetcher } from './docs.ts'
 import { HelperFrame, HelperRunner, type HelperArgs, type HelperCommandBuilder, type HelperSpawner } from './helpers.ts'
+import { SessionTitle } from './titles.ts'
 import { TokenTally } from './usage.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -75,9 +76,16 @@ interface Question { origin: number; helpersAllowed: boolean; helpers: number; o
  * How one question is asked. `arrived`: when the request it decides arrived, so the helper and lookup windows count from then and a question that waited
  * behind another, or a repair question, gets no fresh window; without it they count from when the question is sent. `helpers: false` lets the question use
  * no helper (a repair question). `tier`: the checking tier the factory's gate gave the request (`null` or left out when it gave none); at tier 3 the question
- * gets no helper and no documentation lookup.
+ * gets no helper and no documentation lookup. `title`: what the judge's Session is called in DSH's sidebar while it answers this question
+ * (`SessionTitle`, `titles.ts`); left out, the Session keeps the title it has.
  */
-export interface ConsultOptions { arrived?: number; helpers?: boolean; tier?: 1 | 2 | 3 | null }
+export interface ConsultOptions { arrived?: number; helpers?: boolean; tier?: 1 | 2 | 3 | null; title?: string }
+/**
+ * What a judge does to its own DSH Session around each question, so the owner's sidebar shows what the judge is doing and holds no finished thread:
+ * `restore` takes the Session out of DSH's archive, `rename` gives it a title, `archive` puts it away. `JudgeSessions` sets the real one
+ * (`DshSessionShelf`); a judge without one sends its questions as they are.
+ */
+export interface SessionShelf { restore(): Promise<void>; rename(title: string): Promise<void>; archive(): Promise<void> }
 /** What a helper of the question now being answered needs: the time it must have ended by, the signal that stops it, and where its reads go. */
 export interface HelperWindow { deadline: number; signal: AbortSignal; note(paths: readonly string[]): void }
 
@@ -217,6 +225,10 @@ export class JudgeSession {
   private reading: string[] = []
   /** Questions are asked one after the other, so one answer cannot be taken for another's. */
   private asking: Promise<unknown> = Promise.resolve()
+  /** Renames, archives and restores this judge's DSH Session; `JudgeSessions.open` sets it on every open. */
+  shelf?: SessionShelf
+  /** The archive call made after the last answer. The next question waits for it before it restores the Session; it never rejects. */
+  private shelved: Promise<void> = Promise.resolve()
   /**
    * @param id - the DSH Session id.
    * @param project - the project's absolute path, which is the Session's working folder.
@@ -347,11 +359,21 @@ export class JudgeSession {
   consult(text: string | (() => string), signal: AbortSignal, options: ConsultOptions = {}): Promise<JudgeReply> {
     const answer = this.asking.then(() => this.exchange(text, signal, options))
     // A question that failed or was given up may have left the judge's turn running: the next one waits for that turn to end, so it cannot take its answer.
-    this.asking = answer.catch(() => this.agent.whenIdle().catch(() => {}))
+    // Once that turn has ended the Session is put away, so a thread whose question was given up does not stay in the sidebar.
+    this.asking = answer.catch(() => this.agent.whenIdle().catch(() => {}).then(() => { this.shelve(this.shelf) }))
     return answer
   }
 
   private async exchange(message: string | (() => string), signal: AbortSignal, options: ConsultOptions): Promise<JudgeReply> {
+    signal.throwIfAborted()
+    const shelf = this.shelf
+    // The archive call made after the last answer ends first, so the restore below cannot be undone by it.
+    await this.shelved
+    // DSH runs no turn of an archived Session, so the judge is restored before it is asked. A restore that fails fails the question.
+    await shelf?.restore()
+    // A title that cannot be set never fails a question.
+    if (shelf !== undefined && options.title !== undefined) await shelf.rename(options.title).catch(() => {})
+    // Given up before it was sent: nothing is sent, and `consult` puts the Session back into the archive.
     signal.throwIfAborted()
     const text = typeof message === 'string' ? message : message()
     const agent = this.agent
@@ -376,6 +398,8 @@ export class JudgeSession {
       question.open = false
       question.closed.abort()
     }
+    // The turn has ended, so the thread is put away. A question given up while its turn still runs never gets here: `consult` archives it once that turn ends.
+    this.shelve(shelf)
     // Only the events of this question: the Session also holds the events of every question before it.
     const events = agent.session.snapshotEvents().slice(before)
     const last = events.filter(event => event.type === 'assistant/message').at(-1)
@@ -386,14 +410,35 @@ export class JudgeSession {
       reads: [...reads], tokens: TokenTally.of(events),
       helperReads: question.helperReads.filter(path => !reads.includes(path)), ...model }
   }
+
+  /**
+   * Archives the judge's Session without making the caller wait for it. A refused archive (DSH still counts the Session as active) or a failed one is
+   * dropped: the Session stays in the sidebar and the answer is returned as usual. `stopActivity` is never used, since it would cancel a running turn.
+   */
+  private shelve(shelf: SessionShelf | undefined): void {
+    if (shelf === undefined) return
+    // One archive call after the other, so the next question waits for every one of them.
+    this.shelved = this.shelved.then(() => shelf.archive()).catch(() => {})
+  }
+}
+
+/** The real `SessionShelf` of one judge Session: DSH's Session controller renames it, and DSH's workspace registry archives and restores it. */
+export class DshSessionShelf implements SessionShelf {
+  constructor(private readonly ctx: Pick<Context, 'sessionController' | 'workspaceRegistry'>, private readonly id: SessionId) {}
+  async restore(): Promise<void> { await this.ctx.workspaceRegistry.unarchiveSession(this.id) }
+  async rename(title: string): Promise<void> { await this.ctx.sessionController.rename({ sessionId: this.id, title }) }
+  /** DSH refuses to archive a Session it counts as active, and this call does not ask it to stop one. */
+  async archive(): Promise<void> { await this.ctx.workspaceRegistry.archiveSession(this.id) }
 }
 
 /**
  * Keeps one judge Session for each (project, `session_id`) pair, and opens it for every request.
  * The DSH Session id is worked out from the pair, so a Session that DSH kept from an earlier run is found again and not made twice. Two requests that arrive together
  * share one open, and a failed open is forgotten, so the next request tries again.
- * Every open, also of a known judge, sets DSH's `read-only` permission preset and the title, and puts the tool limit and the guard on the Session's agent once: DSH may
+ * Every open, also of a known judge, sets DSH's `read-only` permission preset, and puts the tool limit and the guard on the Session's agent once: DSH may
  * have resumed the Session with a new agent since the last request. Any failure is a 503 and nothing is written.
+ * A Session made new is titled `[judge] <project folder>` once; after that each question sets the title (`ConsultOptions.title`), and the judge archives
+ * its Session after each answer and restores it before the next question (`SessionShelf`). A title that cannot be set fails nothing.
  */
 export class JudgeSessions implements JudgeOpener {
   /** The agent preset a judge Session is created with (`dsh-superagent-judge-preset` in cordis.patch.yml). */
@@ -402,7 +447,6 @@ export class JudgeSessions implements JudgeOpener {
   static readonly PERMISSIONS = 'read-only'
   /** The only tools a judge may use. */
   static readonly TOOLS: readonly string[] = ['read', 'grep', 'glob', 'bash']
-  static readonly TITLE = 'Factory judge'
   /** The opens under way, by the id worked out from the pair. */
   private readonly opening = new Map<string, Promise<JudgeSession>>()
   /** The judges opened so far, by the same id. */
@@ -475,7 +519,9 @@ export class JudgeSessions implements JudgeOpener {
       const equipped = this.equipped.get(agent)
       judge.lookups = equipped?.lookups ?? false
       judge.helpers = equipped?.helpers ?? false
-      await ctx.sessionController.rename({ sessionId: id as SessionId, title: JudgeSessions.TITLE })
+      judge.shelf = new DshSessionShelf(ctx, id as SessionId)
+      // Only a Session made now is titled here: one that DSH kept has the title of its last question, or the one it got before this change.
+      if (createdNow) await judge.shelf.rename(SessionTitle.judge(project)).catch(() => {})
       this.judges.set(key, judge)
       return judge
     } catch (error) {

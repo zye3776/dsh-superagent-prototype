@@ -1679,6 +1679,14 @@ it('creates an Executor Session under the bundle\'s worker preset, and the main 
   expect(created.find(options => options.sessionId === runtime.masterId)).toMatchObject({ agentPreset: 'dsh-superagent-router' })
 })
 
+it('titles an Executor Session with the worker label before its ticket title, and leaves the main Session\'s title as it is', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const renamed = controller.rename.mock.calls.map(([options]) => options as { sessionId: string; title: string })
+  expect(renamed.filter(options => options.sessionId === sessionId).map(options => options.title)).toContain(`[worker] ${ticket.title}`)
+  expect(renamed.filter(options => options.sessionId === sessionId).every(options => options.title.startsWith('[worker] '))).toBe(true)
+  expect(renamed.filter(options => options.sessionId === runtime.masterId).map(options => options.title)).toContain('dsh-superagent orchestrator')
+})
+
 it('selects its own preset again for a main Session or worker a person switched before its first turn, and not after it', async () => {
   const { sessionId } = await acceptedTicket()
   // DSH's preset registry, which takes a selection only before a Session's first turn.

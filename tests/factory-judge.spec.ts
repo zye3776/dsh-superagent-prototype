@@ -1,7 +1,7 @@
 /** The factory's judge Sessions on a stand-in DSH, and the factory's real built guard when `ZEES_FACTORY_DIR` says where the factory is. */
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AssessRefusal } from '../src/factory/decisions.ts'
 import { HelperFrame, HelperRunner, type HelperCommandBuilder } from '../src/factory/helpers.ts'
@@ -65,8 +65,11 @@ describe('JudgeSessions', () => {
     expect(dsh.permissionPresets.set.mock.calls).toEqual([[agent.session, 'read-only']])
     expect(agent.allowed).toEqual([['read', 'grep', 'glob', 'bash']])
     expect(agent.guards).toHaveLength(1)
-    expect(dsh.controller.rename.mock.calls).toEqual([[{ sessionId: id, title: 'Factory judge' }]])
-    expect([JudgeSessions.PRESET, JudgeSessions.PERMISSIONS, JudgeSessions.TITLE]).toEqual(['dsh-superagent-judge', 'read-only', 'Factory judge'])
+    // A new Session is titled by its kind and the project folder's name, never the full path.
+    expect(dsh.controller.rename.mock.calls).toEqual([[{ sessionId: id, title: `[judge] ${basename(project)}` }]])
+    expect([JudgeSessions.PRESET, JudgeSessions.PERMISSIONS]).toEqual(['dsh-superagent-judge', 'read-only'])
+    // Nothing is archived or restored until a question is asked.
+    expect(dsh.order).toEqual(['rename'])
   })
 
   it('sets the permission preset on every open and puts the allow list and the guard on an agent once', async () => {
@@ -93,6 +96,8 @@ describe('JudgeSessions', () => {
     expect(judge.id).toBe(id)
     expect(dsh.controller.create).not.toHaveBeenCalled()
     expect(dsh.agents.get(id)!.guards).toHaveLength(1)
+    // A Session DSH kept has its title already: opening it renames nothing.
+    expect(dsh.controller.rename).not.toHaveBeenCalled()
   })
 
   it('keeps the id DSH gives the Session when it is not the one asked for', async () => {
@@ -101,7 +106,7 @@ describe('JudgeSessions', () => {
     const judges = new JudgeSessions(dsh.ctx, fakeGuard().source)
     const judge = await judges.open(project, 's1')
     expect(judge.id).toBe('renamed-by-dsh')
-    expect(dsh.controller.rename).toHaveBeenLastCalledWith({ sessionId: 'renamed-by-dsh', title: 'Factory judge' })
+    expect(dsh.controller.rename).toHaveBeenLastCalledWith({ sessionId: 'renamed-by-dsh', title: `[judge] ${basename(project)}` })
     expect(await judges.open(project, 's1')).toBe(judge)
     expect(dsh.controller.create).toHaveBeenCalledTimes(1)
   })
@@ -146,22 +151,21 @@ describe('JudgeSessions', () => {
     const judge = await judges.open(project, 's1')
     expect(judge.id).toBe(JudgeSessions.idOf(project, 's1'))
     expect(dsh.controller.create).toHaveBeenCalledTimes(2)
-    // A Session that cannot be resolved after it was made, and one that cannot be renamed, are 503 too.
+    // A Session that cannot be resolved after it was made is a 503 too.
     dsh.controller.resolveAgent.mockResolvedValueOnce({ error: { code: 'session/broken' } })
     expect((await refusalOf(judges.open(project, 's2'))).status).toBe(503)
+    // A new Session that cannot be given its title is opened all the same: a title never fails a decision.
     dsh.controller.rename.mockRejectedValueOnce(new Error('planted-detail'))
-    expect((await refusalOf(judges.open(project, 's3'))).status).toBe(503)
-    const retried = await judges.open(project, 's3')
-    expect(retried.sessionId).toBe('s3')
-    // The agent got its guard in the open that failed; a read after the retry lands in the ledger of the judge that was returned.
-    expect(dsh.agents.get(retried.id)!.guards).toHaveLength(1)
-    expect(dsh.run(retried.id, { name: 'read', arguments: { file_path: 'src/a.ts' } })).toBeUndefined()
-    expect(retried.ledger.size).toBe(1)
+    const untitled = await judges.open(project, 's3')
+    expect(untitled.sessionId).toBe('s3')
+    expect(dsh.agents.get(untitled.id)!.guards).toHaveLength(1)
+    expect(dsh.run(untitled.id, { name: 'read', arguments: { file_path: 'src/a.ts' } })).toBeUndefined()
+    expect(untitled.ledger.size).toBe(1)
     // A known judge survives a failure that passes, with its ledger.
-    dsh.controller.rename.mockRejectedValueOnce(new Error('planted-detail'))
+    dsh.controller.resolveAgent.mockResolvedValueOnce({ error: { code: 'session/broken' } })
     expect((await refusalOf(judges.open(project, 's3'))).status).toBe(503)
-    expect(await judges.open(project, 's3')).toBe(retried)
-    expect(retried.ledger.size).toBe(1)
+    expect(await judges.open(project, 's3')).toBe(untitled)
+    expect(untitled.ledger.size).toBe(1)
   })
 
   it('opens no Session without a guard module: 503 for none, a relative path, a missing file, a wrong export and a guard that cannot be built', async () => {
@@ -399,6 +403,147 @@ const withHelpers = (fake = fakeGuard(), helpers: HelperCommandBuilder = FAKE_HE
   ({ ...fake, source: { ...fake.source, judgeTools: vi.fn(async () => ({ guard: fake.guard, documentation: FAKE_BODIES, helpers })) } })
 /** Waits until `test` holds, a few milliseconds at a time. */
 const until = async (test: () => boolean): Promise<void> => { for (let tries = 0; !test() && tries < 200; tries++) await new Promise(resolve => { setTimeout(resolve, 2) }) }
+
+describe('the judge Session in DSH\'s sidebar: its title and its archive', () => {
+  const decided = JSON.stringify({ decision: 'approve', risk: 'low', undo: 'easy', reason: 'It only stages a file.', alternative: '', cites: 'None applied.', reads: [] })
+  const titles = (dsh: ReturnType<typeof fakeDsh>) => dsh.controller.rename.mock.calls.map(([request]) => request.title)
+
+  it('restores, renames, sends and archives for each of two questions, in that order', async () => {
+    const dsh = fakeDsh(), judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    dsh.order.length = 0
+    const signal = new AbortController().signal
+    await Promise.all([judge.consult('one', signal, { title: 'first title' }), judge.consult('two', signal, { title: 'second title' })])
+    expect(dsh.order).toEqual(['restore', 'rename', 'send', 'archive', 'restore', 'rename', 'send', 'archive'])
+    expect(titles(dsh).slice(1)).toEqual(['first title', 'second title'])
+    expect(dsh.workspaceRegistry.unarchiveSession.mock.calls).toEqual([[judge.id], [judge.id]])
+    // The archive is asked for plainly: never with stopActivity, which would cancel a running turn.
+    expect(dsh.workspaceRegistry.archiveSession.mock.calls).toEqual([[judge.id], [judge.id]])
+    expect(dsh.archived.has(judge.id)).toBe(true)
+  })
+
+  it('keeps the title a question without one finds, and still restores and archives', async () => {
+    const dsh = fakeDsh(), judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    dsh.order.length = 0
+    await judge.ask('one', new AbortController().signal)
+    expect(dsh.order).toEqual(['restore', 'send', 'archive'])
+  })
+
+  it('titles a decision by its request, through ModelJudge, for the first question and the repair question', async () => {
+    const replies = ['no JSON here', decided]
+    const dsh = fakeDsh(() => replies.shift() ?? decided)
+    const judge = new ModelJudge(new JudgeSessions(dsh.ctx, fakeGuard().source))
+    const verdict = await judge.decide({ request_id: 'r1', project, session_id: 's1', tool_name: 'Bash', tool_input: { command: 'git add hello.sh' }, reason: 'Stage it' })
+    expect(verdict.decision).toBe('approve')
+    const folder = basename(project)
+    expect(titles(dsh)).toEqual([`[judge] ${folder}`, `[judge] ${folder} · git add hello.sh`, `[judge] ${folder} · git add hello.sh`])
+    expect(dsh.order).toEqual(['rename', 'restore', 'rename', 'send', 'archive', 'restore', 'rename', 'send', 'archive'])
+    for (const title of titles(dsh)) expect(title).not.toContain(project)
+  })
+
+  it('archives a question given up while its turn runs only once that turn has ended; the next question waits for that, then restores, asks and archives', async () => {
+    let release = () => {}
+    const slow = new Promise<void>(resolve => { release = resolve })
+    let turn = 0
+    const dsh = fakeDsh(async text => { if (++turn === 1) await slow; return `answer to: ${text}` })
+    const judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    dsh.order.length = 0
+    const given = new AbortController()
+    const first = judge.consult('one', given.signal, { title: 'first title' })
+    await vi.waitFor(() => { expect(dsh.order).toEqual(['restore', 'rename', 'send']) })
+    given.abort(new Error('too slow'))
+    await expect(first).rejects.toThrow('too slow')
+    const second = judge.consult('two', new AbortController().signal, { title: 'second title' })
+    await new Promise(resolve => { setTimeout(resolve, 10) })
+    // The first turn still runs: nothing was archived, and the second question is not sent yet.
+    expect(dsh.order).toEqual(['restore', 'rename', 'send'])
+    expect(dsh.archived.has(judge.id)).toBe(false)
+    release()
+    expect((await second).text).toBe('answer to: two')
+    // The first turn ended, so its Session was archived, and the second question restored it before it was sent.
+    expect(dsh.order).toEqual(['restore', 'rename', 'send', 'archive', 'restore', 'rename', 'send', 'archive'])
+  })
+
+  it('archives a question given up while its turn runs once that turn has ended, also when no question follows', async () => {
+    let release = () => {}
+    const slow = new Promise<void>(resolve => { release = resolve })
+    const dsh = fakeDsh(async text => { await slow; return `answer to: ${text}` })
+    const judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    dsh.order.length = 0
+    const given = new AbortController()
+    const asked = judge.consult('one', given.signal, { title: 'first title' })
+    await vi.waitFor(() => { expect(dsh.order).toEqual(['restore', 'rename', 'send']) })
+    given.abort(new Error('too slow'))
+    await expect(asked).rejects.toThrow('too slow')
+    await new Promise(resolve => { setTimeout(resolve, 10) })
+    expect(dsh.workspaceRegistry.archiveSession).not.toHaveBeenCalled()
+    release()
+    await vi.waitFor(() => { expect(dsh.archived.has(judge.id)).toBe(true) })
+    expect(dsh.order).toEqual(['restore', 'rename', 'send', 'archive'])
+  })
+
+  it('makes the next question wait for the archive of the one before it', async () => {
+    const dsh = fakeDsh(), judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    dsh.order.length = 0
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    dsh.workspaceRegistry.archiveSession.mockImplementationOnce(async id => { dsh.order.push('archive'); await held; dsh.archived.add(id) })
+    const signal = new AbortController().signal
+    const first = judge.consult('one', signal, { title: 'first title' }), second = judge.consult('two', signal, { title: 'second title' })
+    expect((await first).text).toBe('answer to: one')
+    await new Promise(resolve => { setTimeout(resolve, 10) })
+    // The first archive has not ended: the second question is neither restored nor sent.
+    expect(dsh.order).toEqual(['restore', 'rename', 'send', 'archive'])
+    expect(dsh.agents.get(judge.id)!.asked).toEqual(['one'])
+    release()
+    expect((await second).text).toBe('answer to: two')
+    expect(dsh.order).toEqual(['restore', 'rename', 'send', 'archive', 'restore', 'rename', 'send', 'archive'])
+    await vi.waitFor(() => { expect(dsh.archived.has(judge.id)).toBe(true) })
+  })
+
+  it('sends nothing for a question given up while its Session is restored, and puts the Session back into the archive', async () => {
+    const dsh = fakeDsh(), judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    dsh.order.length = 0
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    dsh.workspaceRegistry.unarchiveSession.mockImplementationOnce(async () => { dsh.order.push('restore'); await held })
+    const given = new AbortController()
+    let built = 0
+    const asked = judge.consult(() => `${++built}`, given.signal, { title: 'first title' })
+    await vi.waitFor(() => { expect(dsh.order).toEqual(['restore']) })
+    given.abort(new Error('gave up'))
+    release()
+    await expect(asked).rejects.toThrow('gave up')
+    expect([built, dsh.agents.get(judge.id)!.asked]).toEqual([0, []])
+    await vi.waitFor(() => { expect(dsh.workspaceRegistry.archiveSession.mock.calls).toEqual([[judge.id]]) })
+    expect(dsh.order).not.toContain('send')
+  })
+
+  it('returns the answer as usual when DSH refuses the archive or the rename fails', async () => {
+    const dsh = fakeDsh(), judge = await new JudgeSessions(dsh.ctx, fakeGuard().source).open(project, 's1')
+    // DSH refuses to archive a Session it still counts as active.
+    dsh.workspaceRegistry.archiveSession.mockRejectedValueOnce(new Error('session is active'))
+    dsh.controller.rename.mockRejectedValueOnce(new Error('planted-detail'))
+    const signal = new AbortController().signal
+    expect((await judge.consult('one', signal, { title: 'first title' })).text).toBe('answer to: one')
+    expect(dsh.archived.has(judge.id)).toBe(false)
+    // The next question is asked as usual, and its archive goes through.
+    expect((await judge.consult('two', signal, { title: 'second title' })).text).toBe('answer to: two')
+    await vi.waitFor(() => { expect(dsh.archived.has(judge.id)).toBe(true) })
+  })
+
+  it('fails the question when the Session cannot be restored: nothing is sent, and ModelJudge answers 503', async () => {
+    const dsh = fakeDsh(() => decided), judges = new JudgeSessions(dsh.ctx, fakeGuard().source)
+    const judge = await judges.open(project, 's1')
+    dsh.workspaceRegistry.unarchiveSession.mockRejectedValueOnce(new Error('planted-detail'))
+    await expect(judge.consult('one', new AbortController().signal, { title: 'first title' })).rejects.toThrow('planted-detail')
+    expect(dsh.agents.get(judge.id)!.asked).toEqual([])
+    dsh.workspaceRegistry.unarchiveSession.mockRejectedValueOnce(new Error('planted-detail'))
+    const request = { request_id: 'r1', project, session_id: 's1', tool_name: 'Bash', tool_input: { command: 'ls' }, reason: 'List' }
+    expect(await refusalOf(new ModelJudge(judges).decide(request))).toEqual({ status: 503, message: ModelJudge.NOT_ASKED })
+    // The failure passes: the next request is decided.
+    expect((await new ModelJudge(judges).decide(request)).decision).toBe('approve')
+  })
+})
 
 describe('helpers and documentation lookups', () => {
   it('gives a judge docs_lookup and ask_helper only when the guard file has the judge variant and the helper commands, and says so in the brief', async () => {
@@ -711,15 +856,35 @@ describe('helpers and documentation lookups', () => {
     expect(seen[1]).toMatch(/lookups start only within the first 10 seconds of a request\. Answer with what you have/)
   })
 
-  it('gives a judge made again for an already guarded agent the helper brief', async () => {
+  it('gives a judge whose Session could not be titled its tools and the helper brief all the same', async () => {
     const dsh = fakeDsh(), judges = new JudgeSessions(dsh.ctx, withHelpers().source)
-    // The first open guards the agent, then fails at the rename, so its judge is forgotten.
+    // The open guards the agent, then the title cannot be set: the judge is still opened, once.
     dsh.controller.rename.mockRejectedValueOnce(new Error('planted-detail'))
-    await expect(judges.open(project, 's1')).rejects.toBeInstanceOf(AssessRefusal)
     const judge = await judges.open(project, 's1')
+    expect(await judges.open(project, 's1')).toBe(judge)
     expect(dsh.agents.get(judge.id)!.registered.map(tool => tool.name)).toEqual(['docs_lookup', 'ask_helper'])
     expect([judge.lookups, judge.helpers]).toEqual([true, true])
     expect(judge.brief()).toContain('ask_helper')
+  })
+
+  it('gives a judge its tools and the helper brief on the open after one that failed, and a judge made later for an agent that is already guarded', async () => {
+    const dsh = fakeDsh(), judges = new JudgeSessions(dsh.ctx, withHelpers().source)
+    // The first open makes the Session, then fails at the permission preset, so its judge is forgotten.
+    dsh.permissionPresets.set.mockImplementationOnce(() => { throw new Error('planted-detail') })
+    await expect(judges.open(project, 's1')).rejects.toBeInstanceOf(AssessRefusal)
+    expect(judges.count).toBe(0)
+    const judge = await judges.open(project, 's1')
+    const agent = dsh.agents.get(judge.id)!
+    expect(agent.registered.map(tool => tool.name)).toEqual(['docs_lookup', 'ask_helper'])
+    expect([judge.lookups, judge.helpers, agent.guards.length]).toEqual([true, true, 1])
+    expect(judge.brief()).toContain('ask_helper')
+    // DSH answers a second pair with the Session it already has: the new judge's agent is guarded already, and it gets the same brief, with nothing registered twice.
+    dsh.controller.create.mockImplementationOnce(async request => ({ sessionId: judge.id, agentPreset: request.agentPreset }))
+    const again = await judges.open(project, 's2')
+    expect(again).not.toBe(judge)
+    expect([again.id, again.lookups, again.helpers]).toEqual([judge.id, true, true])
+    expect(again.brief()).toContain('ask_helper')
+    expect([agent.registered.length, agent.guards.length]).toEqual([2, 1])
   })
 })
 

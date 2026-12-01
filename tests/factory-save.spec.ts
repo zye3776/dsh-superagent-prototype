@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { GuidelineSection, type GuidelineAgent } from '../src/factory/guideline.ts'
 import { FactoryRecordsModule, RecordsRefusal, type GuidelineSource } from '../src/factory/records.ts'
 import { ReviewPage } from '../src/factory/review.ts'
-import { FactoryRemote, FactoryRepoSave, GlabProgram, GuidelineFile, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports, TrialBranchGuard } from '../src/factory/save.ts'
+import { FactoryRemote, FactoryRepoSave, GlabProgram, GuidelineFile, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from '../src/factory/save.ts'
 import { ExecFileRunner, type GuidelineProposal, type OrcaRun, type OrcaRunner, type RunOptions } from '../src/factory/talk.ts'
 import { TrendPrompt, TrendReportFile, TrendWriter, type TrendAuthor, type TrendInput, type WrittenTrend } from '../src/factory/trends.ts'
 import { FAKE_RECORDS, PLANTED, REDACTED, recordsModule } from './fixtures/factory-records.ts'
@@ -338,12 +338,6 @@ describe('a failed step saves nothing on the save branch and says which step fai
     expect(saved).toMatchObject({ saved: false })
     expect((saved as { reason: string }).reason).toMatch(/^Not saved: the fetch step failed: /)
     expect([readdirSync(saves), runner.glabCalls, branchesOf()]).toEqual([[], [], ['main']])
-  })
-
-  it('the remote cannot be reached: the guard cannot tell its default branch, so nothing is saved', async () => {
-    git(factory, 'remote', 'set-url', 'origin', join(root, 'missing.git'))
-    expect(await saverOf().accept(proposal('Two.\n'), 1)).toEqual({ saved: false, reason: `Not saved: ${TrialBranchGuard.NO_DEFAULT}`, mr: undefined })
-    expect([readdirSync(saves), runner.glabCalls, runner.calls.map(call => call.args[0])]).toEqual([[], [], ['rev-parse', 'ls-remote']])
   })
 
   it('without glab, without a save branch, or while another save runs, it refuses before any git call', async () => {
@@ -670,27 +664,15 @@ describe('the save branch (review.saveBranch): saves go only to that branch of t
       .toEqual([tipOf(), mainOf(), ['v1.md']])
   })
 
-  it('until Epic 3 moves to main, the guard refuses main and the remote\'s default branch before any fetch, worktree or glab call', async () => {
-    const before = { main: mainOf(), trial: tipOf(), branches: branchesOf() }
-    const refused = { saved: false, reason: `Not saved: ${TrialBranchGuard.IS_MAIN}`, mr: undefined }
-    expect(refused.reason).toBe('Not saved: the save branch (review.saveBranch) is main or the remote\'s default branch; until Epic 3 moves to main, saves go only to a trial branch')
-    // main itself: refused by name, before any git call.
-    const onMain = records('main')
-    expect([await saverFor(onMain).accept(proposal('Six.\n'), 5), await saverFor(onMain).report(5)]).toEqual([refused, refused])
-    // Only the check that the factory folder is a repository ran.
-    expect(runner.calls.map(call => call.args.join(' '))).toEqual(['rev-parse --git-dir'])
-    runner.calls.length = 0
-    // Other spellings of main are refused by name too.
-    for (const name of ['Main', 'MAIN', 'master', 'origin/main'])
-      expect(await saverFor(records(name)).accept(proposal('Six.\n'), 5)).toEqual(refused)
-    expect(runner.calls.filter(call => call.args[0] !== 'rev-parse')).toEqual([])
-    runner.calls.length = 0
-    // A branch the remote names as its default (its HEAD) is refused too; only the remote was asked which branch that is.
-    git(bare, 'symbolic-ref', 'HEAD', `refs/heads/${SAVE}`)
-    const onDefault = records()
-    expect([await saverFor(onDefault).accept(proposal('Three.\n'), 2), await saverFor(onDefault).report(2)]).toEqual([refused, refused])
-    expect(runner.calls.filter(call => call.args[0] !== 'rev-parse').map(call => call.args.slice(0, 2))).toEqual([['ls-remote', '--symref'], ['ls-remote', '--symref']])
-    expect([{ main: mainOf(), trial: tipOf(), branches: branchesOf() }, runner.glabCalls, readdirSync(saves), author.asked]).toEqual([before, [], [], []])
+  it('main as the save branch: Accept and the button save through merge requests into main, numbered from it', async () => {
+    const saver = saverFor(records('main'))
+    expect(await saver.accept(proposal('Six.\n'), 5)).toMatchObject({ saved: true, version: 6 })
+    expect(await saver.report(6)).toMatchObject({ saved: true, version: 6 })
+    expect(filesOnMain()).toEqual(['guideline/v1.md', 'guideline/v5.md', 'guideline/v5-trends.md', 'guideline/v6-trends.md', 'guideline/v6.md'].sort())
+    expect(runner.glabCalls.map(args => [args[1], args[1] === 'create' ? args[args.indexOf('--target-branch') + 1] : undefined]))
+      .toEqual([['create', 'main'], ['merge', undefined], ['create', 'main'], ['merge', undefined]])
+    expect(runner.calls.filter(call => call.args[0] === 'ls-remote')).toEqual([])
+    expect([readdirSync(saves), git(factory, 'branch', '--show-current')]).toEqual([[], 'main'])
   })
 
   it('a save branch that is not a plain branch name is refused when the records are made, so it never reaches git', () => {

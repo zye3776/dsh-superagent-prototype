@@ -15,6 +15,7 @@ import type { AssessRequest, Judge, Verdict } from './assess.ts'
 import { AssessRefusal, TierChoice, type Decision, type DecisionRead, type Tier } from './decisions.ts'
 import type { AskedJudge, ConsultOptions, JudgeOpener } from './judge.ts'
 import { TempRule, type TempListed } from './temprule.ts'
+import { SessionTitle } from './titles.ts'
 
 /** Thrown when the judge's answer is not one usable JSON object. The message says what is wrong, in words the judge can act on. */
 export class UnusableAnswer extends Error {}
@@ -341,6 +342,8 @@ export class ModelJudge implements Judge {
     const judge = await ModelJudge.opened(this.judges.open(request.project, request.session_id), signal)
     const question = new JudgeQuestion(request)
     const tier = TierChoice.gateTierOf(request)
+    // What the judge's thread is called in DSH's sidebar while it decides this request; the request is already masked.
+    const title = SessionTitle.judge(request.project, request)
     const reads: string[] = []
     const helperReads: string[] = []
     // The cost of the decision is every question asked for it: the first one and the repair question.
@@ -350,7 +353,7 @@ export class ModelJudge implements Judge {
     for (let attempt = 1; ; attempt++) {
       // The repair question uses no helpers: the first question's helpers already had the request's whole window.
       // The gate's tier goes with every question: at a gate-set tier 3 the judge's helpers and lookups are refused.
-      const reply = await ModelJudge.asked(judge, text, signal, attempt === 1 ? { arrived, tier } : { arrived, tier, helpers: false })
+      const reply = await ModelJudge.asked(judge, text, signal, attempt === 1 ? { arrived, tier, title } : { arrived, tier, title, helpers: false })
       for (const path of reply.reads) if (!reads.includes(path)) reads.push(path)
       for (const path of reply.helperReads ?? []) if (!helperReads.includes(path)) helperReads.push(path)
       tokens += reply.tokens

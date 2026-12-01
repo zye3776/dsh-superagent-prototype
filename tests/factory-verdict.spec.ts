@@ -12,6 +12,7 @@ import { AssessRoute, DecisionsFile } from '../src/factory/assess.ts'
 import { AssessRefusal, DecisionWriter, FactoryMaskModule, TierChoice, type DecisionLine } from '../src/factory/decisions.ts'
 import { FactoryGuardModule, JudgeSessions, type AskedJudge } from '../src/factory/judge.ts'
 import { TempRule } from '../src/factory/temprule.ts'
+import { SessionTitle } from '../src/factory/titles.ts'
 import { SharedTokenFile } from '../src/factory/token.ts'
 import { JudgeAnswer, JudgeQuestion, ModelJudge, UnusableAnswer } from '../src/factory/verdict.ts'
 import { RecordedRequests } from './fixtures/factory-requests.ts'
@@ -439,9 +440,12 @@ describe('ModelJudge', () => {
       consult: async (_text, _signal, options) => { seen.push(options); return { text: replies.shift() ?? '', reads: [], tokens: 0 } } }
     let clock = 5_000
     const judge = new ModelJudge({ open: async () => { clock = 7_000; return recording } }, undefined, () => clock)
-    expect((await judge.decide(requests.plain())).decision).toBe('approve')
-    // No gate tier on this request: both questions say so.
-    expect(seen).toEqual([{ arrived: 5_000, tier: null }, { arrived: 5_000, tier: null, helpers: false }])
+    const request = requests.plain()
+    expect((await judge.decide(request)).decision).toBe('approve')
+    // No gate tier on this request: both questions say so. Both carry the title built from the request.
+    const title = SessionTitle.judge(request.project, request)
+    expect(title.startsWith('[judge] ')).toBe(true)
+    expect(seen).toEqual([{ arrived: 5_000, tier: null, title }, { arrived: 5_000, tier: null, title, helpers: false }])
   })
 })
 

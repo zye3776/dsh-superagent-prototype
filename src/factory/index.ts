@@ -114,7 +114,7 @@ export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCom
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'
 export { FactoryJob, type JobAnswer, type JobGuideline } from './job.ts'
 export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
-export { FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
+export { DshSessionShelf, FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type SessionShelf, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
 export {
   FactoryRecordFile, FactoryRecordsModule, JobRecorder, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogKind, type JobLogLine, type JobsSource, type JobStep,
   type ProjectJobs, type ReadJobLog, type RecordedJob, type RecordsMasker, type RecordsReader, type RecordsSource, type ReviewLine, type TrendReport, type StepAsked, type StepDetail,
@@ -131,6 +131,7 @@ export {
   type ReviewTalksOptions, type StepWords,
   type TalkServer, type TalkStart, type TalkState,
 } from './talk.ts'
+export { SessionTitle, type TitledRequest } from './titles.ts'
 export { FactoryTierModule, type GateTierOfAsk, type TierSortFields, type TierSource } from './tier.ts'
 export { SharedTokenFile } from './token.ts'
 export { TokenTally, type TalliedEvent } from './usage.ts'

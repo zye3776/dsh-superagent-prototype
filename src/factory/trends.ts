@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import type { AskedJudge, JudgeOpener } from './judge.ts'
 import { RecordsRefusal, type GuidelineVersion, type RecordedJob, type TrendReport } from './records.ts'
+import { SessionTitle } from './titles.ts'
 
 /** A trend report's file, `guideline/v<N>-trends.md`: its name, its text, and how it is read back. */
 export class TrendReportFile {
@@ -134,7 +135,7 @@ export class TrendWriter implements TrendAuthor {
     try { thread = await TrendWriter.inTime(this.options.opener.open(folder, `${TrendWriter.SESSION_PREFIX}v${input.version.version}-${randomUUID()}`), signal) }
     catch (error) { throw new RecordsRefusal(503, signal.aborted ? 'the report thread did not answer in time' : error instanceof RecordsRefusal ? error.message : 'the report thread could not be opened') }
     let text: string, tokens: number, model: { provider: string; model: string } | undefined
-    try { ({ text, tokens, model } = await thread.consult(TrendPrompt.textOf(input), signal)) }
+    try { ({ text, tokens, model } = await thread.consult(TrendPrompt.textOf(input), signal, { title: SessionTitle.trend(folder, input.version.version) })) }
     catch { throw new RecordsRefusal(503, signal.aborted ? 'the report thread did not answer in time' : 'the report thread could not be asked') }
     if (text.trim() === '') throw new RecordsRefusal(503, 'the report thread gave no answer')
     return { body: TrendWriter.bodyOf(input, text, tokens, model === undefined ? undefined : `${model.provider} (${model.model})`), jobs: input.jobs.length }

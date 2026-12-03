@@ -5,12 +5,15 @@
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { createServer as createSocketServer, type AddressInfo, type Server as SocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { EnvironmentsLedger, EnvironmentsPage, EnvironmentsRoute, EnvironmentsView, type LedgerRead, type LedgerSource } from '../src/factory/environments.ts'
+import { EnvironmentsCloser, EnvironmentsLedger, EnvironmentsLogs, EnvironmentsPage, EnvironmentsPanel, EnvironmentsRoute, EnvironmentsView, type EnvironmentsParts, type LedgerRead,
+  type LedgerSource } from '../src/factory/environments.ts'
+import { SharedTokenFile } from '../src/factory/token.ts'
 import { ReviewPage, ReviewSignIn } from '../src/factory/review.ts'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -38,9 +41,25 @@ const sampleLedger = () => ({
   figures: { measured_at: ago(2), total_mib: 16384, available_mib: 3000, keep_free_mib: 2048, idle_seconds: 300, idle_seconds_when_waiting: 120 },
 })
 
-/** A stand-in for the factory's built contract: `StateFolder` honours `ZEES_TEST_ENVIRONMENTS_DIR`, `Ledger.check` refuses a wrong version or part. */
-const FAKE_CONTRACT = `import { join } from 'node:path'
-export class StateFolder { ledgerPath() { return join(process.env.ZEES_TEST_ENVIRONMENTS_DIR, 'ledger.json') } }
+/**
+ * A stand-in for the factory's built contract: `StateFolder` honours `ZEES_TEST_ENVIRONMENTS_DIR` (a project's socket is named after its folder),
+ * `Ledger.check` refuses a wrong version or part, `EnvironmentLog.checkLine` refuses a line without its event, `EnvironmentAnswers.check` a close answer
+ * of another state.
+ */
+const FAKE_CONTRACT = `import { basename, join } from 'node:path'
+export class StateFolder {
+  ledgerPath() { return join(process.env.ZEES_TEST_ENVIRONMENTS_DIR, 'ledger.json') }
+  socketPath(project) { return join(process.env.ZEES_TEST_ENVIRONMENTS_DIR, basename(project) + '.sock') }
+}
+export const EnvironmentLog = { FILE: 'environments.jsonl', checkLine(value) {
+  if (value === null || typeof value !== 'object' || typeof value.event !== 'string' || typeof value.ts !== 'string') throw new Error('event: is missing')
+  return value
+} }
+export const EnvironmentSocket = { VERSION: 1 }
+export const EnvironmentAnswers = { check(request, value) {
+  if (request !== 'close' || (value.state !== 'closed' && value.state !== 'refused')) throw new Error('state: is not a close answer')
+  return value
+} }
 export const Ledger = { check(value) {
   if (value === null || typeof value !== 'object' || value.version !== 1) throw new Error('version: is not 1')
   for (const part of ['copies', 'managers', 'line', 'last_close']) if (!Array.isArray(value[part])) throw new Error(part + ': is not a list')
@@ -85,7 +104,7 @@ class DshConnection {
 let dsh = new DshConnection()
 
 /** Serves the page from a fake DSH web server over real HTTP. */
-async function serve(ledger: LedgerSource = new EnvironmentsLedger(contract), signedIn = true): Promise<void> {
+async function serve(ledger: LedgerSource = new EnvironmentsLedger(contract), signedIn = true, parts: EnvironmentsParts = {}): Promise<void> {
   routes = []
   dsh = new DshConnection()
   server = createServer((req, res) => {
@@ -96,11 +115,11 @@ async function serve(ledger: LedgerSource = new EnvironmentsLedger(contract), si
   await new Promise<void>(resolve => { server!.listen(0, '127.0.0.1', resolve) })
   port = (server.address() as AddressInfo).port
   const ctx = { webServer: { host: '127.0.0.1', port, register: (registered: Route) => { routes.push(registered); return () => {} } } }
-  route = new EnvironmentsRoute(ledger, () => NOW)
+  route = new EnvironmentsRoute(ledger, () => NOW, parts)
   route.register(ctx as never)
   if (signedIn) route.signIn.use(dsh)
 }
-function call(method: string, path: string, headers: Record<string, string | undefined> = {}): Promise<Answer> {
+function call(method: string, path: string, headers: Record<string, string | undefined> = {}, body?: string): Promise<Answer> {
   return new Promise((resolve, reject) => {
     const all = Object.fromEntries(Object.entries({ host: `127.0.0.1:${port}`, cookie: DSH_COOKIE, ...headers }).filter(([, value]) => value !== undefined))
     const req = request({ host: '127.0.0.1', port, path, method, headers: all as Record<string, string> }, res => {
@@ -109,7 +128,7 @@ function call(method: string, path: string, headers: Record<string, string | und
       res.on('end', () => { resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), headers: res.headers }) })
     })
     req.on('error', reject)
-    req.end()
+    req.end(body)
   })
 }
 const dom = (html: string) => new JSDOM(html).window.document
@@ -134,11 +153,11 @@ describe('the page for the story\'s sample: two copies in two projects and one r
     expect(doc.querySelector('.bar rect[data-part="kept"]')!.getAttribute('fill')).toBe('url(#kept-hatch)')
     expect(doc.querySelector('.bar')!.getAttribute('aria-label')).toBe('12.2 GB used by macOS and other apps, 1.5 GB held for environments, 0.3 GB free for new environments, 2 GB always kept free')
     expect(texts(doc, '.legend > span')).toEqual(['macOS and other apps 12.2 GB', 'held for environments 1.5 GB', 'free for new 0.3 GB', 'always kept free 2 GB'])
-    expect(texts(doc, 'h2')).toEqual(['Memory on this Mac · 16 GB', 'Running', 'Waiting'])
-    expect(texts(doc, 'section[aria-label="Running"] th')).toEqual(['Environment', 'Project', 'Address', 'Memory', 'CPU', 'Last used'])
+    expect(texts(doc, 'h2')).toEqual(['Memory on this Mac · 16 GB', 'Running', 'Waiting', 'Recent activity'])
+    expect(texts(doc, 'section[aria-label="Running"] th')).toEqual(['Environment', 'Project', 'Address', 'Memory', 'CPU', 'Last used', 'Action'])
     expect([...doc.querySelectorAll('section[aria-label="Running"] tbody tr')].map(row => texts(row as unknown as Document, 'td'))).toEqual([
-      ['webcheckout-fix · idle, closes in 40 s', 'shop', '127.0.0.1:41930', '301 of 512 MiB', '0%', '1 min 20 s ago'],
-      ['review-pagestory-3-12 · in use', 'zees-software-factory', '127.0.0.1:41872', '612 of 1024 MiB', '4%', '20 s ago'],
+      ['webcheckout-fix · idle, closes in 40 s', 'shop', '127.0.0.1:41930', '301 of 512 MiB', '0%', '1 min 20 s ago', 'Close'],
+      ['review-pagestory-3-12 · in use', 'zees-software-factory', '127.0.0.1:41872', '612 of 1024 MiB', '4%', '20 s ago', 'Close'],
     ])
     const link = doc.querySelector('a[href="http://127.0.0.1:41872"]')!
     expect([link.getAttribute('target'), link.getAttribute('rel')]).toEqual(['_blank', 'noopener noreferrer'])
@@ -385,6 +404,311 @@ describe('protected exactly as /review is', () => {
   })
 })
 
+/** Two projects on disk with their logs, and a ledger whose copies are theirs: the detail panel's sample. */
+describe('the detail panel and Close', () => {
+  let factory = '', shop = '', tokenFile = ''
+  const TOKEN = 'tok-0123456789abcdefghijklmnopqrstuvwxyz'
+  const WORKTREE = () => join(factory, '.claude', 'worktrees', 'story-3-12')
+  const line = (seconds: number, event: string, extra: Record<string, unknown> = {}) =>
+    ({ ts: ago(seconds), project: factory, event, app: 'review-page', worktree: WORKTREE(), ...extra })
+  const writeLog = (project: string, lines: unknown[]) => {
+    mkdirSync(join(project, '.factory'), { recursive: true })
+    writeFileSync(join(project, '.factory', 'environments.jsonl'), lines.map(each => typeof each === 'string' ? each : JSON.stringify(each)).join('\n') + '\n')
+  }
+  const ledgerOnDisk = () => {
+    const ledger = sampleLedger()
+    ledger.copies[0]!.project = factory; ledger.copies[0]!.worktree = WORKTREE()
+    ledger.copies[1]!.project = shop; ledger.copies[1]!.worktree = join(shop, '.claude', 'worktrees', 'checkout-fix')
+    ledger.copies[0]!.holders = ['h-1', 'h-2']
+    ledger.line = []
+    ledger.managers = [{ project: factory, pid: 101, heartbeat_at: ago(2) }, { project: shop, pid: 202, heartbeat_at: ago(3) }]
+    return ledger
+  }
+  const factoryLog = () => [
+    line(3000, 'open', { env_id: 'env-old1', holder: 'h-1', address: 'http://127.0.0.1:41000', size_mib: 1024 }),
+    line(2400, 'close', { env_id: 'env-old1', reason: 'handed_back', lived_seconds: 600, peak_mib: 640 }),
+    line(1900, 'open', { env_id: 'env-old2', holder: 'h-1', address: 'http://127.0.0.1:41001', size_mib: 1024 }),
+    line(1300, 'close', { env_id: 'env-old2', reason: 'idle', lived_seconds: 600, peak_mib: 655 }),
+    { ...line(1200, 'close', { env_id: 'env-other', reason: 'idle', lived_seconds: 60 }), worktree: join(factory, 'elsewhere') },
+    line(700, 'full', { holder: 'h-1', position: 1, size_mib: 1024, available_mib: 2500, reserved_mib: 1536 }),
+    line(600, 'open', { env_id: 'env-a1', holder: 'h-1', address: 'http://127.0.0.1:41872', size_mib: 1024, available_mib: 6000, reserved_mib: 1536 }),
+    '{ a line still being written',
+    line(20, 'ask', { env_id: 'env-a1', holder: 'h-2' }),
+  ]
+  const ledgerSource = () => new EnvironmentsLedger(contract)
+  const parts = (timeoutMs = 2000): EnvironmentsParts => ({
+    logs: new EnvironmentsLogs(ledgerSource(), []),
+    closer: new EnvironmentsCloser(ledgerSource(), new SharedTokenFile(tokenFile), timeoutMs),
+  })
+  const sockets: SocketServer[] = []
+  /** A stand-in for a project's manager on its socket: records each line it gets and answers what `reply` says, or nothing. */
+  const manager = async (project: string, reply: ((request: Record<string, unknown>) => unknown) | undefined) => {
+    const got: Record<string, unknown>[] = []
+    const server = createSocketServer(socket => {
+      let buffer = ''
+      socket.setEncoding('utf8')
+      socket.on('data', (chunk: string) => {
+        buffer += chunk
+        const end = buffer.indexOf('\n')
+        if (end === -1) return
+        const request = JSON.parse(buffer.slice(0, end)) as Record<string, unknown>
+        got.push(request)
+        if (reply !== undefined) socket.end(`${JSON.stringify(reply(request))}\n`)
+      })
+    })
+    sockets.push(server)
+    await new Promise<void>(resolve => { server.listen(join(state, `${basename(project)}.sock`), resolve) })
+    return got
+  }
+  const post = (body: unknown, headers: Record<string, string | undefined> = {}) =>
+    call('POST', '/environments/close', { origin: origin(), 'content-type': 'application/json', ...headers }, typeof body === 'string' ? body : JSON.stringify(body))
+  const json = (answer: Answer) => JSON.parse(answer.text) as Record<string, unknown>
+
+  beforeEach(() => {
+    factory = join(root, 'factory'); shop = join(root, 'shop')
+    mkdirSync(factory); mkdirSync(shop)
+    tokenFile = join(root, 'token')
+    writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 })
+    writeLedger(ledgerOnDisk())
+    writeLog(factory, factoryLog())
+  })
+  afterEach(async () => {
+    for (const server of sockets.splice(0)) await new Promise<void>(resolve => { server.close(() => { resolve() }) })
+  })
+
+  it('a selected row: its facts, its log newest last with the open line\'s memory figures, and up to five earlier environments of the same worktree and app', async () => {
+    await serve(ledgerSource(), true, parts())
+    const answer = await call('GET', '/environments/part?env=env-a1')
+    expect(answer.status).toBe(200)
+    const doc = dom(answer.text)
+    expect(doc.querySelector('tr[data-env="env-a1"]')!.getAttribute('aria-selected')).toBe('true')
+    expect(doc.querySelector('tr[data-env="env-a1"]')!.classList.contains('selected')).toBe(true)
+    expect(doc.querySelector('tr[data-env="env-b2"]')!.getAttribute('aria-selected')).toBe('false')
+    const panel = doc.querySelector('aside.detail')!
+    expect(texts(panel as never, 'h2')).toEqual(['review-page'])
+    expect([...panel.querySelectorAll('.facts dt')].map((dt, index) => [dt.textContent, panel.querySelectorAll('.facts dd')[index]!.textContent])).toEqual([
+      ['Project', 'factory'], ['Worktree', 'story-3-12'], ['State', 'in use'], ['Memory', '612 of 1024 MiB · peak 650 MiB'], ['CPU', '4%'], ['Started', '10 min ago'],
+      ['Last used', '20 s ago'], ['Asked by', '2 sessions'], ['Environment', 'env-a1'], ['Address', '127.0.0.1:41872']])
+    expect(texts(panel as never, 'h3')).toEqual(['Log', 'Earlier, same worktree and app'])
+    const lists = panel.querySelectorAll('ol.log')
+    expect(texts(lists[0] as never, 'li')).toEqual(['10 min ago open opened at 127.0.0.1:41872 · 1024 MiB · 5.9 GB available, 1.5 GB reserved', '20 s ago ask asked by h-2'])
+    expect(texts(lists[1] as never, 'li')).toEqual(['21 min ago idle · lived 10 min · peak 655 MiB', '40 min ago handed back · lived 10 min · peak 640 MiB'])
+  })
+
+  it('a selected row that has gone: when and why it closed, and its log stays', async () => {
+    writeLog(factory, [...factoryLog(), line(5, 'close', { env_id: 'env-a1', reason: 'owner', lived_seconds: 595, peak_mib: 650 })])
+    const ledger = ledgerOnDisk(); ledger.copies.shift(); writeLedger(ledger)
+    await serve(ledgerSource(), true, parts())
+    const panel = dom((await call('GET', '/environments/part?env=env-a1')).text).querySelector('aside.detail')!
+    const at = new Date(ago(5)).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
+    expect(texts(panel as never, '.gone')).toEqual([`This environment was closed at ${at} (closed by you).`])
+    expect(panel.querySelector('.facts')).toBeNull()
+    expect(texts(panel as never, 'ol.log')[0]).toContain('closed by you · lived 9 min · peak 650 MiB')
+    const unknown = dom((await call('GET', '/environments/part?env=env-zz')).text).querySelector('aside.detail')!
+    expect(texts(unknown as never, '.gone')).toEqual(['This environment was closed.'])
+  })
+
+  it('nothing selected: recent activity of every project, newest last, and one line of today\'s totals', async () => {
+    const zone = process.env.TZ
+    process.env.TZ = 'UTC'
+    try {
+      writeLog(shop, [{ ts: ago(10), project: shop, event: 'close', app: 'web', worktree: join(shop, 'w'), env_id: 'env-s1', reason: 'idle_waiting', lived_seconds: 200 },
+        { ts: new Date(NOW.getTime() - 2 * 86_400_000).toISOString(), project: shop, event: 'close', app: 'web', worktree: join(shop, 'w'), env_id: 'env-s0', reason: 'idle', lived_seconds: 9 }])
+      await serve(ledgerSource(), true, parts())
+      const panel = dom((await call('GET', '/environments/part')).text).querySelector('aside.detail')!
+      expect(texts(panel as never, 'h2')).toEqual(['Recent activity'])
+      // Opened today: env-old1, env-old2, env-a1; the wait of h-1 from its full line to its open line; closed idle today: env-old2, env-other, env-s1.
+      expect(texts(panel as never, '.today')).toEqual(['Today: opened 3 · longest wait 1 min 40 s · closed idle 3'])
+      const recent = texts(panel as never, 'li')
+      expect(recent).toHaveLength(EnvironmentsPanel.RECENT)
+      expect(recent.at(-2)).toBe('20 s ago ask factory · asked by h-2')
+      expect(recent.at(-1)).toBe('10 s ago close shop · idle, someone was waiting · lived 3 min 20 s')
+    } finally {
+      if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone
+    }
+  })
+
+  it('a log that cannot be read is named in the panel; the rest of the page still shows', async () => {
+    mkdirSync(join(shop, '.factory', 'environments.jsonl'), { recursive: true })
+    await serve(ledgerSource(), true, parts())
+    const doc = dom((await call('GET', '/environments/part')).text)
+    expect(texts(doc.querySelector('aside.detail') as never, 'p.quiet')).toEqual(['The log of shop could not be read.'])
+    expect(doc.querySelectorAll('section[aria-label="Running"] tbody tr')).toHaveLength(2)
+    expect(texts(dom((await call('GET', '/environments/part?env=env-a1')).text).querySelector('aside.detail') as never, 'p.quiet')).not.toContain('The log of shop could not be read.')
+  })
+
+  it('reads the configured projects too, and no log at all is an empty panel, not an error', async () => {
+    rmSync(join(factory, '.factory'), { recursive: true })
+    const other = join(root, 'other')
+    writeLog(other, [{ ts: ago(30), project: other, event: 'refuse', app: 'web', worktree: join(other, 'w'), holder: 'h-9', reason: 'no definition for web' }])
+    await serve(ledgerSource(), true, { logs: new EnvironmentsLogs(ledgerSource(), [other]) })
+    const panel = dom((await call('GET', '/environments/part')).text).querySelector('aside.detail')!
+    expect(texts(panel as never, 'li')).toEqual(['30 s ago refuse other · no definition for web'])
+    expect(panel.querySelector('p.quiet')).toBeNull()
+  })
+
+  it('Close passes the request with the shared token to the environment\'s own manager and answers 200 when it closed', async () => {
+    const got = await manager(factory, request => ({ state: 'closed', env_id: request.env_id }))
+    const shopGot = await manager(shop, () => ({ state: 'closed', env_id: 'x' }))
+    await serve(ledgerSource(), true, parts())
+    const answer = await post({ env_id: 'env-a1' })
+    expect([answer.status, json(answer)]).toEqual([200, { state: 'closed', env_id: 'env-a1' }])
+    expect(got).toEqual([{ version: 1, type: 'close', env_id: 'env-a1', token: TOKEN }])
+    expect(shopGot).toEqual([])
+  })
+
+  it('Close says the manager\'s reason when it refused, and that the server did not answer when it is silent or gone', async () => {
+    await manager(factory, () => ({ state: 'refused', reason: 'the copy env-a1 is still starting' }))
+    await manager(shop, undefined)
+    await serve(ledgerSource(), true, parts(200))
+    const refused = await post({ env_id: 'env-a1' })
+    expect([refused.status, json(refused)]).toEqual([409, { error: 'the copy env-a1 is still starting' }])
+    const silent = await post({ env_id: 'env-b2' })
+    expect([silent.status, json(silent)]).toEqual([504, { error: EnvironmentsPage.NOT_ANSWERED }])
+    for (const server of sockets.splice(0)) await new Promise<void>(resolve => { server.close(() => { resolve() }) })
+    const gone = await post({ env_id: 'env-a1' })
+    expect([gone.status, json(gone)]).toEqual([504, { error: EnvironmentsPage.NOT_ANSWERED }])
+  })
+
+  it('Close of an environment the ledger does not hold, a body that names none, or without a usable token sends nothing to a manager', async () => {
+    const got = await manager(factory, request => ({ state: 'closed', env_id: request.env_id }))
+    await serve(ledgerSource(), true, parts())
+    const unknown = await post({ env_id: 'env-zz' })
+    expect([unknown.status, json(unknown)]).toEqual([409, { error: 'this environment is no longer running' }])
+    expect((await post('{ not json')).status).toBe(400)
+    expect((await post({ env: 'env-a1' })).status).toBe(400)
+    expect((await post('x'.repeat(5000))).status).toBe(413)
+    rmSync(tokenFile)
+    const tokenless = await post({ env_id: 'env-a1' })
+    expect([tokenless.status, json(tokenless)]).toEqual([409, { error: 'there is no usable shared token on this Mac' }])
+    expect(got).toEqual([])
+  })
+
+  it.each([
+    ['not signed in', { cookie: undefined }, 401],
+    ['another site\'s Origin', { origin: 'http://evil.example' }, 403],
+    ['no Origin', { origin: undefined }, 403],
+  ])('Close %s is refused and sends nothing', async (_what, headers, status) => {
+    const got = await manager(factory, request => ({ state: 'closed', env_id: request.env_id }))
+    await serve(ledgerSource(), true, parts())
+    expect((await post({ env_id: 'env-a1' }, headers)).status).toBe(status)
+    expect(got).toEqual([])
+  })
+
+  it('Close is POST only: a GET is refused with 405 and Allow: POST', async () => {
+    await serve(ledgerSource(), true, parts())
+    const answer = await call('GET', '/environments/close')
+    expect([answer.status, answer.headers.allow]).toEqual([405, 'POST'])
+  })
+
+  it('a starting environment has no Close button', () => {
+    const ledger = ledgerOnDisk()
+    ledger.copies[0]!.state = 'starting'
+    const doc = dom(EnvironmentsPage.part({ kind: 'ledger', ledger: ledger as never }, NOW))
+    expect(doc.querySelector('button[data-close="env-a1"]')).toBeNull()
+    expect(doc.querySelector('button[data-close="env-b2"]')).not.toBeNull()
+  })
+})
+
+describe('the page in a browser: selecting, keys and Close', () => {
+  type Reply = { ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }
+  const reply = (status: number, body: string): Reply => ({ ok: status < 300, status, text: async () => body, json: async () => JSON.parse(body) as unknown })
+  /** The page in a browser with its timers held; `fetch` records each call and answers what `answer` says. */
+  function browser(answer: (path: string, init?: { method?: string; body?: string }) => Promise<Reply>) {
+    const calls: { path: string; method: string; body?: string }[] = []
+    const timers: { fn: () => void; ms: number }[] = []
+    const html = new EnvironmentsPage('test-nonce').page({ kind: 'ledger', ledger: sampleLedger() as never }, NOW)
+    const window = new JSDOM(html, { runScripts: 'dangerously', url: 'http://127.0.0.1:3083/environments', beforeParse: view => {
+      Object.assign(view, { fetch: (path: string, init?: { method?: string; body?: string }) => {
+        calls.push({ path, method: init?.method ?? 'GET', ...(init?.body === undefined ? {} : { body: init.body }) })
+        return answer(path, init)
+      } })
+      view.setInterval = ((fn: () => void, ms: number) => { timers.push({ fn, ms }); return timers.length }) as never
+    } }).window
+    const settle = () => new Promise(resolve => { setTimeout(resolve, 20) })
+    const refresh = async () => { timers.find(timer => timer.ms === 5000)!.fn(); await settle() }
+    const key = (target: Element, name: string) => { target.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true })) }
+    return { window, doc: window.document, calls, refresh, settle, key }
+  }
+  const part = (edit: (ledger: ReturnType<typeof sampleLedger>) => void = () => {}, selected?: string) => {
+    const ledger = sampleLedger(); edit(ledger)
+    return EnvironmentsPage.part({ kind: 'ledger', ledger: ledger as never }, NOW, [], selected)
+  }
+
+  it('a click selects a row and the refresh asks for it; a second click, or Escape, clears the selection', async () => {
+    const { doc, calls, settle, key } = browser(async path => reply(200, part(() => {}, new URL(path, 'http://x').searchParams.get('env') ?? undefined)))
+    ;(doc.querySelector('tr[data-env="env-a1"] td') as HTMLElement).click()
+    await settle()
+    expect(calls.at(-1)!.path).toBe('/environments/part?env=env-a1')
+    expect(doc.querySelector('tr[data-env="env-a1"]')!.getAttribute('aria-selected')).toBe('true')
+    ;(doc.querySelector('tr[data-env="env-a1"] td') as HTMLElement).click()
+    await settle()
+    expect(calls.at(-1)!.path).toBe('/environments/part')
+    ;(doc.querySelector('tr[data-env="env-b2"] td') as HTMLElement).click()
+    await settle()
+    key(doc.body, 'Escape')
+    await settle()
+    expect(calls.map(each => each.path)).toEqual(['/environments/part?env=env-a1', '/environments/part', '/environments/part?env=env-b2', '/environments/part'])
+  })
+
+  it('a click on the address opens it and does not select the row', async () => {
+    const { doc, calls, settle } = browser(async () => reply(200, part()))
+    const link = doc.querySelector('a[data-key="address-env-a1"]') as HTMLElement
+    link.addEventListener('click', event => { event.preventDefault() })
+    link.click()
+    await settle()
+    expect(calls).toEqual([])
+  })
+
+  it('Up and Down move between rows; Enter selects the focused row', async () => {
+    const { doc, calls, settle, key } = browser(async () => reply(200, part()))
+    const first = doc.querySelector('tr[data-env="env-b2"]') as HTMLElement
+    first.focus()
+    key(first, 'ArrowDown')
+    expect(doc.activeElement?.getAttribute('data-env')).toBe('env-a1')
+    key(doc.activeElement!, 'ArrowUp')
+    expect(doc.activeElement?.getAttribute('data-env')).toBe('env-b2')
+    key(doc.activeElement!, 'Enter')
+    await settle()
+    expect(calls.map(each => each.path)).toEqual(['/environments/part?env=env-b2'])
+  })
+
+  it('Close posts the environment, reads "Closing…" across refreshes while the row stays, and the row leaves', async () => {
+    let rows: 'both' | 'one' = 'both'
+    const { doc, calls, refresh, settle } = browser(async (path, init) => {
+      if (path === '/environments/close') return reply(200, JSON.stringify({ state: 'closed', env_id: 'env-a1' }))
+      return reply(200, part(ledger => { if (rows === 'one') ledger.copies = ledger.copies.filter(copy => copy.env_id !== 'env-a1') }))
+    })
+    ;(doc.querySelector('button[data-close="env-a1"]') as HTMLButtonElement).click()
+    const button = () => doc.querySelector('button[data-close="env-a1"]') as HTMLButtonElement | null
+    expect([button()!.disabled, button()!.textContent]).toEqual([true, 'Closing…'])
+    await settle()
+    expect(calls[0]).toEqual({ path: '/environments/close', method: 'POST', body: JSON.stringify({ env_id: 'env-a1' }) })
+    // The close did not select the row.
+    expect(calls.slice(1).map(each => each.path)).toEqual(['/environments/part'])
+    expect([button()!.disabled, button()!.textContent]).toEqual([true, 'Closing…'])
+    rows = 'one'
+    await refresh()
+    expect(button()).toBeNull()
+    expect(doc.querySelector('tr[data-env="env-b2"] button')!.textContent).toBe('Close')
+  })
+
+  it.each([
+    ['the server does not answer', async () => reply(504, JSON.stringify({ error: EnvironmentsPage.NOT_ANSWERED })), 'Could not close: the server did not answer.'],
+    ['the request fails', async () => { throw new TypeError('Failed to fetch') }, 'Could not close: the server did not answer.'],
+    ['the manager refuses', async () => reply(409, JSON.stringify({ error: 'the copy env-a1 is still starting' })), 'Could not close: the copy env-a1 is still starting'],
+  ])('when %s the button comes back and the row says why, also after a refresh', async (_what, closeAnswer, said) => {
+    const { doc, refresh, settle } = browser(async path => path === '/environments/close' ? closeAnswer() : reply(200, part()))
+    ;(doc.querySelector('button[data-close="env-a1"]') as HTMLButtonElement).click()
+    await settle()
+    const button = doc.querySelector('button[data-close="env-a1"]') as HTMLButtonElement
+    expect([button.disabled, button.textContent]).toEqual([false, 'Close'])
+    expect(doc.querySelector('[data-note="env-a1"]')!.textContent).toBe(said)
+    await refresh()
+    expect(doc.querySelector('[data-note="env-a1"]')!.textContent).toBe(said)
+  })
+})
+
 /** The factory's folder, when the environment says where it is: its built contract and its sample ledger are read from it. */
 const FACTORY = process.env.ZEES_FACTORY_DIR?.trim() ?? ''
 const realTitle = FACTORY === '' ? 'the factory\'s real built contract (SKIPPED: set ZEES_FACTORY_DIR to the factory\'s folder to run it)' : 'the factory\'s real built contract'
@@ -403,5 +727,46 @@ describe.skipIf(FACTORY === '')(realTitle, () => {
   it('refuses a ledger with a part the contract does not know', async () => {
     writeLedger({ ...sample(), notes: [] })
     expect(await new EnvironmentsLedger(built()).read()).toEqual({ kind: 'broken' })
+  })
+
+  it('reads every sample log line of the factory\'s contract, and leaves out a line it refuses', async () => {
+    const lines = (JSON.parse(readFileSync(join(FACTORY, 'lib', 'fixtures', 'environments-contract.json'), 'utf8')) as { log: Record<string, unknown>[] }).log
+    const project = join(root, 'project')
+    mkdirSync(join(project, '.factory'), { recursive: true })
+    const broken = { ...lines[0], event: 'restart' }
+    writeFileSync(join(project, '.factory', 'environments.jsonl'), [...lines, broken].map(line => JSON.stringify(line)).join('\n') + '\n')
+    const [log] = await new EnvironmentsLogs(new EnvironmentsLedger(built())).read([project])
+    expect(log).toEqual({ project, lines, unreadable: false })
+    expect(lines.map(line => EnvironmentsPanel.text(line as never)).every(text => text !== '')).toBe(true)
+  })
+
+  it('sends a close the factory\'s socket contract accepts, to the socket the factory names, and reads its answer', async () => {
+    const real = await import(pathToFileURL(built()).href) as {
+      EnvironmentSocket: { checkRequest(value: unknown): Record<string, unknown> }; StateFolder: new () => { socketPath(project: string): string }
+    }
+    const project = join(root, 'project')
+    // A short state folder: macOS refuses a socket path over 103 bytes.
+    const short = mkdtempSync(join(tmpdir(), 'te-'))
+    process.env.ZEES_TEST_ENVIRONMENTS_DIR = short
+    const got: Record<string, unknown>[] = []
+    const server = createSocketServer(socket => {
+      socket.setEncoding('utf8')
+      socket.once('data', (chunk: string) => {
+        const request = real.EnvironmentSocket.checkRequest(JSON.parse(chunk.split('\n')[0]!))
+        got.push(request)
+        socket.end(`${JSON.stringify({ state: 'closed', env_id: request.env_id })}\n`)
+      })
+    })
+    await new Promise<void>(resolve => { server.listen(new real.StateFolder().socketPath(project), resolve) })
+    try {
+      const tokenFile = join(root, 'token')
+      writeFileSync(tokenFile, 'tok-0123456789abcdefghijklmnopqrstuvwxyz', { mode: 0o600 })
+      const outcome = await new EnvironmentsCloser(new EnvironmentsLedger(built()), new SharedTokenFile(tokenFile)).close(project, 'env-3f9a1c')
+      expect(outcome).toEqual({ kind: 'closed' })
+      expect(got).toEqual([{ version: 1, type: 'close', env_id: 'env-3f9a1c', token: 'tok-0123456789abcdefghijklmnopqrstuvwxyz' }])
+    } finally {
+      await new Promise<void>(resolve => { server.close(() => { resolve() }) })
+      rmSync(short, { recursive: true, force: true })
+    }
   })
 })

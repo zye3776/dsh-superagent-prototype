@@ -2,19 +2,25 @@
  * The owner's "Test environments" page, served at `/environments` on DSH's web server: what the factory's test environment server lends out right now,
  * for every project together. The four figures (running; idle, can be taken back; waiting; free for new environments), one bar for the whole Mac's memory
  * with the memory always kept free as its own hatched part, the table of running environments, and the waiting line with why each request waits.
- * It refreshes itself every 5 seconds: its one script fetches `/environments/part` and swaps the content in, without moving focus or scroll.
+ * Beside them, the detail panel: for a selected environment its facts, its log lines and up to five earlier environments for the same worktree and app;
+ * with nothing selected, recent activity of every project and one line of today's totals. Each row has one action, Close.
+ * It refreshes itself every 5 seconds: its one script fetches `/environments/part` (with `?env=<id>` while a row is selected) and swaps the content in,
+ * without moving focus or scroll.
  *
- * It reads one file, the ledger the managers of every project share, and nothing else: no log, no settings, no socket, and it runs no container command.
- * The ledger's shape and where it lives come from the factory's built contract, `lib/dist/environments.js`, found beside the configured `recordsModule`
- * (`lib/dist/jobLog.js`), so the page checks the ledger exactly as the managers do (factory architecture AD-13, AD-19).
+ * It reads the ledger the managers of every project share and each project's log, `.factory/environments.jsonl`, and runs no container command. Its one
+ * write is Close: `POST /environments/close` passes the request, with the shared token that no agent session holds, to that project's manager over its
+ * socket; the manager closes the environment whatever its holders. The ledger's and the log's shapes, where they live, and the socket's messages come
+ * from the factory's built contract, `lib/dist/environments.js`, found beside the configured `recordsModule` (`lib/dist/jobLog.js`), so the page reads
+ * and asks exactly as the managers expect (factory architecture AD-13, AD-19).
  * It is protected exactly as `/review` is: loopback only, no foreign Origin, and DSH's own sign-in (`ReviewAccess`, `ReviewSignIn`).
  * The page loads nothing from anywhere else and brings no colours of its own: its style names DSH's design tokens, with the review page's fallbacks.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { open, readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createConnection } from 'node:net'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ReviewAccess, ReviewPage, ReviewRefusal, ReviewSignIn } from './review.ts'
@@ -28,8 +34,23 @@ export interface LedgerCopy {
 export interface LedgerPlace { project: string; app: string; worktree: string; holder: string; size_mib: number; joined_at: string; last_asked_at: string }
 /** The Mac's memory and the limits a manager last decided by, written on its heartbeat (`LedgerFigures`). */
 export interface LedgerFigures { measured_at: string; total_mib: number; available_mib: number; keep_free_mib: number; idle_seconds: number; idle_seconds_when_waiting: number }
+/** A manager's row (`LedgerManager`): the page reads only which projects have one. */
+export interface LedgerManager { project: string }
 /** The parts of the ledger this page shows. */
-export interface LedgerState { version: 1; copies: LedgerCopy[]; line: LedgerPlace[]; figures?: LedgerFigures }
+export interface LedgerState { version: 1; copies: LedgerCopy[]; line: LedgerPlace[]; managers?: LedgerManager[]; figures?: LedgerFigures }
+/** One line of a project's `environments.jsonl` (factory `EnvironmentLogLine`); a line leaves out the fields its event does not have. */
+export interface EnvironmentLogLine {
+  ts: string; project: string; event: 'ask' | 'open' | 'close' | 'refuse' | 'full'; env_id?: string; app: string; worktree: string; holder?: string
+  address?: string; position?: number; size_mib?: number; available_mib?: number; reserved_mib?: number; reason?: string; peak_mib?: number; lived_seconds?: number
+}
+/** One project's log as the page read it: its checked lines, oldest first, or `unreadable` when the file is there but could not be read. */
+export interface ProjectLog { project: string; lines: EnvironmentLogLine[]; unreadable: boolean }
+/** Where the page reads the projects' logs from. */
+export interface LogSource { read(projects: readonly string[]): Promise<ProjectLog[]> }
+/** What a close asked of a manager came to: closed, refused with its reason, or no answer at all. */
+export type CloseOutcome = { kind: 'closed' } | { kind: 'refused'; reason: string } | { kind: 'silent' }
+/** Who passes the page's Close to a project's manager. */
+export interface CloseSender { close(project: string, envId: string): Promise<CloseOutcome> }
 
 /** What one read of the ledger found: no ledger yet, one the page cannot read, or the ledger. */
 export type LedgerRead = { kind: 'none' } | { kind: 'broken' } | { kind: 'ledger'; ledger: LedgerState }
@@ -37,9 +58,12 @@ export type LedgerRead = { kind: 'none' } | { kind: 'broken' } | { kind: 'ledger
 export interface LedgerSource { read(): Promise<LedgerRead> }
 
 /** The parts of the factory's built contract the page uses. */
-interface ContractModule {
+export interface ContractModule {
   Ledger?: { check?: (value: unknown) => LedgerState }
-  StateFolder?: new () => { ledgerPath(): string }
+  StateFolder?: new () => { ledgerPath(): string; socketPath?: (mainCheckout: string) => string }
+  EnvironmentLog?: { FILE?: string; checkLine?: (value: unknown) => EnvironmentLogLine }
+  EnvironmentSocket?: { VERSION?: number }
+  EnvironmentAnswers?: { check?: (request: 'close', value: unknown) => { state: 'closed'; env_id: string } | { state: 'refused'; reason: string } }
 }
 
 /**
@@ -59,7 +83,7 @@ export class EnvironmentsLedger implements LedgerSource {
   }
 
   async read(): Promise<LedgerRead> {
-    const contract = await this.load()
+    const contract = await this.contract()
     if (contract?.Ledger?.check === undefined || contract.StateFolder === undefined) return { kind: 'broken' }
     let text: string
     try { text = await readFile(new contract.StateFolder().ledgerPath(), 'utf8') }
@@ -68,12 +92,99 @@ export class EnvironmentsLedger implements LedgerSource {
     catch { return { kind: 'broken' } }
   }
 
-  private async load(): Promise<ContractModule | undefined> {
+  /** The built contract, loaded once; `undefined` while it cannot be loaded. */
+  async contract(): Promise<ContractModule | undefined> {
     if (this.loaded !== undefined) return this.loaded
     if (this.modulePath === undefined || !isAbsolute(this.modulePath)) return undefined
     try { this.loaded = await import(pathToFileURL(this.modulePath).href) as ContractModule }
     catch { return undefined }
     return this.loaded
+  }
+}
+
+/**
+ * Reads each project's `.factory/environments.jsonl`: the last `TAIL_BYTES` of it, each line checked with the contract's `EnvironmentLog.checkLine`. A line
+ * the contract refuses (such as one still being written) is left out; a missing file is a project with no lines; any other failure marks the log
+ * unreadable, and the panel says so. The projects are the ones the ledger names plus the plugin's configured `projects`.
+ */
+export class EnvironmentsLogs implements LogSource {
+  static readonly TAIL_BYTES = 1024 * 1024
+  constructor(private readonly ledger: EnvironmentsLedger, private readonly configured: readonly string[] = []) {}
+
+  async read(projects: readonly string[]): Promise<ProjectLog[]> {
+    const contract = await this.ledger.contract()
+    const check = contract?.EnvironmentLog?.checkLine
+    const file = contract?.EnvironmentLog?.FILE
+    const all = [...new Set([...projects, ...this.configured])].filter(project => isAbsolute(project))
+    return Promise.all(all.map(async project => {
+      if (check === undefined || file === undefined) return { project, lines: [], unreadable: true }
+      try { return { project, lines: EnvironmentsLogs.parse(await EnvironmentsLogs.tail(join(project, '.factory', file)), check), unreadable: false } }
+      catch (error) { return { project, lines: [], unreadable: (error as NodeJS.ErrnoException).code !== 'ENOENT' } }
+    }))
+  }
+
+  /** The file's last `TAIL_BYTES`, starting at a whole line. */
+  private static async tail(path: string): Promise<string> {
+    const handle = await open(path, 'r')
+    try {
+      const { size } = await handle.stat()
+      const start = Math.max(0, size - EnvironmentsLogs.TAIL_BYTES)
+      const bytes = Buffer.alloc(size - start)
+      await handle.read(bytes, 0, bytes.length, start)
+      const text = bytes.toString('utf8')
+      return start === 0 ? text : text.slice(text.indexOf('\n') + 1)
+    } finally { await handle.close() }
+  }
+
+  private static parse(text: string, check: (value: unknown) => EnvironmentLogLine): EnvironmentLogLine[] {
+    const lines: EnvironmentLogLine[] = []
+    for (const raw of text.split('\n')) {
+      if (raw.trim() === '') continue
+      try { lines.push(check(JSON.parse(raw))) } catch { /* not a line of the agreed shape: left out */ }
+    }
+    return lines
+  }
+}
+
+/**
+ * Passes the page's Close to a project's manager: one JSON line on the manager's unix socket (the contract's `StateFolder#socketPath`), carrying the
+ * shared token, and one JSON line back, checked with the contract's `EnvironmentAnswers.check`. A socket that is missing, refuses, or stays silent for
+ * `TIMEOUT_MS` (a stop takes seconds) is `silent`.
+ */
+export class EnvironmentsCloser implements CloseSender {
+  static readonly TIMEOUT_MS = 30_000
+  constructor(private readonly ledger: EnvironmentsLedger, private readonly tokens: { read(): string | undefined }, private readonly timeoutMs = EnvironmentsCloser.TIMEOUT_MS) {}
+
+  async close(project: string, envId: string): Promise<CloseOutcome> {
+    const contract = await this.ledger.contract()
+    const version = contract?.EnvironmentSocket?.VERSION, check = contract?.EnvironmentAnswers?.check
+    if (contract?.StateFolder === undefined || version === undefined || check === undefined) return { kind: 'refused', reason: 'the test environment records could not be read' }
+    const token = this.tokens.read()
+    if (token === undefined) return { kind: 'refused', reason: 'there is no usable shared token on this Mac' }
+    let path: string | undefined
+    try { path = new contract.StateFolder().socketPath?.(project) } catch { return { kind: 'silent' } }
+    if (path === undefined) return { kind: 'refused', reason: 'the test environment records could not be read' }
+    const reply = await this.exchange(path, `${JSON.stringify({ version, type: 'close', env_id: envId, token })}\n`)
+    if (reply === undefined) return { kind: 'silent' }
+    try {
+      const answer = check('close', JSON.parse(reply))
+      return answer.state === 'closed' ? { kind: 'closed' } : { kind: 'refused', reason: answer.reason }
+    } catch { return { kind: 'refused', reason: 'the server\'s answer was not in the agreed shape' } }
+  }
+
+  /** Writes one line and resolves with the first line back, or `undefined` when there is none in time. */
+  private exchange(path: string, line: string): Promise<string | undefined> {
+    return new Promise(resolve => {
+      let buffer = '', done = false
+      const socket = createConnection(path)
+      const finish = (value: string | undefined) => { if (done) return; done = true; clearTimeout(timer); socket.destroy(); resolve(value) }
+      const timer = setTimeout(() => { finish(undefined) }, this.timeoutMs)
+      socket.setEncoding('utf8')
+      socket.on('connect', () => { socket.write(line) })
+      socket.on('data', (chunk: string) => { buffer += chunk; const end = buffer.indexOf('\n'); if (end !== -1) finish(buffer.slice(0, end)) })
+      socket.on('error', () => { finish(undefined) })
+      socket.on('close', () => { finish(buffer === '' ? undefined : buffer) })
+    })
   }
 }
 
@@ -193,7 +304,125 @@ export class EnvironmentsView {
   }
 }
 
-/** Builds the page's HTML. Every text from the ledger is escaped before it goes into the page. */
+/** One log line in words: when, the event word, and one line of text. */
+export interface LogEntry { when: string; event: string; text: string; project?: string }
+/** One earlier environment of the same worktree and app: when it closed, and how long it lived, its peak and why it closed, in words. */
+export interface HistoryEntry { when: string; text: string }
+/** What the detail panel shows for a selected environment, running or gone. */
+export interface SelectedPanel {
+  kind: 'selected'; envId: string; app: string; worktree: string
+  /** Label and value pairs; empty for an environment that has gone. */
+  facts: [string, string][]
+  /** The environment's address, when it runs and has one. */
+  address?: string
+  /** "This environment was closed at 10:51 (idle)." for one that has gone; `undefined` while it runs. */
+  gone?: string
+  /** Whether it may be closed now (running, not starting). */
+  closable: boolean
+  log: LogEntry[]; history: HistoryEntry[]; unreadable: string[]
+}
+/** What the detail panel shows with nothing selected. */
+export interface ActivityPanel { kind: 'activity'; today: string; recent: LogEntry[]; unreadable: string[] }
+
+/**
+ * What the detail panel says, from the ledger, the projects' logs and the selected environment. Pure: no file, no clock of its own. The words are the
+ * page's own (its EXPERIENCE.md, Voice and Tone).
+ */
+export class EnvironmentsPanel {
+  /** The close reasons in the page's words; a lost manager counts as a stopped server. */
+  static readonly REASONS: Record<string, string> = {
+    handed_back: 'handed back', idle: 'idle', idle_waiting: 'idle, someone was waiting', owner: 'closed by you', failed: 'failed to start',
+    manager_stop: 'server stopped', manager_lost: 'server stopped',
+  }
+  static readonly RECENT = 10
+  static readonly HISTORY = 5
+  static readonly LOG = 50
+
+  /** The panel for `selected`, or the recent activity when nothing is selected. */
+  static of(view: EnvironmentsView, logs: readonly ProjectLog[], selected: string | undefined): SelectedPanel | ActivityPanel {
+    const unreadable = (of: readonly ProjectLog[]) => of.filter(log => log.unreadable).map(log => `The log of ${basename(log.project)} could not be read.`)
+    if (selected === undefined) return { kind: 'activity', today: EnvironmentsPanel.today(logs, view.now), recent: EnvironmentsPanel.recent(logs, view.now), unreadable: unreadable(logs) }
+    const copy = view.ledger.copies.find(each => each.env_id === selected)
+    const own = logs.filter(log => copy === undefined ? log.lines.some(line => line.env_id === selected) : log.project === copy.project)
+    const lines = own.flatMap(log => log.lines)
+    const log = lines.filter(line => line.env_id === selected).slice(-EnvironmentsPanel.LOG).map(line => EnvironmentsPanel.entry(line, view.now))
+    const closed = [...lines].reverse().find(line => line.event === 'close' && line.env_id === selected)
+    const first = copy ?? lines.find(line => line.env_id === selected)
+    const history = first === undefined ? [] : lines.filter(line => line.event === 'close' && line.env_id !== selected && line.app === first.app && line.worktree === first.worktree)
+      .reverse().slice(0, EnvironmentsPanel.HISTORY).map(line => ({ when: EnvironmentsView.ago(line.ts, view.now), text: EnvironmentsPanel.closeText(line) }))
+    const base = { kind: 'selected' as const, envId: selected, app: first?.app ?? selected, worktree: first === undefined ? '' : basename(first.worktree), log, history, unreadable: unreadable(own) }
+    if (copy === undefined) {
+      const gone = closed === undefined ? 'This environment was closed.'
+        : `This environment was closed at ${EnvironmentsPanel.clock(closed.ts)} (${EnvironmentsPanel.REASONS[closed.reason ?? ''] ?? closed.reason}).`
+      return { ...base, facts: [], gone, closable: false }
+    }
+    const row = view.rows.find(each => each.envId === selected)!
+    const memory = `${copy.used_mib === undefined ? '–' : copy.used_mib} of ${copy.size_mib} MiB${copy.peak_mib === undefined ? '' : ` · peak ${copy.peak_mib} MiB`}`
+    const facts: [string, string][] = [['Project', basename(copy.project)], ['Worktree', basename(copy.worktree)], ['State', row.state], ['Memory', memory],
+      ['CPU', copy.cpu_percent === undefined ? '–' : `${Math.round(copy.cpu_percent)}%`], ['Started', EnvironmentsView.ago(copy.started_at, view.now)],
+      ['Last used', row.lastUsed], ['Asked by', `${copy.holders.length} session${copy.holders.length === 1 ? '' : 's'}`], ['Environment', copy.env_id]]
+    return { ...base, facts, ...(copy.address === undefined ? {} : { address: copy.address }), closable: copy.state === 'running' }
+  }
+
+  /** One line of text for a log line: what happened, with the memory figures an open or full line carries. */
+  static text(line: EnvironmentLogLine): string {
+    const gb = EnvironmentsView.gb
+    const figures = line.available_mib === undefined || line.reserved_mib === undefined ? '' : ` · ${gb(line.available_mib)} available, ${gb(line.reserved_mib)} reserved`
+    switch (line.event) {
+      case 'ask': return `asked by ${line.holder ?? 'a session'}`
+      case 'open': return `opened at ${(line.address ?? '').replace(/^http:\/\//, '').replace(/\/$/, '')} · ${line.size_mib ?? 0} MiB${figures}`
+      case 'full': return `full, place ${line.position ?? 0} · needs ${line.size_mib ?? 0} MiB${figures}`
+      case 'refuse': return line.reason ?? ''
+      case 'close': return EnvironmentsPanel.closeText(line)
+    }
+  }
+
+  /** "idle · lived 12 min · peak 640 MiB" */
+  static closeText(line: EnvironmentLogLine): string {
+    return [EnvironmentsPanel.REASONS[line.reason ?? ''] ?? line.reason ?? 'closed', `lived ${EnvironmentsView.span(line.lived_seconds ?? 0)}`,
+      ...(line.peak_mib === undefined ? [] : [`peak ${line.peak_mib} MiB`])].join(' · ')
+  }
+
+  /**
+   * Today's totals on the server's local day: environments opened, the longest wait (from a holder's first `full` for a worktree and app to its next
+   * `open` of them), and environments closed as idle.
+   */
+  static today(logs: readonly ProjectLog[], now: Date): string {
+    const day = now.toDateString()
+    let opened = 0, idle = 0, longest = -1
+    for (const log of logs) {
+      const waiting = new Map<string, number>()
+      for (const line of log.lines) {
+        const at = Date.parse(line.ts), key = `${line.holder ?? ''}\u0000${line.app}\u0000${line.worktree}`
+        if (line.event === 'full' && !waiting.has(key)) waiting.set(key, at)
+        const today = new Date(at).toDateString() === day
+        if (line.event === 'open') {
+          const since = waiting.get(key)
+          waiting.delete(key)
+          if (today) { opened += 1; if (since !== undefined) longest = Math.max(longest, Math.floor((at - since) / 1000)) }
+        }
+        if (today && line.event === 'close' && (line.reason === 'idle' || line.reason === 'idle_waiting')) idle += 1
+      }
+    }
+    return `Today: opened ${opened} · longest wait ${longest < 0 ? '–' : EnvironmentsView.span(longest)} · closed idle ${idle}`
+  }
+
+  private static recent(logs: readonly ProjectLog[], now: Date): LogEntry[] {
+    return logs.flatMap(log => log.lines).sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts)).slice(-EnvironmentsPanel.RECENT)
+      .map(line => ({ ...EnvironmentsPanel.entry(line, now), project: basename(line.project) }))
+  }
+
+  private static entry(line: EnvironmentLogLine, now: Date): LogEntry {
+    return { when: EnvironmentsView.ago(line.ts, now), event: line.event, text: EnvironmentsPanel.text(line) }
+  }
+
+  /** The clock time of `ts` on this Mac: "10:51". */
+  private static clock(ts: string): string {
+    return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
+  }
+}
+
+/** Builds the page's HTML. Every text from the ledger and the logs is escaped before it goes into the page. */
 export class EnvironmentsPage {
   static readonly TITLE = 'Test environments'
   static readonly SIGNED_OUT = 'Open dsh first, then use its Test environments link.'
@@ -202,6 +431,10 @@ export class EnvironmentsPage {
   static readonly NOTHING_RUNNING = 'No test environment is running. Agents start one by asking the test environment server.'
   static readonly NOBODY_WAITING = 'Nobody is waiting.'
   static readonly NO_FIGURES = 'The Mac\'s memory figures appear once a test environment server has run.'
+  static readonly NO_ACTIVITY = 'Nothing has happened yet.'
+  static readonly NO_LOG = 'No log lines yet.'
+  static readonly NO_HISTORY = 'None.'
+  static readonly NOT_ANSWERED = 'the server did not answer.'
   static readonly JUST_NOW = 'updated just now'
   static readonly REFRESH_MS = 5000
 
@@ -234,9 +467,33 @@ export class EnvironmentsPage {
     `.home { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 6px; color: ${EnvironmentsPage.INK2}; }`,
     `.home:hover { color: ${EnvironmentsPage.INK}; background: ${EnvironmentsPage.HOVER}; }`,
     `.age { margin-left: auto; color: ${EnvironmentsPage.INK3}; font-size: 12px; }`,
-    'main { flex: 1; min-height: 0; overflow: auto; padding: 16px; }',
-    'main > * { min-width: 560px; }',
-    'main > section + section { margin-top: 20px; }',
+    'main { flex: 1; min-height: 0; overflow: auto; }',
+    'main > p { margin: 16px; }',
+    // Two areas side by side that scroll on their own: the lists, never under 560px, and the 380px detail panel; under 1100px the panel goes below.
+    '.cols { display: flex; height: 100%; }',
+    '.left { flex: 1; min-width: 560px; overflow: auto; padding: 16px; }',
+    '.left > section + section { margin-top: 20px; }',
+    `.detail { flex: none; width: 380px; overflow: auto; padding: 16px; border-left: 1px solid ${EnvironmentsPage.LINE}; }`,
+    '@media (max-width: 1100px) { .cols { display: block; height: auto; } .left, .detail { overflow: visible; } '
+      + `.detail { width: auto; border-left: 0; border-top: 1px solid ${EnvironmentsPage.LINE}; } }`,
+    'h3 { margin: 16px 0 6px; font-size: 12px; font-weight: 600; }',
+    '.detail h2 { display: flex; align-items: center; gap: 6px; }',
+    '.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0 0; }',
+    `.facts dt { color: ${EnvironmentsPage.INK2}; }`,
+    '.facts dd { margin: 0; overflow-wrap: anywhere; }',
+    '.log { margin: 0; padding: 0; list-style: none; }',
+    '.log li { display: grid; grid-template-columns: 5.5em 1fr; gap: 0 8px; padding: 3px 0; }',
+    `.log .when { color: ${EnvironmentsPage.INK3}; font-size: 12px; }`,
+    '.log b { margin-right: 6px; }',
+    '.today { margin-bottom: 8px; }',
+    `tbody tr[data-env] { cursor: pointer; }`,
+    `tbody tr[data-env]:hover { background: ${EnvironmentsPage.HOVER}; }`,
+    `tbody tr.selected { background: ${EnvironmentsPage.WELL}; }`,
+    `.close { padding: 3px 10px; font: inherit; font-size: 12px; color: ${EnvironmentsPage.INK}; background: transparent; border: 1px solid ${EnvironmentsPage.LINE2}; border-radius: 8px; cursor: pointer; }`,
+    `.close:hover:not(:disabled) { background: ${EnvironmentsPage.HOVER}; }`,
+    '.close:disabled { cursor: default; opacity: .6; }',
+    `.note { font-size: 12px; color: ${EnvironmentsPage.INK2}; }`,
+    '.note:empty { display: none; }',
     'h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }',
     'p { margin: 0; }',
     `.quiet { color: ${EnvironmentsPage.INK2}; }`,
@@ -270,7 +527,8 @@ export class EnvironmentsPage {
     `.mini { display: block; width: 100%; max-width: 120px; height: 3px; margin-top: 4px; border-radius: 9999px; background: ${EnvironmentsPage.WELL}; overflow: hidden; }`,
     `.mini rect { fill: ${EnvironmentsPage.BRAND}; }`,
     '.pos { width: 2.5em; font-weight: 600; }',
-    '@media (max-width: 700px) { .col-project, .col-cpu { display: none; } main > * { min-width: 0; } }',
+    '.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }',
+    '@media (max-width: 700px) { .col-project, .col-cpu { display: none; } .left { min-width: 0; } }',
   ].join('\n')
 
   /** `nonce` is the one-time word the answer's content security policy allows the style and the scripts to carry. */
@@ -282,7 +540,9 @@ export class EnvironmentsPage {
   }
 
   /** The whole page for what one read of the ledger found, with the script that refreshes it. */
-  page(read: LedgerRead, now: Date): string { return this.document(`<main id="now">${EnvironmentsPage.part(read, now)}</main>`, true) }
+  page(read: LedgerRead, now: Date, logs: readonly ProjectLog[] = []): string {
+    return this.document(`<main id="now">${EnvironmentsPage.part(read, now, logs)}</main>`, true)
+  }
 
   /** The page of a browser not signed in to DSH: one line, and nothing else. */
   signedOut(): string { return this.document(`<main><p>${ReviewPage.escape(EnvironmentsPage.SIGNED_OUT)}</p></main>`, false, false) }
@@ -290,12 +550,36 @@ export class EnvironmentsPage {
   /** A page that says one thing, such as a refusal. */
   notice(text: string): string { return this.document(`<main><p>${ReviewPage.escape(text)}</p></main>`) }
 
-  /** The content of the page's main area, which the refresh swaps in: figures, memory bar, running table and waiting line, or one line. */
-  static part(read: LedgerRead, now: Date): string {
+  /**
+   * The content of the page's main area, which the refresh swaps in: on the left the figures, memory bar, running table and waiting line, on the right
+   * the detail panel for `selected` (or the recent activity); or one line when there is no ledger to show.
+   */
+  static part(read: LedgerRead, now: Date, logs: readonly ProjectLog[] = [], selected?: string): string {
     if (read.kind === 'none') return `<p class="quiet">${EnvironmentsPage.NONE_STARTED}</p>`
     if (read.kind === 'broken') return `<p class="quiet">${EnvironmentsPage.UNREADABLE}</p>`
     const view = new EnvironmentsView(read.ledger, now)
-    return [EnvironmentsPage.figures(view), EnvironmentsPage.memory(view), EnvironmentsPage.running(view), EnvironmentsPage.waitingLine(view)].join('\n')
+    const left = [EnvironmentsPage.figures(view), EnvironmentsPage.memory(view), EnvironmentsPage.running(view, selected), EnvironmentsPage.waitingLine(view)].join('\n')
+    return `<div class="cols"><div class="left" id="left">
+${left}
+</div><aside class="detail" id="detail" aria-label="Details">${EnvironmentsPage.detail(EnvironmentsPanel.of(view, logs, selected))}</aside></div>`
+  }
+
+  /** The detail panel: a selected environment's facts, log and earlier environments, or the recent activity and today's totals. */
+  private static detail(panel: SelectedPanel | ActivityPanel): string {
+    const e = ReviewPage.escape
+    const notes = panel.unreadable.map(text => `<p class="quiet">${e(text)}</p>`).join('')
+    const log = (entries: LogEntry[], empty: string) => entries.length === 0 ? `<p class="quiet">${empty}</p>`
+      : `<ol class="log">${entries.map(entry => `<li><span class="when">${e(entry.when)}</span> <span><b>${e(entry.event)}</b> ${entry.project === undefined ? '' : `${e(entry.project)} · `}\
+${e(entry.text)}</span></li>`).join('')}</ol>`
+    if (panel.kind === 'activity') {
+      return `<h2>Recent activity</h2><p class="today">${e(panel.today)}</p>${notes}${log(panel.recent, EnvironmentsPage.NO_ACTIVITY)}`
+    }
+    const facts = panel.facts.length === 0 ? '' : `<dl class="facts">${panel.facts.map(([label, value]) => `<dt>${e(label)}</dt><dd>${label === 'Environment' ? `<span class="mono">${e(value)}</span>` : e(value)}</dd>`)
+      .join('')}${panel.address === undefined ? '' : `<dt>Address</dt><dd>${EnvironmentsPage.link(panel.address, `detail-${panel.envId}`)}</dd>`}</dl>`
+    const history = panel.history.length === 0 ? `<p class="quiet">${EnvironmentsPage.NO_HISTORY}</p>`
+      : `<ol class="log">${panel.history.map(entry => `<li><span class="when">${e(entry.when)}</span> <span>${e(entry.text)}</span></li>`).join('')}</ol>`
+    return `<h2>${e(panel.app)}</h2>${panel.worktree === '' ? '' : `<p class="sub">${e(panel.worktree)}</p>`}${panel.gone === undefined ? '' : `<p class="gone">${e(panel.gone)}</p>`}\
+${facts}${notes}<h3>Log</h3>${log(panel.log, EnvironmentsPage.NO_LOG)}<h3>Earlier, same worktree and app</h3>${history}`
   }
 
   private static figures(view: EnvironmentsView): string {
@@ -327,7 +611,7 @@ ${tile(String(view.waiting), 'waiting')}${tile(view.freeMib === undefined ? '–
 <p class="quiet stale">Measured ${ReviewPage.escape(view.measured)}, when a test environment server last ran.</p>`}</section>`
   }
 
-  private static running(view: EnvironmentsView): string {
+  private static running(view: EnvironmentsView, selected?: string): string {
     if (view.rows.length === 0) return `<section aria-label="Running"><h2>Running</h2><p class="quiet">${EnvironmentsPage.NOTHING_RUNNING}</p></section>`
     const e = ReviewPage.escape
     const rows = view.rows.map(row => {
@@ -335,24 +619,29 @@ ${tile(String(view.waiting), 'waiting')}${tile(view.freeMib === undefined ? '–
       const width = row.usedMib === undefined || row.sizeMib === 0 ? 0 : Math.min(100, (row.usedMib / row.sizeMib) * 100)
       const memory = `${row.usedMib === undefined ? '–' : row.usedMib} of ${row.sizeMib} MiB<svg class="mini" aria-hidden="true"><rect width="${width.toFixed(1)}%" height="100%"/></svg>`
       const cpu = row.cpuPercent === undefined ? '–' : `${Math.round(row.cpuPercent)}%`
-      return `<tr data-env="${e(row.envId)}"><td><div class="name"><span class="dot dot-${row.mood}"></span>${e(row.app)}</div><div class="sub">${e(row.worktree)} · ${e(row.state)}</div></td>\
-<td class="col-project">${e(row.project)}</td><td>${address}</td><td>${memory}</td><td class="col-cpu">${cpu}</td><td>${e(row.lastUsed)}</td></tr>`
+      const chosen = row.envId === selected
+      // A starting environment cannot be closed yet: its manager is still opening it.
+      const close = row.mood === 'starting' ? '' : `<button type="button" class="close" data-close="${e(row.envId)}" data-key="close-${e(row.envId)}">Close</button>`
+      return `<tr data-env="${e(row.envId)}" data-key="row-${e(row.envId)}" tabindex="0" aria-selected="${chosen}"${chosen ? ' class="selected"' : ''}>\
+<td><div class="name"><span class="dot dot-${row.mood}"></span>${e(row.app)}</div><div class="sub">${e(row.worktree)} · ${e(row.state)}</div>\
+<div class="note" data-note="${e(row.envId)}"></div></td>\
+<td class="col-project">${e(row.project)}</td><td>${address}</td><td>${memory}</td><td class="col-cpu">${cpu}</td><td>${e(row.lastUsed)}</td><td>${close}</td></tr>`
     }).join('\n')
     return `<section aria-label="Running"><h2>Running</h2><table>
 <thead><tr><th scope="col">Environment</th><th scope="col" class="col-project">Project</th><th scope="col">Address</th><th scope="col">Memory</th>\
-<th scope="col" class="col-cpu">CPU</th><th scope="col">Last used</th></tr></thead>
+<th scope="col" class="col-cpu">CPU</th><th scope="col">Last used</th><th scope="col"><span class="hidden">Action</span></th></tr></thead>
 <tbody>
 ${rows}
 </tbody></table></section>`
   }
 
   /** The address as a link that opens the environment in a new tab, when it is one on this Mac; otherwise as plain text. */
-  private static link(address: string, envId: string): string {
+  private static link(address: string, key: string): string {
     const e = ReviewPage.escape
     const local = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/?$/.exec(address)
     const shown = address.replace(/^http:\/\//, '').replace(/\/$/, '')
     if (local === null) return `<span class="mono">${e(shown)}</span>`
-    return `<a class="mono" href="${e(address)}" target="_blank" rel="noopener noreferrer" data-key="address-${e(envId)}">${e(shown)}</a>`
+    return `<a class="mono" href="${e(address)}" target="_blank" rel="noopener noreferrer" data-key="address-${e(key)}">${e(shown)}</a>`
   }
 
   private static waitingLine(view: EnvironmentsView): string {
@@ -368,31 +657,47 @@ ${rows}
   }
 
   /**
-   * The page's one script: every 5 seconds it fetches the main area's content and swaps it in, keeping the focused link (or the one after it when it
-   * left) and the scroll position. Every second it says how old the figures are; when a refresh fails the last figures stay and it says "not refreshing".
+   * The page's one script. Every 5 seconds it fetches the main area's content (for the selected environment, if any) and swaps it in, keeping the focused
+   * row, link or button (or the one after it when it left) and the scroll of each area. Every second it says how old the figures are; when a refresh
+   * fails the last figures stay and it says "not refreshing". A click or Enter on a row selects it (a second click clears), Up and Down move between rows,
+   * Escape clears. Close posts to `/environments/close`; the button reads "Closing…" until the row leaves, or comes back with the reason under the row.
    */
   static script(): string {
     return `(() => {
   const main = document.getElementById('now'), age = document.getElementById('age')
   if (!main || !age) return
-  let at = Date.now(), failing = false
+  let at = Date.now(), failing = false, selected = null
+  const closing = new Set(), notes = new Map()
   const span = s => s < 60 ? s + ' s' : Math.floor(s / 60) + ' min'
   const show = () => {
     const s = Math.max(0, Math.round((Date.now() - at) / 1000))
     age.textContent = (s < 2 ? ${JSON.stringify(EnvironmentsPage.JUST_NOW)} : 'updated ' + span(s) + ' ago') + (failing ? ' · not refreshing' : '')
   }
+  const rows = () => [...main.querySelectorAll('tr[data-env]')]
+  // What the server cannot know: which closes are under way and why one failed.
+  const apply = () => {
+    const present = new Set(rows().map(row => row.getAttribute('data-env')))
+    for (const id of [...closing]) if (!present.has(id)) closing.delete(id)
+    for (const button of main.querySelectorAll('button[data-close]')) {
+      const id = button.getAttribute('data-close')
+      button.disabled = closing.has(id); button.textContent = closing.has(id) ? 'Closing…' : 'Close'
+    }
+    for (const note of main.querySelectorAll('[data-note]')) note.textContent = notes.get(note.getAttribute('data-note')) || ''
+  }
   const refresh = async () => {
     try {
-      const res = await fetch(${JSON.stringify(EnvironmentsRoute.PART_PATH)}, { cache: 'no-store', credentials: 'same-origin' })
+      const path = ${JSON.stringify(EnvironmentsRoute.PART_PATH)} + (selected === null ? '' : '?env=' + encodeURIComponent(selected))
+      const res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' })
       if (!res.ok) throw new Error('status ' + res.status)
       const html = await res.text()
       const keyed = () => [...main.querySelectorAll('[data-key]')]
       const focused = document.activeElement
       const was = focused && main.contains(focused) ? keyed().indexOf(focused) : -1
       const key = was >= 0 ? focused.getAttribute('data-key') : null
-      const top = main.scrollTop, left = main.scrollLeft
+      const scrolls = ['now', 'left', 'detail'].map(id => { const el = document.getElementById(id); return [id, el ? el.scrollTop : 0, el ? el.scrollLeft : 0] })
       main.innerHTML = html
-      main.scrollTop = top; main.scrollLeft = left
+      for (const [id, top, left] of scrolls) { const el = document.getElementById(id); if (el) { el.scrollTop = top; el.scrollLeft = left } }
+      apply()
       if (key !== null) {
         const all = keyed(), same = all.find(el => el.getAttribute('data-key') === key)
         const next = same || all[Math.min(was, all.length - 1)]
@@ -402,6 +707,36 @@ ${rows}
     } catch { failing = true }
     show()
   }
+  const select = id => { selected = id; refresh() }
+  const close = async id => {
+    closing.add(id); notes.delete(id); apply()
+    let reason = ${JSON.stringify(EnvironmentsPage.NOT_ANSWERED)}
+    try {
+      const res = await fetch(${JSON.stringify(EnvironmentsRoute.CLOSE_PATH)}, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ env_id: id }) })
+      if (res.ok) { refresh(); return }
+      try { const body = await res.json(); if (body && typeof body.error === 'string' && body.error !== '') reason = body.error } catch {}
+    } catch {}
+    closing.delete(id); notes.set(id, 'Could not close: ' + reason); apply()
+  }
+  main.addEventListener('click', event => {
+    const button = event.target.closest('button[data-close]')
+    if (button) { if (!button.disabled) close(button.getAttribute('data-close')); return }
+    if (event.target.closest('a')) return
+    const row = event.target.closest('tr[data-env]')
+    if (row) { const id = row.getAttribute('data-env'); select(selected === id ? null : id) }
+  })
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { if (selected !== null) select(null); return }
+    const row = event.target.closest && event.target.closest('tr[data-env]')
+    if (!row || event.target !== row || !main.contains(row)) return
+    if (event.key === 'Enter') { event.preventDefault(); select(row.getAttribute('data-env')) }
+    else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const all = rows(), next = all[all.indexOf(row) + (event.key === 'ArrowDown' ? 1 : -1)]
+      if (next) next.focus()
+    }
+  })
   setInterval(refresh, ${EnvironmentsPage.REFRESH_MS})
   setInterval(show, 1000)
   show()
@@ -429,26 +764,37 @@ ${withScript ? `<script nonce="${this.nonce}">${EnvironmentsPage.script()}</scri
   }
 }
 
-type EnvironmentsTarget = 'page' | 'part'
+type EnvironmentsTarget = 'page' | 'part' | 'close'
 /** DSH's web server route that skips DSH's own sign-in check: the page asks DSH's connection service itself, as `/review` does. */
 type AnonymousRoute = { kind: 'exact'; path: string; auth: 'anonymous'; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }
+/** The page's sources besides the ledger: the projects' logs and who passes Close on. */
+export interface EnvironmentsParts { logs?: LogSource; closer?: CloseSender }
 
 /**
- * Serves the page (`/environments`) and the content its script refreshes (`/environments/part`), both GET only. Every request passes the review page's
- * own checks (`ReviewAccess.admit`) and DSH's sign-in (`ReviewSignIn`) before the ledger is read.
+ * Serves the page (`/environments`), the content its script refreshes (`/environments/part`, `?env=<id>` for the selected environment), both GET only,
+ * and the page's Close (`POST /environments/close` with `{ env_id }`). Every request passes the review page's own checks (`ReviewAccess.admit`: a POST
+ * must come from the page itself) and DSH's sign-in (`ReviewSignIn`) before anything is read or sent. Close takes the environment's project from the
+ * ledger, never from the request, and answers 200 when the manager closed it, 409 with the manager's reason when it refused, 504 when it did not answer.
  */
 export class EnvironmentsRoute {
   static readonly PATH = '/environments'
   static readonly PART_PATH = '/environments/part'
+  static readonly CLOSE_PATH = '/environments/close'
+  static readonly MAX_BODY_BYTES = 4096
   /** DSH's own sign-in; the plugin hands it DSH's connection service (`ReviewSignIn.use`). */
   readonly signIn = new ReviewSignIn()
   private readonly access = new ReviewAccess()
-  constructor(private readonly ledger: LedgerSource, private readonly now: () => Date = () => new Date()) {}
+  private readonly logs: LogSource
+  private readonly closer: CloseSender
+  constructor(private readonly ledger: LedgerSource, private readonly now: () => Date = () => new Date(), parts: EnvironmentsParts = {}) {
+    this.logs = parts.logs ?? { read: async () => [] }
+    this.closer = parts.closer ?? { close: async () => ({ kind: 'refused', reason: 'closing is not set up on this page' }) }
+  }
 
-  /** Adds the page's two addresses to the web server and returns the function that removes them. */
+  /** Adds the page's three addresses to the web server and returns the function that removes them. */
   register(ctx: Context): () => void {
     if (ctx.webServer.host !== '127.0.0.1') throw new Error('The factory /environments page requires a loopback Web server')
-    const targets: [string, EnvironmentsTarget][] = [[EnvironmentsRoute.PATH, 'page'], [EnvironmentsRoute.PART_PATH, 'part']]
+    const targets: [string, EnvironmentsTarget][] = [[EnvironmentsRoute.PATH, 'page'], [EnvironmentsRoute.PART_PATH, 'part'], [EnvironmentsRoute.CLOSE_PATH, 'close']]
     const disposers = targets.map(([path, target]) => {
       const route: AnonymousRoute = { kind: 'exact', path, auth: 'anonymous', handler: (req, res) => this.handle(req, res, ctx.webServer.port, target) }
       return ctx.webServer.register(route)
@@ -459,21 +805,65 @@ export class EnvironmentsRoute {
   /** Answers one request. A refusal becomes its status, with the signed-out line or the refusal's own words; no ledger content is sent then. */
   async handle(req: IncomingMessage, res: ServerResponse, port: number, target: EnvironmentsTarget): Promise<void> {
     const page = new EnvironmentsPage(randomBytes(16).toString('base64'))
+    const method = target === 'close' ? 'POST' : 'GET'
     try {
       this.access.admit(req, port)
       this.signIn.check(req)
-      if (req.method !== 'GET') throw Object.assign(new ReviewRefusal(405, 'Only GET is allowed'), { allow: 'GET' })
+      if (req.method !== method) throw Object.assign(new ReviewRefusal(405, `Only ${method} is allowed`), { allow: method })
+      if (target === 'close') { await this.close(req, res); return }
       const read = await this.ledger.read()
       const now = this.now()
-      EnvironmentsRoute.send(res, 200, target === 'part' ? EnvironmentsPage.part(read, now) : page.page(read, now), page)
+      const logs = read.kind === 'ledger' ? await this.logs.read(EnvironmentsRoute.projectsOf(read.ledger)) : []
+      const selected = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('env') ?? undefined
+      EnvironmentsRoute.send(res, 200, target === 'part' ? EnvironmentsPage.part(read, now, logs, selected === '' ? undefined : selected) : page.page(read, now, logs), page)
     } catch (error) {
       req.resume()
       if (res.headersSent) { res.destroy(); return }
       const refusal = error instanceof ReviewRefusal ? error : undefined
       const status = refusal?.status ?? 500, message = refusal?.message ?? 'The test environments page failed'
-      const headers: Record<string, string> = status === 405 ? { allow: 'GET' } : {}
+      const headers: Record<string, string> = status === 405 ? { allow: method } : {}
+      if (target === 'close') { EnvironmentsRoute.sendJson(res, status, { error: message }, headers); return }
       EnvironmentsRoute.send(res, status, status === 401 ? page.signedOut() : page.notice(message), page, headers)
     }
+  }
+
+  /** `POST /environments/close`: finds the environment's project in the ledger and asks that project's manager to close it. */
+  private async close(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let envId: unknown
+    try { envId = (JSON.parse(await EnvironmentsRoute.readBody(req)) as { env_id?: unknown } | null)?.env_id } catch (error) {
+      if (error instanceof ReviewRefusal) throw error
+      throw new ReviewRefusal(400, 'The request is not JSON')
+    }
+    if (typeof envId !== 'string' || envId === '' || envId.length > 200) throw new ReviewRefusal(400, 'The request names no environment')
+    const read = await this.ledger.read()
+    if (read.kind !== 'ledger') throw new ReviewRefusal(409, 'the test environment records could not be read')
+    const copy = read.ledger.copies.find(each => each.env_id === envId)
+    if (copy === undefined) throw new ReviewRefusal(409, 'this environment is no longer running')
+    const outcome = await this.closer.close(copy.project, envId)
+    if (outcome.kind === 'closed') EnvironmentsRoute.sendJson(res, 200, { state: 'closed', env_id: envId })
+    else if (outcome.kind === 'refused') EnvironmentsRoute.sendJson(res, 409, { error: outcome.reason })
+    else EnvironmentsRoute.sendJson(res, 504, { error: EnvironmentsPage.NOT_ANSWERED })
+  }
+
+  /** Every project the ledger names: its copies', its waiting requests' and its managers'. */
+  private static projectsOf(ledger: LedgerState): string[] {
+    return [...new Set([...ledger.copies.map(copy => copy.project), ...ledger.line.map(place => place.project), ...(ledger.managers ?? []).map(row => row.project)])]
+  }
+
+  /** Reads the body as text, refusing one over `MAX_BODY_BYTES` with 413 (the rest is read and thrown away, as the review page does). */
+  private static readBody(req: IncomingMessage): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const tooLarge = () => new ReviewRefusal(413, `Request exceeds ${EnvironmentsRoute.MAX_BODY_BYTES} bytes`)
+      if (Number(req.headers['content-length']) > EnvironmentsRoute.MAX_BODY_BYTES) { req.resume(); reject(tooLarge()); return }
+      let size = 0, chunks: Buffer[] | undefined = []
+      req.on('data', (chunk: Buffer | string) => {
+        if (!chunks) return
+        const bytes = Buffer.from(chunk); size += bytes.length
+        if (size > EnvironmentsRoute.MAX_BODY_BYTES) { chunks = undefined; reject(tooLarge()) } else chunks.push(bytes)
+      })
+      req.on('error', reject)
+      req.on('end', () => { if (chunks) resolve(Buffer.concat(chunks).toString('utf8')) })
+    })
   }
 
   /** Sends HTML with the review page's headers: its own nonce policy, no caching, no framing, no referrer to another site. */
@@ -481,5 +871,10 @@ export class EnvironmentsRoute {
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin',
       'x-frame-options': 'DENY', 'content-security-policy': page.policy(), ...headers })
     res.end(html)
+  }
+
+  private static sendJson(res: ServerResponse, status: number, body: object, headers: Record<string, string> = {}): void {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers })
+    res.end(JSON.stringify(body))
   }
 }

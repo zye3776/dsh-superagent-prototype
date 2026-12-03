@@ -294,7 +294,7 @@ it('is a plugin that needs the web server and DSH\'s Session services, and mount
   // The review page's six addresses come after the assess, ask and claim routes (tests/factory-review.spec.ts), then the Test environments page's two
   // (tests/factory-environments.spec.ts).
   expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim', '/review', '/review/comment', '/review/talk', '/review/proposal', '/review/answer', '/review/trends',
-    '/environments', '/environments/part'])
+    '/environments', '/environments/part', '/environments/close'])
   // Story 2.25: the judge's helpers are processes its own tool starts, not DSH agents, so the plugin puts no global guard on DSH's tools.
   expect(ctx.tools.guard).not.toHaveBeenCalled()
 })

@@ -296,11 +296,13 @@ export class EnvironmentsView {
     return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
   }
 
-  /** When something happened: relative under an hour ("20 s ago"), the clock time after ("10:51"). */
+  /** When something happened: relative under an hour ("20 s ago"), the clock time after ("10:51"), with the day when it was not today ("1 Dec 14:02"). */
   static ago(ts: string, now: Date): string {
     const seconds = Math.max(0, Math.floor((now.getTime() - Date.parse(ts)) / 1000))
     if (seconds < 3600) return `${EnvironmentsView.span(seconds)} ago`
-    return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
+    const at = new Date(ts)
+    const clock = at.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
+    return at.toDateString() === now.toDateString() ? clock : `${at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} ${clock}`
   }
 }
 
@@ -317,8 +319,6 @@ export interface SelectedPanel {
   address?: string
   /** "This environment was closed at 10:51 (idle)." for one that has gone; `undefined` while it runs. */
   gone?: string
-  /** Whether it may be closed now (running, not starting). */
-  closable: boolean
   log: LogEntry[]; history: HistoryEntry[]; unreadable: string[]
 }
 /** What the detail panel shows with nothing selected. */
@@ -348,20 +348,23 @@ export class EnvironmentsPanel {
     const log = lines.filter(line => line.env_id === selected).slice(-EnvironmentsPanel.LOG).map(line => EnvironmentsPanel.entry(line, view.now))
     const closed = [...lines].reverse().find(line => line.event === 'close' && line.env_id === selected)
     const first = copy ?? lines.find(line => line.env_id === selected)
-    const history = first === undefined ? [] : lines.filter(line => line.event === 'close' && line.env_id !== selected && line.app === first.app && line.worktree === first.worktree)
+    // Earlier means closed before the selected environment started: a gone one's later successors are not its history.
+    const started = first === undefined ? 0 : Date.parse(copy?.started_at ?? (first as EnvironmentLogLine).ts)
+    const history = first === undefined ? [] : lines.filter(line => line.event === 'close' && line.env_id !== selected && line.app === first.app && line.worktree === first.worktree
+      && Date.parse(line.ts) < started)
       .reverse().slice(0, EnvironmentsPanel.HISTORY).map(line => ({ when: EnvironmentsView.ago(line.ts, view.now), text: EnvironmentsPanel.closeText(line) }))
     const base = { kind: 'selected' as const, envId: selected, app: first?.app ?? selected, worktree: first === undefined ? '' : basename(first.worktree), log, history, unreadable: unreadable(own) }
     if (copy === undefined) {
       const gone = closed === undefined ? 'This environment was closed.'
         : `This environment was closed at ${EnvironmentsPanel.clock(closed.ts)} (${EnvironmentsPanel.REASONS[closed.reason ?? ''] ?? closed.reason}).`
-      return { ...base, facts: [], gone, closable: false }
+      return { ...base, facts: [], gone }
     }
     const row = view.rows.find(each => each.envId === selected)!
     const memory = `${copy.used_mib === undefined ? '–' : copy.used_mib} of ${copy.size_mib} MiB${copy.peak_mib === undefined ? '' : ` · peak ${copy.peak_mib} MiB`}`
     const facts: [string, string][] = [['Project', basename(copy.project)], ['Worktree', basename(copy.worktree)], ['State', row.state], ['Memory', memory],
       ['CPU', copy.cpu_percent === undefined ? '–' : `${Math.round(copy.cpu_percent)}%`], ['Started', EnvironmentsView.ago(copy.started_at, view.now)],
       ['Last used', row.lastUsed], ['Asked by', `${copy.holders.length} session${copy.holders.length === 1 ? '' : 's'}`], ['Environment', copy.env_id]]
-    return { ...base, facts, ...(copy.address === undefined ? {} : { address: copy.address }), closable: copy.state === 'running' }
+    return { ...base, facts, ...(copy.address === undefined ? {} : { address: copy.address }) }
   }
 
   /** One line of text for a log line: what happened, with the memory figures an open or full line carries. */

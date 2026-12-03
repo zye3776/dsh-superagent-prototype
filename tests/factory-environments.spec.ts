@@ -508,6 +508,24 @@ describe('the detail panel and Close', () => {
     expect(texts(unknown as never, '.gone')).toEqual(['This environment was closed.'])
   })
 
+  it('earlier environments: at most five, newest first, and only those that closed before the selected one started', async () => {
+    const closes = [7, 6, 5, 4, 3, 2, 1].map(n => line(3000 + n * 100, 'close', { env_id: `env-h${n}`, reason: 'idle', lived_seconds: 60, peak_mib: 600 + n }))
+    writeLog(factory, [...closes, ...factoryLog(), line(5, 'close', { env_id: 'env-a1', reason: 'owner', lived_seconds: 595 }),
+      line(3, 'close', { env_id: 'env-later', reason: 'handed_back', lived_seconds: 2, peak_mib: 999 })])
+    const ledger = ledgerOnDisk(); ledger.copies.shift(); writeLedger(ledger)
+    await serve(ledgerSource(), true, parts())
+    const panel = dom((await call('GET', '/environments/part?env=env-a1')).text).querySelector('aside.detail')!
+    const history = texts(panel.querySelectorAll('ol.log')[1] as never, 'li')
+    expect(history).toHaveLength(5)
+    expect(history.map(text => /peak (\d+) MiB/.exec(text)?.[1])).toEqual(['655', '640', '601', '602', '603'])
+  })
+
+  it('a time from an earlier day says the day as well as the clock time', () => {
+    const now = new Date(2026, 11, 3, 10, 0)
+    expect(EnvironmentsView.ago(new Date(2026, 11, 3, 8, 5).toISOString(), now)).toBe('08:05')
+    expect(EnvironmentsView.ago(new Date(2026, 11, 1, 14, 2).toISOString(), now)).toBe('1 Dec 14:02')
+  })
+
   it('nothing selected: recent activity of every project, newest last, and one line of today\'s totals', async () => {
     const zone = process.env.TZ
     process.env.TZ = 'UTC'

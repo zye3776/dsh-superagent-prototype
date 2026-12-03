@@ -31,13 +31,27 @@ async function render(entry: Entry, props: Record<string, unknown>) {
   return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
 }
 
-it('registers only the "Review" link at the foot of DSH\'s sidebar, with its own word, and needs only slots and locale', () => {
+it('registers the "Review" and "Test environments" links at the foot of DSH\'s sidebar, each with its own word, and needs only slots and locale', () => {
   const { entries, dictionaries } = fixture()
   expect(inject).toEqual(['slots', 'locale'])
-  expect(entries.map(entry => entry.options.name)).toEqual(['sidebar.footer.action'])
+  expect(entries.map(entry => entry.options.name)).toEqual(['sidebar.footer.action', 'sidebar.footer.action'])
   expect(entries[0]!.options).toMatchObject({ id: 'dsh-superagent-review', order: 10, locale: NS })
   expect(entries[0]!.options.label?.()).toBe('Review')
+  expect(entries[1]!.options).toMatchObject({ id: 'dsh-superagent-environments', order: 11, locale: NS })
+  expect(entries[1]!.options.label?.()).toBe('Test environments')
   expect(Object.keys(dictionaries)).toEqual([NS])
+})
+
+it('puts a "Test environments" link to /environments beside it, the word when wide and an icon named by it on the rail, opening in the same tab', async () => {
+  const link = fixture().entries[1]
+  const wide = await render(link!, { wide: true, t })
+  const anchor = wide.container.querySelector('a')!
+  expect([anchor.getAttribute('href'), anchor.getAttribute('target'), anchor.textContent, anchor.getAttribute('aria-label')]).toEqual(['/environments', null, 'Test environments', null])
+  wide.dispose()
+  const rail = await render(link!, { wide: false, t })
+  const icon = rail.container.querySelector('a')!
+  expect([icon.getAttribute('href'), icon.textContent, icon.getAttribute('aria-label'), icon.querySelector('svg') !== null]).toEqual(['/environments', '', 'Test environments', true])
+  rail.dispose()
 })
 
 it('puts a "Review" link to /review at the foot of DSH\'s sidebar, the word when wide and an icon named by it on the rail, opening in the same tab', async () => {

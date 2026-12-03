@@ -10,6 +10,8 @@
  * replaces in the same commit; the page's "Write trend report" saves the current version's report the same way (`trends.ts`). Saves go only to
  * the factory repository's branch `review.saveBranch` names, `main` since Epic 3 moved to main, and while it is set the guideline is read
  * from that branch instead of `main`; unset, nothing is saved.
+ * It also mounts the owner's Test environments page at `/environments` (`environments.ts`), protected the same way, which reads the test environment
+ * ledger through the factory's built contract beside the job log's built file.
  * It runs on its own, without the main plugin.
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -23,6 +25,7 @@ import s from '@deepseek-ai/schemastery'
 import { PendingApprovals } from './approvals.ts'
 import { AssessRoute } from './assess.ts'
 import { DecisionWriter, FactoryMaskModule } from './decisions.ts'
+import { EnvironmentsLedger, EnvironmentsRoute } from './environments.ts'
 import { GuidelineSection } from './guideline.ts'
 import { FactoryJob } from './job.ts'
 import { FactoryGuardModule, JudgeSessions } from './judge.ts'
@@ -102,13 +105,22 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   const saver = new GuidelineSaver({ records, repo: new FactoryRepoSave({ glab: GlabProgram.find(config.review?.glab) }), reports })
   const review = new ReviewRoute(config.projects ?? [], tokens, records, undefined, talks, saver)
   ctx.effect(() => review.register(ctx), 'factory: review page')
+  // The Test environments page reads the ledger through the factory's built contract beside the job log's built file.
+  const environments = new EnvironmentsRoute(EnvironmentsLedger.beside(config.recordsModule))
+  ctx.effect(() => environments.register(ctx), 'factory: test environments page')
   // Optional, so `/assess` and the job log work without it: the review page asks DSH's connection service while DSH has it.
   // `connection.authentication` too: cordis refuses `admit`'s read of it from a context that did not inject it (seen on DSH 0.2.3).
-  ctx.inject(['connection', 'connection.authentication'], child => { child.effect(() => review.signIn.use(child.connection), 'factory: review page sign-in') })
+  ctx.inject(['connection', 'connection.authentication'], child => {
+    child.effect(() => review.signIn.use(child.connection), 'factory: review page sign-in')
+    child.effect(() => environments.signIn.use(child.connection), 'factory: test environments page sign-in')
+  })
 }
 export { PendingApprovals, type ApprovalClaim, type HeldApproval } from './approvals.ts'
 export { AssessRoute, StubJudge, TempFactsShape, type AnswerLog, type AskRequest, type AssessRequest, type ClaimRequest, type Judge, type TempFacts, type TempPathFact, type TokenSource, type Verdict } from './assess.ts'
 export { DecisionsFile, DecisionWriter, FactoryMaskModule, TierChoice, type Decision, type DecisionLine, type DecisionMasker, type MaskSource } from './decisions.ts'
+export {
+  EnvironmentsLedger, EnvironmentsPage, EnvironmentsRoute, EnvironmentsView, type CopyMood, type LedgerRead, type LedgerSource, type MemoryParts, type RunningRow, type WaitingRow,
+} from './environments.ts'
 export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher } from './docs.ts'
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'

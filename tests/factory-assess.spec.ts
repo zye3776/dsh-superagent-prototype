@@ -291,8 +291,10 @@ it('is a plugin that needs the web server and DSH\'s Session services, and mount
   const ctx = { webServer: { host: '127.0.0.1', port: 3083, register: (route: Route) => { registered.push(route); return dispose } },
     effect: (effect: () => () => void) => effect(), logger: { info: vi.fn(), warn: vi.fn() }, on: vi.fn(), inject: () => () => {}, tools: { guard: vi.fn(() => () => {}) } }
   plugin.apply(ctx as never, plugin.Config({ projects: [project] }))
-  // The review page's six addresses come after the assess, ask and claim routes (tests/factory-review.spec.ts).
-  expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim', '/review', '/review/comment', '/review/talk', '/review/proposal', '/review/answer', '/review/trends'])
+  // The review page's six addresses come after the assess, ask and claim routes (tests/factory-review.spec.ts), then the Test environments page's two
+  // (tests/factory-environments.spec.ts).
+  expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim', '/review', '/review/comment', '/review/talk', '/review/proposal', '/review/answer', '/review/trends',
+    '/environments', '/environments/part'])
   // Story 2.25: the judge's helpers are processes its own tool starts, not DSH agents, so the plugin puts no global guard on DSH's tools.
   expect(ctx.tools.guard).not.toHaveBeenCalled()
 })

@@ -3,7 +3,7 @@
   "license": "MIT",
   "version": "0.1.0",
   "private": true,
-  "description": "The \"Review\" link at the foot of DSH's sidebar, beside Settings, to the factory's review page (/review) that the dsh-superagent factory plugin serves. A package of its own, so a profile that runs the factory plugin without dsh-superagent's main plugin still gets the link.",
+  "description": "The \"Review\" and \"Test environments\" links at the foot of DSH's sidebar, beside Settings, to the factory's review page (/review) and Test environments page (/environments) that the dsh-superagent factory plugin serves. A package of its own, so a profile that runs the factory plugin without dsh-superagent's main plugin still gets the link.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

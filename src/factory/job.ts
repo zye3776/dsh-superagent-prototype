@@ -8,7 +8,7 @@
  * so a test can run it in a process of its own with plain Node straight from source.
  */
 import { randomUUID } from 'node:crypto'
-import { RecordsRefusal, type JobLogKind, type JobRecorder, type JobStep } from './records.ts'
+import { RecordsRefusal, type JobLogKind, type JobRecorder, type JobStep, type LoopDecision } from './records.ts'
 
 /** What `/assess` tells the job about one decision it wrote. `seconds` is the time the judge took. */
 export interface JobAnswer { project: string; requestId: string; decisionId: string; decision: string; tokens?: number; seconds?: number }
@@ -17,6 +17,8 @@ export interface JobAnswer { project: string; requestId: string; decisionId: str
  * one, written as `v<N>`; `undefined` when there is none. It never rejects.
  */
 export interface JobGuideline { versionOf(sessionId?: string): Promise<string | undefined> }
+/** Appends a loop decision to `loop-decisions.jsonl` (`LoopDecisionWriter` in `records.ts`); rejects with `RecordsRefusal` when nothing was written. */
+export interface JobLoopDecisions { write(line: LoopDecision): Promise<string> }
 
 /**
  * Represents one job and writes its lines to the job log, in the order they are asked for, each through one promise chain.
@@ -44,8 +46,13 @@ export class FactoryJob {
   private home: string | undefined
   private mainSession: string | undefined
   private readonly warned = new Set<string>()
-  constructor(recorder: JobRecorder, folder: string | undefined, warn: (message: string) => void, newId: () => string = randomUUID, guideline?: JobGuideline) {
+  private readonly decisions: JobLoopDecisions | undefined
+  constructor(
+    recorder: JobRecorder, folder: string | undefined, warn: (message: string) => void, newId: () => string = randomUUID, guideline?: JobGuideline,
+    decisions?: JobLoopDecisions,
+  ) {
     this.recorder = recorder
+    this.decisions = decisions
     this.guideline = guideline
     this.startVersion = FactoryJob.read(() => guideline?.versionOf())
     this.folder = folder
@@ -113,6 +120,27 @@ export class FactoryJob {
   /** A technical fork the super agent answered in `project`; `ref` is the decision's id. */
   forkAnswered(project: string, decisionId: string, summary: string): Promise<void> {
     return this.step({ kind: 'fork_answer', project, summary, ref: decisionId })
+  }
+  /**
+   * A loop blocker the super agent decided (AD-12): the decision's own line in `loop-decisions.jsonl` first, then one `loop_decision` job log line
+   * whose `ref` is its id. Unlike the other calls this one rejects, with `RecordsRefusal`, when the decision line was not written: the loop runner then
+   * runs nothing for it. The job log line that follows is warned about, like any other, when it fails.
+   */
+  loopDecided(line: LoopDecision): Promise<void> {
+    const decisions = this.decisions
+    if (decisions === undefined) return Promise.reject(new RecordsRefusal(503, 'This job has no writer for loop decisions, so none is written'))
+    if (this.stopped) return Promise.reject(new RecordsRefusal(409, 'The job has stopped, so no loop decision is written'))
+    let failure: unknown
+    let written = false
+    const done = this.enqueue(async () => {
+      try { await decisions.write(line) } catch (error) { failure = error; return }
+      written = true
+      await this.recorded({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id, jobId: this.id })
+    })
+    return done.then(() => {
+      if (failure !== undefined) throw failure instanceof RecordsRefusal ? failure : new RecordsRefusal(503, 'The loop decision could not be appended')
+      if (!written) throw new RecordsRefusal(409, 'The job has stopped, so no loop decision is written')
+    })
   }
   /** Ends the job with `job_stop`. A second call, and every call after it, writes nothing. */
   stop(): Promise<void> {

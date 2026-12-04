@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LoopRefusal, LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
+import { RecordsRefusal } from '../src/factory/records.ts'
 import type { OrcaRun, OrcaRunner, RunOptions } from '../src/factory/talk.ts'
 
 const COMMANDS = `const ROWS = {
@@ -17,8 +18,12 @@ const COMMANDS = `const ROWS = {
   stories: ['uv', 'run', '--no-cache', '_bmad/method/scripts/tickets.py', 'status', '<epic>'],
   run: ['bmad-loop', 'run', '--epic', '<epic>'], attach: ['bmad-loop', 'attach', '<run>'], close: ['orca', 'terminal', 'close', '--terminal', '<handle>', '--tab'],
   helper: ['claude', '--permission-mode', 'default', 'Read the file operator-<run>/helper-<number>.md in the folder of epic <epic>, do what it says, write your result to helper-<number>-result.md beside it, and end.'],
+  diagnose: ['bmad-loop', 'diagnose', '<run>', '--json'], 'confirm-list': ['bmad-loop', 'confirm', '--list', '--json'],
+  confirm: ['bmad-loop', 'confirm', '<story>', '--yes', '--reverify'], 'decisions-list': ['bmad-loop', 'decisions', '--list', '--json'],
+  resume: ['bmad-loop', 'resume', '<run>'], 'resume-accept-baseline': ['bmad-loop', 'resume', '<run>', '--accept-baseline'],
+  'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'],
 }
-const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/ }
+const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
 export class LoopCommands {
   static titleOf(command) { return command.name === 'helper' ? 'bmad-loop helper ' + command.values.number : command.values.epic !== undefined ? 'bmad-loop ' + command.values.epic : 'bmad-loop ' + command.name + (command.values.run ? ' ' + command.values.run : '') }
@@ -31,7 +36,8 @@ export class LoopCommands {
       if (typeof value !== 'string' || !PLACES[place].test(value)) refuse('The value for ' + place + ' is not a plain ' + place + ' name')
       return value
     }))
-    return { name, argv, tab: ['run', 'attach', 'helper'].includes(name), values: { ...values } }
+    for (const place of Object.keys(values)) if (!row.some(arg => arg.includes('<' + place + '>'))) refuse('The command ' + name + ' has no place for ' + place)
+    return { name, argv, tab: ['run', 'attach', 'helper', 'resume', 'resume-accept-baseline', 'resolve-reverify'].includes(name), values: { ...values } }
   }
   tabOpen(root, title, argv) { return ['orca', 'terminal', 'create', '--worktree', 'path:' + root, '--title', title, '--command', argv.join(' '), '--json'] }
 }
@@ -69,7 +75,10 @@ const TABLES: [string, string][] = [['stand-in files', join(standInFolder, 'jobL
 if (FACTORY !== '') TABLES.push(['the factory\'s real built files', join(FACTORY, 'lib', 'dist', 'jobLog.js')])
 
 class FakeJob implements LoopJob {
-  readonly lines: { kind: string; project: string; summary: string; ms?: number }[] = []
+  readonly lines: { kind: string; project: string; summary: string; ms?: number; ref?: string }[] = []
+  /** The loop decisions written, in order; `refuseDecisions` makes the next write fail as the records module would. */
+  readonly decisions: unknown[] = []
+  refuseDecisions: string | undefined
   home: string | undefined
   constructor(home: string) { this.home = home }
   async homeProject() { return this.home }
@@ -77,6 +86,11 @@ class FakeJob implements LoopJob {
   async batchStopped(project: string, summary: string) { this.lines.push({ kind: 'batch_stopped', project, summary }) }
   async loopCommand(project: string, command: string, ms?: number) { this.lines.push({ kind: 'loop_command', project, summary: command, ms }) }
   async sessionStarted(project: string, handle: string) { this.lines.push({ kind: 'session_start', project, summary: handle }) }
+  async loopDecided(line: { project: string; decision_id: string; blocker: string; choice: string }) {
+    if (this.refuseDecisions !== undefined) throw new RecordsRefusal(503, this.refuseDecisions)
+    this.decisions.push(line)
+    this.lines.push({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id })
+  }
   get commands(): string[] { return this.lines.filter(line => line.kind === 'loop_command').map(line => line.summary) }
 }
 
@@ -91,8 +105,23 @@ class World implements OrcaRunner {
   tabFailure: string | undefined
   /** How many `list` reads after a start still do not show the new run. */
   hideNewRun = 0
+  /** What `status --json` adds for a run: its pause, its tasks. */
+  paused = new Map<string, Record<string, unknown>>()
+  /** Whether a `resume`, `resolve` or `confirm` moves the run on: its pause is lifted and it reads running. */
+  clearingMoves = true
   private tabs = 0
   constructor(project: string) { this.repos = [project] }
+
+  /** The run `run` moves on: no pause left, and it reads running. */
+  lift(run: string) {
+    this.paused.delete(run)
+    this.runs = this.runs.map(each => each.run_id === run ? { ...each, status: 'running' } : each)
+  }
+  /** The run `run` pauses at `stage`, for `reason`, on `story`. */
+  pause(run: string, stage: string, reason: string, story: string | null = null, tasks: Record<string, unknown>[] = []) {
+    this.runs = this.runs.map(each => each.run_id === run ? { ...each, status: 'paused' } : each)
+    this.paused.set(run, { paused_stage: stage, paused_reason: reason, paused_story_key: story, tasks })
+  }
 
   finish(epicRun: string, status = 'finished') { this.runs = this.runs.map(run => run.run_id === epicRun ? { ...run, status } : run) }
   /** Commands that fail, by their line. */
@@ -108,6 +137,8 @@ class World implements OrcaRunner {
       if (this.tabFailure !== undefined) return { ok: false, error: this.tabFailure }
       const typed = args[args.indexOf('--command') + 1] ?? ''
       const epic = /^bmad-loop run --epic (\S+)$/.exec(typed)?.[1]
+      const cleared = /^bmad-loop (?:resume|resolve) (\S+)/.exec(typed)?.[1]
+      if (cleared !== undefined && this.clearingMoves) this.lift(cleared)
       if (epic !== undefined) this.runs.push({ run_id: `20261204-0000${this.runs.length}0-${epic.slice(0, 4)}`, status: 'running' })
       return json({ ok: true, result: { terminal: { handle: `term_tab-${++this.tabs}` } } })
     }
@@ -131,7 +162,18 @@ class World implements OrcaRunner {
       const status = /^status (\S+) --json$/.exec(rest)
       if (status !== null) {
         const run = this.runs.find(each => each.run_id === status[1])
-        return json({ status: run?.status ?? 'unknown', finished: run?.status === 'finished', stopped: run?.status === 'stopped', crashed: run?.status === 'crashed' })
+        // bmad-loop's status says in-progress for a run its list shows running or interrupted (a dead engine).
+        const word = run === undefined ? 'unknown' : ['running', 'interrupted'].includes(run.status) ? 'in-progress' : run.status
+        return json({ run_id: status[1], status: word, finished: run?.status === 'finished', stopped: run?.status === 'stopped', crashed: run?.status === 'crashed', ...this.paused.get(status[1]!) })
+      }
+      const diagnose = /^diagnose (\S+) --json$/.exec(rest)
+      if (diagnose !== null) return json({ run_id: diagnose[1], cause: 'the engine died on a full disk' })
+      if (rest === 'confirm --list --json') return json({ awaiting: [{ story_key: '1.2', owes: 'publish the changelog page' }] })
+      if (rest === 'decisions --list --json') return json([])
+      const confirm = /^confirm (\S+) --yes --reverify$/.exec(rest)
+      if (confirm !== null) {
+        if (this.clearingMoves) for (const [run, extra] of this.paused) this.paused.set(run, { ...extra, tasks: [{ story_key: confirm[1], phase: 'verifying' }] })
+        return json({ confirmed: confirm[1] })
       }
     }
     return { ok: false, error: `the fake world has no answer for ${line}` }
@@ -147,8 +189,9 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
   let world: World
   let runner: LoopRunner
   let clock = 0
+  let ids = 0
   const make = (options: { orca?: string | undefined; table?: LoopTable } = {}) =>
-    new LoopRunner({ job, table: options.table ?? table, orca: 'orca' in options ? options.orca : '/bin/orca', runner: world, now: () => (clock += 5), sleep: async () => {} })
+    new LoopRunner({ job, table: options.table ?? table, orca: 'orca' in options ? options.orca : '/bin/orca', runner: world, now: () => (clock += 5), sleep: async () => {}, newId: () => `id-${++ids}` })
 
   beforeEach(() => {
     project = mkdtempSync(join(tmpdir(), 'factory-loop-project-'))
@@ -162,6 +205,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     world = new World(project)
     world.stories = { 'epic-one': 2, 'epic-two': 2, 'epic-empty': 0 }
     clock = 1000
+    ids = 0
     runner = make()
   })
   afterEach(() => {
@@ -290,7 +334,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
   it('runs a batch of two one after the other: the first run\'s tabs close before the second run\'s tab opens', async () => {
     await runner.agree(['epic-one', 'epic-two'])
     const first = await runner.start('epic-one')
-    await expect(runner.finish()).rejects.toThrow(`The run ${first.run} of epic-one has not finished (its status is running), so nothing was closed`)
+    await expect(runner.finish()).rejects.toThrow(`The run ${first.run} of epic-one has not finished (its status is in-progress), so nothing was closed`)
     expect(world.calls.some(call => call.line.includes('terminal close') || call.line === 'bmad-loop cleanup')).toBe(false)
     world.finish(first.run!)
     const done = await runner.finish()
@@ -591,6 +635,228 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(runner.helperAtWork).toBeUndefined()
     })
   })
+
+  describe('clearing a blocker (story 8.7)', () => {
+    const DECISION = {
+      blocker: 'paused at environment: probe `false` failed', background: 'The probe failed before the dev session; ATTENTION says so.',
+      options: ['fix the probe, then resume', 'leave it for the owner'], choice: 'fix the probe, then resume', reason: 'One right answer: the environment, not the story.',
+    }
+    const LONG_REASON = `environment fault before dev session dispatch: ${'probe output line. '.repeat(30)}end of reason`
+    /** A run of epic-one open with a known id, paused at `stage`. */
+    const paused = async (stage = 'environment', story: string | null = null, tasks: Record<string, unknown>[] = []) => {
+      await runner.agree(['epic-one'])
+      const run = await runner.start('epic-one')
+      world.pause(run.run!, stage, LONG_REASON, story, tasks)
+      return run.run!
+    }
+
+    it('reads the status with the whole paused reason, the tasks not done and the end of the ATTENTION file, recorded as a loop command', async () => {
+      const run = await paused('escalation', '1.2', [{ story_key: '1.1', phase: 'done' }, { story_key: '1.2', phase: 'escalated', defer_reason: 'verify failed' }])
+      mkdirSync(join(project, '.bmad-loop', 'runs', run), { recursive: true })
+      writeFileSync(join(project, '.bmad-loop', 'runs', run, 'ATTENTION'), `${'x'.repeat(5000)}\n[2026-12-04 08:00:00] escalation: story 1.2 needs a look\n`)
+      const read = await runner.readRun('status')
+      expect(read).toContain(`run ${run}: status paused`)
+      expect(read).toContain('paused_stage: escalation')
+      expect(read).toContain('paused_story_key: 1.2')
+      expect(read).toContain(`paused_reason: ${LONG_REASON}`)
+      expect(read).toContain('- 1.2: escalated, defer_reason: verify failed')
+      expect(read).not.toContain('- 1.1:')
+      expect(read).toContain('ATTENTION (its end):')
+      expect(read).toContain('escalation: story 1.2 needs a look')
+      expect(read.length).toBeLessThan(LONG_REASON.length + LoopRunner.ATTENTION_CHARS + 1_000)
+      expect(job.commands.at(-1)).toBe(`bmad-loop status ${run} --json`)
+    })
+
+    it('says when the run has no ATTENTION file, and reads diagnose, confirm-list and decisions-list as they answer', async () => {
+      const run = await paused()
+      expect(await runner.readRun()).toContain('ATTENTION: no file')
+      expect(await runner.readRun('diagnose')).toContain('the engine died on a full disk')
+      expect(await runner.readRun('confirm-list')).toContain('publish the changelog page')
+      expect(await runner.readRun('decisions-list')).toBe('[]')
+      expect(job.commands.slice(-3)).toEqual([`bmad-loop diagnose ${run} --json`, 'bmad-loop confirm --list --json', 'bmad-loop decisions --list --json'])
+      await expect(runner.readRun('cleanup')).rejects.toThrow('read_run reads only status, diagnose, confirm-list, decisions-list')
+    })
+
+    it('records a decision for the open run before anything acts: no team, by the super agent, its id returned', async () => {
+      const run = await paused('environment', '1.2')
+      const calls = world.calls.length
+      const line = await runner.decide({ ...DECISION, story: '1.2' })
+      expect(line).toMatchObject({ decision_id: 'loop-id-1', run, epic: 'epic-one', story: '1.2', project, team: [], by: 'super_agent', contradicts: [], critical: false, ...DECISION })
+      expect(job.decisions).toEqual([line])
+      expect(job.lines.at(-1)).toMatchObject({ kind: 'loop_decision', ref: 'loop-id-1' })
+      expect(world.calls.length).toBe(calls)
+      expect((await runner.decide(DECISION)).story).toBeNull()
+    })
+
+    it.each([
+      [{ ...DECISION, blocker: ' ' }, 'A decision needs blocker'],
+      [{ ...DECISION, reason: undefined }, 'A decision needs reason'],
+      [{ ...DECISION, options: [] }, 'A decision needs options'],
+      [{ ...DECISION, options: ['ok', ''] }, 'Option 2 is empty'],
+      [{ ...DECISION, background: 'x'.repeat(LoopRunner.DECISION_CHARS + 1) }, 'longer than'],
+      [{ ...DECISION, story: '../etc' }, 'story'],
+    ])('refuses a decision with a missing, empty or too long field, or a story the table would not take, writing nothing (%#)', async (fields, said) => {
+      await paused()
+      await expect(runner.decide(fields)).rejects.toThrow(said)
+      expect(job.decisions).toEqual([])
+    })
+
+    it('refuses to read, decide or clear with no open run', async () => {
+      await expect(runner.readRun()).rejects.toThrow('No bmad-loop run of this job is open')
+      await expect(runner.decide(DECISION)).rejects.toThrow('No bmad-loop run of this job is open')
+      await expect(runner.clear('loop-id-1', 'resume')).rejects.toThrow('No bmad-loop run of this job is open')
+      expect(world.calls).toEqual([])
+    })
+
+    it('when the decision cannot be written, refuses and lets nothing act on it', async () => {
+      await paused()
+      job.refuseDecisions = 'The configured recordsModule cannot check a loop decision, so it is not written'
+      await expect(runner.decide(DECISION)).rejects.toThrow('The decision was not recorded, so nothing may act on it: The configured recordsModule cannot check')
+      const calls = world.calls.length
+      await expect(runner.clear('loop-id-1', 'resume')).rejects.toThrow('No decision with that id was recorded')
+      expect(world.calls.length).toBe(calls)
+    })
+
+    it('clears under a recorded decision only, and only with a clearing row', async () => {
+      await paused()
+      const calls = world.calls.length
+      await expect(runner.clear('loop-made-up', 'resume')).rejects.toThrow('record it first with decide_blocker')
+      const { decision_id: id } = await runner.decide(DECISION)
+      await expect(runner.clear(id, 'cleanup')).rejects.toThrow('clear_blocker runs only resume, resume-accept-baseline, resolve-reverify, confirm')
+      await expect(runner.clear(id, 'resolve-reverify')).rejects.toThrow('resolve-reverify needs the story it is for')
+      await expect(runner.clear(id, 'confirm', '../x')).rejects.toThrow('story')
+      expect(world.calls.length).toBe(calls)
+    })
+
+    it('resumes in a tab kept with the run, after the decision line, and says the run moves again', async () => {
+      const run = await paused()
+      const { decision_id: id } = await runner.decide(DECISION)
+      const cleared = await runner.clear(id, 'resume')
+      expect(cleared).toEqual({ command: `bmad-loop resume ${run}`, handle: 'term_tab-3', moved: true, status: 'status in-progress, bmad-loop list says running' })
+      const kinds = job.lines.slice(-3).map(line => [line.kind, line.kind === 'loop_decision' ? line.ref : line.summary])
+      expect(kinds).toEqual([['loop_decision', id], ['loop_command', `bmad-loop resume ${run}`], ['session_start', 'term_tab-3']])
+      expect(runner.running[0]?.tabs).toEqual(['term_tab-3'])
+      // The finished run closes the resume tab with its own.
+      world.finish(run)
+      expect((await runner.finish()).closed).toEqual(['term_tab-1', 'term_tab-2', 'term_tab-3'])
+    })
+
+    it('says the run has not moved when its status still shows the same pause after every read', async () => {
+      const run = await paused()
+      world.clearingMoves = false
+      const { decision_id: id } = await runner.decide(DECISION)
+      const before = world.calls.filter(call => call.line === `bmad-loop status ${run} --json`).length
+      expect(await runner.clear(id, 'resume-accept-baseline')).toMatchObject({ moved: false, status: 'status paused, paused at environment, bmad-loop list says paused' })
+      // One read before the act, then MOVE_TRIES after it; none of them a job log line.
+      expect(world.calls.filter(call => call.line === `bmad-loop status ${run} --json`).length - before).toBe(1 + LoopRunner.MOVE_TRIES)
+      expect(job.commands.at(-1)).toBe(`bmad-loop resume ${run} --accept-baseline`)
+    })
+
+    it('confirms a story as a one-shot command and sees the run move by the story\'s phase', async () => {
+      const run = await paused('escalation', null, [{ story_key: '1.2', phase: 'awaiting-operator' }])
+      const { decision_id: id } = await runner.decide({ ...DECISION, story: '1.2' })
+      expect(await runner.clear(id, 'confirm', '1.2')).toEqual({ command: 'bmad-loop confirm 1.2 --yes --reverify', moved: true, status: 'status paused, paused at escalation, bmad-loop list says paused' })
+      expect(job.commands.at(-1)).toBe('bmad-loop confirm 1.2 --yes --reverify')
+      expect(runner.running[0]?.tabs).toBeUndefined()
+      expect(run).toBeDefined()
+    })
+
+    it('tells a clearing command that failed in its first line, and makes no move check', async () => {
+      const run = await paused()
+      world.failing.set('bmad-loop confirm 1.2 --yes --reverify', 'error: story 1.2 is not awaiting the operator\nmore')
+      const { decision_id: id } = await runner.decide(DECISION)
+      const reads = world.calls.filter(call => call.line === `bmad-loop status ${run} --json`).length
+      expect(await runner.clear(id, 'confirm', '1.2')).toEqual({ command: 'bmad-loop confirm 1.2 --yes --reverify', failed: 'error: story 1.2 is not awaiting the operator', moved: false, status: 'status paused, paused at environment, bmad-loop list says paused' })
+      expect(world.calls.filter(call => call.line === `bmad-loop status ${run} --json`).length - reads).toBe(1)
+    })
+
+    it('re-verifies a story with resolve in a tab', async () => {
+      const run = await paused('escalation', '1.2')
+      const { decision_id: id } = await runner.decide({ ...DECISION, story: '1.2' })
+      expect(await runner.clear(id, 'resolve-reverify', '1.2')).toMatchObject({ command: `bmad-loop resolve ${run} --story 1.2 --reverify`, moved: true })
+    })
+
+    it('judges a move by bmad-loop\'s own words: a live engine in the list, a finish, or a new pause; never a crash, a stop or a dead engine', () => {
+      const paused = { status: { status: 'paused', paused_stage: 'environment', paused_story_key: null }, listed: 'paused' }
+      expect(LoopRunner.moved(paused, { status: { status: 'in-progress', paused_stage: null }, listed: 'running' })).toBe(true)
+      expect(LoopRunner.moved(paused, { status: { status: 'finished', finished: true } })).toBe(true)
+      expect(LoopRunner.moved(paused, { status: { status: 'paused', paused_stage: 'escalation', paused_story_key: '1.2' }, listed: 'paused' })).toBe(true)
+      expect(LoopRunner.moved(paused, paused)).toBe(false)
+      // A dead engine still reads in-progress in its status: only the list tells.
+      const dead = { status: { status: 'in-progress', paused_stage: null }, listed: 'interrupted' }
+      expect(LoopRunner.moved(dead, dead)).toBe(false)
+      expect(LoopRunner.moved(dead, { status: dead.status, listed: 'running' })).toBe(true)
+      expect(LoopRunner.moved(paused, { status: { status: 'stopped', stopped: true, paused_stage: null }, listed: 'stopped' })).toBe(false)
+      expect(LoopRunner.moved(paused, { status: { status: 'crashed', crashed: true }, listed: 'crashed' })).toBe(false)
+      expect(LoopRunner.moved(paused, {})).toBe(false)
+      expect(LoopRunner.moved({}, { status: { status: 'paused', paused_stage: 'environment' } })).toBe(false)
+      expect(LoopRunner.moved({}, { status: { status: 'in-progress' }, listed: 'running' })).toBe(true)
+    })
+
+    it('resumes a run whose engine died (in-progress in its status, interrupted in the list) and sees it move once the list shows it running', async () => {
+      const run = await paused()
+      world.paused.delete(run)
+      world.runs = world.runs.map(each => each.run_id === run ? { ...each, status: 'interrupted' } : each)
+      const { decision_id: id } = await runner.decide({ ...DECISION, blocker: 'crashed: its engine died' })
+      expect(await runner.clear(id, 'resume')).toMatchObject({ moved: true, status: 'status in-progress, bmad-loop list says running' })
+    })
+
+    it('says a run that stopped after the clearing command has not moved', async () => {
+      const run = await paused()
+      world.clearingMoves = false
+      const { decision_id: id } = await runner.decide(DECISION)
+      world.finish(run, 'stopped')
+      world.paused.delete(run)
+      expect(await runner.clear(id, 'resume')).toMatchObject({ moved: false, status: 'status stopped, bmad-loop list says stopped' })
+    })
+
+    it('refuses a decision of an earlier run for the run open now', async () => {
+      const first = await paused()
+      const { decision_id: id } = await runner.decide(DECISION)
+      world.finish(first)
+      world.paused.delete(first)
+      await runner.finish()
+      await runner.agree(['epic-two'])
+      await runner.start('epic-two')
+      await expect(runner.clear(id, 'resume')).rejects.toThrow('No decision with that id was recorded for the open run')
+    })
+
+    it('takes an empty story as none: the blocker is the whole run\'s', async () => {
+      await paused()
+      expect((await runner.decide({ ...DECISION, story: '' })).story).toBeNull()
+    })
+
+    it('the clear tool says plainly when the command failed and when the run has not moved', async () => {
+      const run = await paused()
+      const tools = new LoopTools(runner, id => id === 'main-1', () => false)
+      await tools.decide('main-1', DECISION)
+      world.failing.set('bmad-loop confirm 1.2 --yes --reverify', 'error: story 1.2 is not awaiting the operator')
+      expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'confirm', story: '1.2' }))
+        .toBe('`bmad-loop confirm 1.2 --yes --reverify` failed: error: story 1.2 is not awaiting the operator. The run is as it was (status paused, paused at environment, bmad-loop list says paused); read it before you try anything else.')
+      world.clearingMoves = false
+      expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' }))
+        .toBe(`Ran \`bmad-loop resume ${run}\` in Orca tab term_tab-3. The run has not moved in 60 seconds: status paused, paused at environment, bmad-loop list says paused. Read it again before you try anything else.`)
+    })
+
+    it('the three tools answer only the main session, and in plain words', async () => {
+      const run = await paused()
+      const tools = new LoopTools(runner, id => id === 'main-1', () => false)
+      for (const answer of [await tools.read('other', {}), await tools.decide('other', DECISION), await tools.clear('other', { decision_id: 'x', row: 'resume' })]) {
+        expect(answer).toBe(LoopTools.NOT_MAIN)
+      }
+      expect(await tools.read('main-1', {})).toContain('paused_stage: environment')
+      const decided = await tools.decide('main-1', DECISION)
+      expect(decided).toBe(`Decision recorded as loop-id-1 for the run ${run} of epic-one. Clear the blocker under this id.`)
+      expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' })).toBe(`Ran \`bmad-loop resume ${run}\` in Orca tab term_tab-3. The run moves again: status in-progress, bmad-loop list says running.`)
+      expect(await tools.clear('main-1', { decision_id: 'nope', row: 'resume' })).toMatch(/^Refused: No decision with that id/)
+    })
+
+    it('registers eight tools, the three new ones among them', () => {
+      const names: string[] = []
+      new LoopTools(runner, () => true, () => false).attach({ id: 'a', session: { id: 'main-1' }, ctx: { tools: { register: (tool: { name: string }) => { names.push(tool.name) } } } } as never)
+      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker'])
+    })
+  })
 })
 
 describe('reading the answers of Orca, bmad-loop and the ticket script', () => {
@@ -637,13 +903,13 @@ describe('the loop tools', () => {
   afterEach(() => { rmSync(project, { recursive: true, force: true }) })
   const tools = () => new LoopTools(runner, id => id === 'main', id => id.startsWith('factory-judge-'))
 
-  it('gives every agent but a judge the five tools, and they work only in the main session', async () => {
+  it('gives every agent but a judge the eight tools, and they work only in the main session', async () => {
     const main = agent('main')
     const other = agent('other')
     const judge = agent('factory-judge-1')
     const loop = tools()
     for (const each of [main, other, judge]) loop.attach(each.agent)
-    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper'])
+    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker'])
     expect(judge.tools).toEqual([])
     for (const [index, args] of [{ epics: ['epic-one'] }, { epic: 'epic-one' }, {}, {}].entries()) expect((await other.tools[index]!.execute(args)).text).toBe(LoopTools.NOT_MAIN)
     expect(job.lines).toEqual([])
@@ -651,7 +917,7 @@ describe('the loop tools', () => {
     const started = (await main.tools[1]!.execute({ epic: 'epic-one' })).text
     const runId = world.runs[0]!.run_id
     expect(started).toBe(`Started \`bmad-loop run --epic epic-one\` in Orca tab term_tab-1 of ${project}. Its build sessions show in Orca tab term_tab-2 (\`bmad-loop attach ${runId}\`).\nDry-run plan:\nplan: 2 stories of epic-one`)
-    expect((await main.tools[2]!.execute({})).text).toBe(`Refused: The run ${runId} of epic-one has not finished (its status is running), so nothing was closed`)
+    expect((await main.tools[2]!.execute({})).text).toBe(`Refused: The run ${runId} of epic-one has not finished (its status is in-progress), so nothing was closed`)
     world.finish(runId)
     const finished = (await main.tools[2]!.execute({})).text
     expect(finished.split('\n')[0]).toBe(`The run ${runId} of epic-one finished: bmad-loop cleanup ran and Orca tab(s) term_tab-1, term_tab-2 closed.`)
@@ -676,7 +942,7 @@ describe('the loop tools', () => {
     tools().install({ on: (_name: string, fn: (event: { agent: unknown }) => unknown) => { listener = fn; return () => {} } } as never)
     const main = agent('main')
     listener!({ agent: main.agent })
-    expect(main.tools).toHaveLength(5)
+    expect(main.tools).toHaveLength(8)
   })
 
   it('starts a helper only from the main session, and says where its task is and how its result comes', async () => {

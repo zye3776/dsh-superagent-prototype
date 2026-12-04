@@ -98,6 +98,9 @@ export class RecordsRefusal extends Error {
   constructor(status: 409 | 503, message: string) { super(message); this.status = status }
 }
 
+/** The record files of `.factory/` this package appends to. */
+export type RecordFileName = 'actions.jsonl' | 'reviews.jsonl' | 'loop-decisions.jsonl'
+
 /**
  * Appends lines to one record file in a project's `.factory/` folder, and never rewrites or removes one.
  * It never creates `.factory/`: only the factory's own record writer does, so a project without the folder is refused.
@@ -109,9 +112,11 @@ export class FactoryRecordFile {
   static readonly FOLDER = '.factory'
   static readonly ACTIONS = 'actions.jsonl'
   static readonly REVIEWS = 'reviews.jsonl'
+  /** The loop decisions the super agent took while bmad-loop ran; only this fork writes it (the factory's `LoopDecisionSchema.FILE`). */
+  static readonly LOOP_DECISIONS = 'loop-decisions.jsonl'
   readonly project: string
-  readonly file: typeof FactoryRecordFile.ACTIONS | typeof FactoryRecordFile.REVIEWS
-  constructor(project: string, file: typeof FactoryRecordFile.ACTIONS | typeof FactoryRecordFile.REVIEWS) { this.project = project; this.file = file }
+  readonly file: RecordFileName
+  constructor(project: string, file: RecordFileName) { this.project = project; this.file = file }
   /** Whether the project has a real `.factory/` folder. lstat does not follow a symlink, so a link to a folder does not count as the folder. */
   static hasFolder(project: string): boolean {
     try { return lstatSync(join(project, FactoryRecordFile.FOLDER)).isDirectory() } catch { return false }
@@ -145,7 +150,11 @@ export class FactoryRecordFile {
  * `maskText` cleans one plain text with the same mask, for the review talk's files and the opening message of its link (`talk.ts`). It is optional so a
  * built file from before the review talk still masks comments; the review talk refuses to start without it.
  */
-export interface RecordsMasker { maskAction(line: JobLogLine): JobLogLine; maskReview(line: ReviewLine): ReviewLine; maskText?(text: string): string }
+export interface RecordsMasker {
+  maskAction(line: JobLogLine): JobLogLine; maskReview(line: ReviewLine): ReviewLine; maskText?(text: string): string
+  /** Checks and cleans a loop decision line; optional, as a factory module built before loop decisions has none, and then none is written. */
+  maskLoopDecision?(line: LoopDecision): LoopDecision
+}
 /** Reads one project's job log and comments. It skips what it cannot read and never throws. */
 export interface RecordsReader { read(project: string): ReadJobLog }
 /** Reads every listed project's records back as jobs, one entry per project in the order given. It skips what it cannot read and never throws. */
@@ -341,5 +350,29 @@ export class ReviewWriter {
     catch { throw new RecordsRefusal(503, 'The comment could not be masked, so it is not written') }
     if (masked === null || typeof masked !== 'object' || Array.isArray(masked)) throw new RecordsRefusal(503, 'The comment could not be masked, so it is not written')
     return new FactoryRecordFile(line.project, FactoryRecordFile.REVIEWS).append(masked)
+  }
+}
+
+/**
+ * Appends one loop decision to its project's `loop-decisions.jsonl` (architecture AD-5, AD-12): checked and masked by the factory's
+ * `JobLogMask.maskLoopDecision` first, so a line that is not in the agreed shape is never written. The `loop_decision` job log line that points at it
+ * is `FactoryJob.loopDecided`'s, written after this one.
+ */
+export class LoopDecisionWriter {
+  private readonly records: Pick<RecordsSource, 'maskerFor'>
+  constructor(records: Pick<RecordsSource, 'maskerFor'>) { this.records = records }
+  /** Returns the exact text written, without its line break. Rejects with `RecordsRefusal`, and then nothing is written. */
+  async write(line: LoopDecision): Promise<string> {
+    const masker = await this.records.maskerFor(line.project)
+    if (typeof masker.maskLoopDecision !== 'function') throw new RecordsRefusal(503, 'The configured recordsModule cannot check a loop decision, so it is not written')
+    let masked: LoopDecision
+    try { masked = masker.maskLoopDecision(line) }
+    catch (error) {
+      // The factory's own check names the field that is wrong; its words quote no value.
+      const said = error instanceof Error && error.name === 'JobLogError' ? `: ${error.message}` : ''
+      throw new RecordsRefusal(503, `The loop decision is not in the agreed shape${said}, so it is not written`)
+    }
+    if (masked === null || typeof masked !== 'object' || Array.isArray(masked)) throw new RecordsRefusal(503, 'The loop decision could not be masked, so it is not written')
+    return new FactoryRecordFile(line.project, FactoryRecordFile.LOOP_DECISIONS).append(masked)
   }
 }

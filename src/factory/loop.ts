@@ -21,11 +21,16 @@
  *   `<epic folder>/operator-<run>/helper-<n>.md` and opens the table's `helper` row, Claude Code with permission prompts on, in an Orca tab of
  *   its own. Being in Orca it is a worker for the gate, so its permission requests go to the judge. Nothing is typed into it after it starts.
  *   One helper at a time; the watcher's `helperLook` closes its tab by handle once `helper-<n>-result.md` appears, or after `HELPER_MS`.
+ * - A mechanical blocker (story 8.7) is cleared by the super agent alone, in three steps, each a tool: `readRun` reads the open run (its status
+ *   with the whole paused reason and the run's `ATTENTION` text, or `diagnose`, `confirm --list`, `decisions --list`); `decide` records the decision
+ *   (one line in `loop-decisions.jsonl`, then a `loop_decision` job log line pointing at it); `clear` runs one clearing row of the table under that
+ *   decision's id, and only under one, then reads `status --json` until the run moves again or `MOVE_TRIES` reads have passed.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import type { JobLogLine } from './records.ts'
+import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { RecordsRefusal, type JobLogLine, type LoopDecision } from './records.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ExecFileRunner, type OrcaRun, type OrcaRunner } from './talk.ts'
@@ -130,6 +135,8 @@ export interface LoopJob {
   batchStopped(project: string, summary: string): Promise<void>
   loopCommand(project: string, command: string, ms?: number): Promise<void>
   sessionStarted(project: string, handle: string): Promise<void>
+  /** Writes the decision's line, then its `loop_decision` job log line; rejects when the decision line was not written. */
+  loopDecided(line: LoopDecision): Promise<void>
 }
 
 /**
@@ -144,6 +151,8 @@ export interface StartedRun {
   run?: string
   attach?: string
   plan?: string
+  /** The tabs a clearing row (`resume`, `resolve`) opened for this run; `finish` closes them with the run's own. */
+  tabs?: string[]
 }
 
 /** What `finish` did: the run it closed and the tabs, whether the clean-up ran, and the next epic's run or why it did not start. */
@@ -175,6 +184,26 @@ export interface LoopRunnerOptions {
   now?: () => number
   /** Waits `ms`; tests give one that does not. */
   sleep?: (ms: number) => Promise<void>
+  /** A new id for a loop decision; tests give a fixed one. */
+  newId?: () => string
+}
+
+/** What the super agent gives `decide` about one blocker: what paused the run, what the decision rests on, the ways weighed, the way taken and why. */
+export interface BlockerDecision { story?: string | null; blocker: string; background: string; options: string[]; choice: string; reason: string }
+
+/** One read of the open run for the move check: its `status --json`, and its status in `bmad-loop list`; each left out when it could not be read. */
+export interface RunRead { status?: Record<string, unknown>; listed?: string }
+
+/** What `clear` did: the command it ran (and the tab it opened, for a tab row), whether it failed, and whether the run moved again afterwards. */
+export interface ClearedBlocker {
+  command: string
+  handle?: string
+  /** The command's own failure, in its first line; the move check is then not made. */
+  failed?: string
+  /** Whether `status --json` showed the run moving again within the move check. */
+  moved: boolean
+  /** The newest status the move check read, in one line. */
+  status: string
 }
 
 /** One entry of `bmad-loop list --json`. */
@@ -242,12 +271,27 @@ export class LoopRunner {
   /** The longest task the super agent may give a helper, and how much of a helper's result is told. */
   static readonly TASK_CHARS = 20_000
   static readonly RESULT_CHARS = 2_000
+  /** The rows `clear_blocker` may run, and the rows `read_run` may read: all for the open run (architecture AD-12, "Clearing a blocker"). */
+  static readonly CLEARING = ['resume', 'resume-accept-baseline', 'resolve-reverify', 'confirm']
+  static readonly READS = ['status', 'diagnose', 'confirm-list', 'decisions-list']
+  /** How much of a read, and of the end of the run's `ATTENTION` file, is told. */
+  static readonly READ_CHARS = 8_000
+  static readonly ATTENTION_CHARS = 4_000
+  /** The longest field of a decision, and the most options. */
+  static readonly DECISION_CHARS = 4_000
+  static readonly MAX_OPTIONS = 10
+  /** How often, and how far apart, `status --json` is read after a clearing command to see the run move again. */
+  static readonly MOVE_TRIES = 12
+  static readonly MOVE_WAIT_MS = 5_000
   private readonly job: LoopJob
   private readonly table: LoopTable
   private readonly orca: string | undefined
   private readonly runner: OrcaRunner
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
+  private readonly newId: () => string
+  /** The loop decisions recorded in this job: decision id → the run it was taken for. `clear` acts only under one of them. */
+  private readonly decided = new Map<string, string>()
   private batch: readonly string[] | undefined
   /** The main session the batch was agreed in, which the loop watcher wakes with the run's news. */
   private batchSession: string | undefined
@@ -271,6 +315,7 @@ export class LoopRunner {
     this.runner = options.runner ?? new ExecFileRunner()
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? (ms => new Promise(done => setTimeout(done, ms)))
+    this.newId = options.newId ?? randomUUID
   }
 
   /** The newest agreed batch, in its order; `undefined` before the owner agreed one or after they stopped it. */
@@ -358,7 +403,7 @@ export class LoopRunner {
         if (!cleanup.ok) problems.push(`bmad-loop cleanup failed: ${LoopRunner.firstLine(cleanup.error)}`)
       }
       const closed: string[] = []
-      for (const handle of [live.handle, live.attach].filter((each): each is string => each !== undefined)) {
+      for (const handle of [live.handle, live.attach, ...(live.tabs ?? [])].filter((each): each is string => each !== undefined)) {
         try {
           await this.closeTab(handle)
           closed.push(handle)
@@ -471,16 +516,22 @@ export class LoopRunner {
       const news: string[] = []
       let open: StartedRun | undefined
       // The tab command whose `session_start` line, with the tab's handle, comes next.
-      let tab: { epic: string; command: string } | { run: string } | { helper: HelperName } | undefined
+      let tab: { epic: string; command: string } | { run: string } | { helper: HelperName } | { clearing: true } | undefined
       let helper: (HelperName & { handle: string; startedAt: number }) | undefined
+      // The loop decisions recorded since the open run's tab was opened: they were taken for that run.
+      let decisions: string[] = []
       for (const line of after) {
         if (line.kind === 'message_in' && line.from === LoopRunner.NEWS_FROM) news.push(line.summary)
+        if (line.kind === 'loop_decision' && typeof line.ref === 'string' && open !== undefined) decisions.push(line.ref)
         if (line.kind === 'session_start' && tab !== undefined) {
-          if ('helper' in tab) {
+          if ('clearing' in tab) {
+            if (open !== undefined) (open.tabs ??= []).push(line.summary)
+          } else if ('helper' in tab) {
             const startedAt = Date.parse(line.ts)
             helper = { ...tab.helper, handle: line.summary, startedAt: Number.isNaN(startedAt) ? this.now() : startedAt }
           } else if ('epic' in tab) {
             open = { epic: tab.epic, command: tab.command, handle: line.summary, project }
+            decisions = []
             started.add(tab.epic)
           } else if (open !== undefined && open.attach === undefined) {
             open.attach = line.summary
@@ -496,7 +547,10 @@ export class LoopRunner {
         // A close that worked, or found the tab gone already, ends the tab.
         const closes = (handle: string) => [textOf('close', { handle }), `${textOf('close', { handle })} (already closed)`].includes(line.summary)
         if (helper !== undefined && closes(helper.handle)) helper = undefined
-        if (named !== undefined && textOf('helper', { epic: named.epic, run: named.run, number: String(named.number) }) === line.summary) tab = { helper: named }
+        const run = open?.run
+        if (open?.tabs !== undefined) open.tabs = open.tabs.filter(handle => !closes(handle))
+        if (run !== undefined && LoopRunner.clearingTexts(run, line.summary).some(([name, values]) => textOf(name, values) === line.summary)) tab = { clearing: true }
+        else if (named !== undefined && textOf('helper', { epic: named.epic, run: named.run, number: String(named.number) }) === line.summary) tab = { helper: named }
         else if (epic !== undefined) tab = { epic, command: line.summary }
         else if (attach !== undefined && textOf('attach', { run: attach }) === line.summary) tab = { run: attach }
         else if (open !== undefined && closes(open.handle)) open = undefined
@@ -519,7 +573,8 @@ export class LoopRunner {
         this.knownBefore = new Set(runs.map(each => each.run_id).filter(id => id !== open?.run))
       }
       this.live = open
-      for (const handle of [open?.handle, open?.attach]) if (handle !== undefined) this.opened.set(handle, open!)
+      for (const handle of [open?.handle, open?.attach, ...(open?.tabs ?? [])]) if (handle !== undefined) this.opened.set(handle, open!)
+      if (open?.run !== undefined) for (const id of decisions) this.decided.set(id, open.run)
       if (helper !== undefined) {
         // The helper still at work when DSH stopped: a second one stays refused, and the watcher still closes its tab.
         try {
@@ -598,6 +653,210 @@ export class LoopRunner {
       }
       return { number: helper.number, text: `helper ${helper.number} finished; its tab ${helper.handle} is closed. Its result (${helper.resultFile}):\n${result}` }
     })
+  }
+
+  /**
+   * Reads the open run for the super agent, with one of the `READS` rows; the command is a `loop_command` line. For `status` the answer is the part
+   * of `status --json` a blocker is read from, the paused reason whole, and the end of the run's `ATTENTION` file; for the others, their output.
+   */
+  readRun(what: unknown = 'status'): Promise<string> {
+    return this.serial(async () => {
+      if (typeof what !== 'string' || !LoopRunner.READS.includes(what)) throw new LoopRefusal(`read_run reads only ${LoopRunner.READS.join(', ')}`)
+      const live = this.openRun()
+      const { LoopCommands } = await this.table.module()
+      const table = new LoopCommands()
+      const values: Record<string, string> = what === 'status' || what === 'diagnose' ? { run: live.run } : {}
+      const command = LoopRunner.refused(() => table.fill(what, values))
+      const answer = await this.oneShot(live.project, LoopCommands, command)
+      if (!answer.ok) throw new LoopRefusal(`\`${LoopCommands.shellText(command.argv)}\` failed: ${LoopRunner.firstLine(answer.error)}`)
+      if (what !== 'status') return LoopRunner.clip(answer.stdout, LoopRunner.READ_CHARS) || '(no output)'
+      const status = LoopRunner.json(answer.stdout)
+      const read = status === undefined ? LoopRunner.clip(answer.stdout, LoopRunner.READ_CHARS) : LoopRunner.statusText(status)
+      return `${read}\n${LoopRunner.attentionOf(join(live.project, '.bmad-loop', 'runs', live.run, 'ATTENTION'))}`
+    })
+  }
+
+  /**
+   * Records the super agent's decision on a blocker of the open run, before anything acts on it: one line in `loop-decisions.jsonl` (no team, by
+   * the super agent, contradicting nothing, not critical), then a `loop_decision` job log line that points at it. Returns the line; its
+   * `decision_id` is what `clear` acts under. Refused, with nothing written, for a field that is missing, empty or too long, or a story the table
+   * would not take; refused when the line could not be written, and then nothing may act on it.
+   */
+  decide(fields: unknown): Promise<LoopDecision> {
+    return this.serial(async () => {
+      const live = this.openRun()
+      const given = (typeof fields === 'object' && fields !== null && !Array.isArray(fields) ? fields : {}) as Record<string, unknown>
+      const text = (name: string): string => {
+        const value = given[name]
+        if (typeof value !== 'string' || value.trim() === '') throw new LoopRefusal(`A decision needs ${name}, in plain words`)
+        if (value.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`The decision's ${name} is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
+        return value.trim()
+      }
+      const options = given.options
+      if (!Array.isArray(options) || options.length === 0 || options.length > LoopRunner.MAX_OPTIONS) {
+        throw new LoopRefusal(`A decision needs options: the ways forward you weighed, 1 to ${LoopRunner.MAX_OPTIONS}`)
+      }
+      const weighed = options.map((option, index) => {
+        if (typeof option !== 'string' || option.trim() === '') throw new LoopRefusal(`Option ${index + 1} is empty`)
+        if (option.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`Option ${index + 1} is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
+        return option.trim()
+      })
+      let story: string | null = null
+      // An empty story is the model's way of leaving it out: the blocker is the whole run's.
+      if (given.story !== undefined && given.story !== null && given.story !== '') {
+        const { LoopCommands } = await this.table.module()
+        const table = new LoopCommands()
+        story = String(LoopRunner.refused(() => table.fill('confirm', { story: given.story as string })).values.story)
+      }
+      const line: LoopDecision = {
+        ts: new Date(this.now()).toISOString(), project: live.project, decision_id: `loop-${this.newId()}`, run: live.run, epic: live.epic, story,
+        blocker: text('blocker'), background: text('background'), options: weighed, team: [], choice: text('choice'), reason: text('reason'),
+        by: 'super_agent', contradicts: [], critical: false,
+      }
+      try { await this.job.loopDecided(line) } catch (error) {
+        const said = error instanceof RecordsRefusal ? error.message : 'the line could not be appended'
+        throw new LoopRefusal(`The decision was not recorded, so nothing may act on it: ${said}`)
+      }
+      this.decided.set(line.decision_id, live.run)
+      return line
+    })
+  }
+
+  /**
+   * Clears a blocker of the open run under the decision `decisionId`, recorded for that run: runs the `CLEARING` row `row` (a tab row opens a tab
+   * kept with the run, which `finish` closes), then reads `status --json` every `MOVE_WAIT_MS`, at most `MOVE_TRIES` times, until the run moves:
+   * it no longer shows the pause it showed before, or reads running or finished. These reads are not job log lines. `story` is needed by the
+   * `resolve-reverify` and `confirm` rows. Refused, with nothing run, without such a decision or for any other row.
+   */
+  clear(decisionId: unknown, row: unknown, story?: unknown): Promise<ClearedBlocker> {
+    return this.serial(async () => {
+      const live = this.openRun()
+      if (typeof decisionId !== 'string' || this.decided.get(decisionId) !== live.run) {
+        throw new LoopRefusal('No decision with that id was recorded for the open run: record it first with decide_blocker, then clear under its id')
+      }
+      if (typeof row !== 'string' || !LoopRunner.CLEARING.includes(row)) throw new LoopRefusal(`clear_blocker runs only ${LoopRunner.CLEARING.join(', ')}`)
+      const needsStory = row === 'resolve-reverify' || row === 'confirm'
+      if (needsStory && (typeof story !== 'string' || story === '')) throw new LoopRefusal(`${row} needs the story it is for`)
+      const values: Record<string, string> = row === 'confirm' ? { story: story as string } : needsStory ? { run: live.run, story: story as string } : { run: live.run }
+      const { LoopCommands } = await this.table.module()
+      const table = new LoopCommands()
+      const command = LoopRunner.refused(() => table.fill(row, values))
+      const text = LoopCommands.shellText(command.argv)
+      const before = await this.readNow(live, LoopCommands, table)
+      const watched = needsStory ? story as string : undefined
+      let handle: string | undefined
+      if (command.tab) {
+        handle = await this.openTab(live.project, LoopCommands, table, command)
+        this.opened.set(handle, live)
+        ;(live.tabs ??= []).push(handle)
+      } else {
+        const answer = await this.oneShot(live.project, LoopCommands, command)
+        if (!answer.ok) return { command: text, failed: LoopRunner.firstLine(answer.error), moved: false, status: LoopRunner.statusLine(before) }
+      }
+      let after: RunRead = {}
+      for (let tries = 0; tries < LoopRunner.MOVE_TRIES; tries += 1) {
+        await this.sleep(LoopRunner.MOVE_WAIT_MS)
+        after = await this.readNow(live, LoopCommands, table)
+        if (LoopRunner.moved(before, after, watched)) return { command: text, ...(handle === undefined ? {} : { handle }), moved: true, status: LoopRunner.statusLine(after) }
+      }
+      return { command: text, ...(handle === undefined ? {} : { handle }), moved: false, status: LoopRunner.statusLine(after) }
+    })
+  }
+
+  /** The open run with its id; refused when there is none. */
+  private openRun(): StartedRun & { run: string } {
+    const live = this.live
+    if (live?.run === undefined) throw new LoopRefusal('No bmad-loop run of this job is open with a known id, so there is no blocker to read, decide or clear')
+    return live as StartedRun & { run: string }
+  }
+
+  /**
+   * The open run now, without a job log line: its `status --json`, and what `bmad-loop list` says of it. Only the list tells a live engine from a dead
+   * one: a run whose engine died still reads `in-progress` in its status, and `interrupted` in the list. A part that cannot be read is left out.
+   */
+  private async readNow(live: StartedRun & { run: string }, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable): Promise<RunRead> {
+    const answer = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('status', { run: live.run })), false)
+    const listed = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('list')), false)
+    const status = answer.ok ? LoopRunner.json(answer.stdout) : undefined
+    const engine = listed.ok ? LoopRunner.runsOf(listed.stdout)?.find(each => each.run_id === live.run)?.status : undefined
+    return { ...(status === undefined ? {} : { status }), ...(engine === undefined ? {} : { listed: engine }) }
+  }
+
+  /**
+   * Whether the run moved between two reads (bmad-loop's own words: `status --json` says `in-progress`, `paused`, `crashed`, `stopped` or `finished`;
+   * `bmad-loop list` says `running` for a live engine). Not when the second read has no status, or the run crashed, stopped or its engine is dead.
+   * Yes when it finished or the list shows its engine running. Otherwise yes when its pause (status, stage, story) differs from the first read, or the
+   * phase of the story `story` changed (a confirm).
+   */
+  static moved(before: RunRead, after: RunRead, story?: string): boolean {
+    const now = after.status
+    if (now === undefined || now.crashed === true || now.stopped === true) return false
+    if (after.listed !== undefined && ['crashed', 'stopped', 'interrupted'].includes(after.listed)) return false
+    if (now.finished === true || after.listed === 'running') return true
+    const then = before.status
+    if (then === undefined) return false
+    const pause = (status: Record<string, unknown>) => JSON.stringify([status.status, status.paused_stage, status.paused_story_key])
+    if (pause(then) !== pause(now)) return true
+    return story !== undefined && LoopRunner.phaseOf(then, story) !== LoopRunner.phaseOf(now, story)
+  }
+
+  /** The phase of the task of `story` in a status, or `undefined`. */
+  private static phaseOf(status: Record<string, unknown>, story: string): unknown {
+    const tasks = Array.isArray(status.tasks) ? status.tasks as { story_key?: unknown; phase?: unknown }[] : []
+    return tasks.find(task => task?.story_key === story)?.phase
+  }
+
+  /** A read of the run in one line, for the answer of `clear`. */
+  private static statusLine(read: RunRead): string {
+    const status = read.status
+    if (status === undefined) return 'status could not be read'
+    const parts = [`status ${String(status.status ?? '?')}`]
+    if (typeof status.paused_stage === 'string' && status.paused_stage !== '') parts.push(`paused at ${status.paused_stage}`)
+    if (typeof status.paused_story_key === 'string' && status.paused_story_key !== '') parts.push(`story ${status.paused_story_key}`)
+    if (status.crashed === true) parts.push('crashed')
+    if (read.listed !== undefined) parts.push(`bmad-loop list says ${read.listed}`)
+    return parts.join(', ')
+  }
+
+  /** The part of `status --json` a blocker is read from: the run's state, the pause with its whole reason, the crash, the tasks not done. */
+  private static statusText(status: Record<string, unknown>): string {
+    const show = (value: unknown): string => value === null || value === undefined || value === '' ? '-' : String(value)
+    const lines = [
+      `run ${show(status.run_id)}: status ${show(status.status)}`,
+      `paused_stage: ${show(status.paused_stage)}`,
+      `paused_story_key: ${show(status.paused_story_key)}`,
+      `paused_reason: ${show(status.paused_reason)}`,
+      `crashed: ${status.crashed === true ? 'yes' : 'no'}${status.crashed === true ? `, crash_error: ${show(status.crash_error)}` : ''}`,
+    ]
+    const tasks = Array.isArray(status.tasks) ? status.tasks as Record<string, unknown>[] : []
+    const open = tasks.filter(task => task !== null && typeof task === 'object' && task.phase !== 'done')
+    lines.push(open.length === 0 ? 'tasks not done: none' : 'tasks not done:')
+    for (const task of open) {
+      const why = typeof task.defer_reason === 'string' && task.defer_reason !== '' ? `, defer_reason: ${task.defer_reason}` : ''
+      lines.push(`- ${show(task.story_key)}: ${show(task.phase)}${why}`)
+    }
+    return LoopRunner.clip(lines.join('\n'), LoopRunner.READ_CHARS)
+  }
+
+  /** The end of the run's `ATTENTION` file, at most `ATTENTION_CHARS` of it, or that there is none. Only a regular file is read. */
+  private static attentionOf(file: string): string {
+    let fd: number | undefined
+    try {
+      fd = openSync(file, 'r')
+      const stat = fstatSync(fd)
+      if (!stat.isFile()) return 'ATTENTION: not a regular file, not read'
+      const length = Math.min(stat.size, LoopRunner.ATTENTION_CHARS)
+      const buffer = Buffer.alloc(length)
+      readSync(fd, buffer, 0, length, stat.size - length)
+      const text = buffer.toString('utf8').trim()
+      return text === '' ? 'ATTENTION: empty' : `ATTENTION (${stat.size > length ? 'its end' : 'whole'}):\n${text}`
+    } catch { return 'ATTENTION: no file' } finally { if (fd !== undefined) closeSync(fd) }
+  }
+
+  /** The clearing rows and values that could have written `command` for run `run`, for `restore` to compare with the table's own text. */
+  private static clearingTexts(run: string, command: string): [string, Record<string, string>][] {
+    const story = /^bmad-loop resolve \S+ --story (\S+) --reverify$/.exec(command)?.[1]
+    return [['resume', { run }], ['resume-accept-baseline', { run }], ...(story === undefined ? [] : [['resolve-reverify', { run, story }] as [string, Record<string, string>]])]
   }
 
   private async begin(epic: unknown): Promise<StartedRun> {
@@ -854,7 +1113,7 @@ interface ToolAgent {
 }
 
 /**
- * The super agent's five loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
+ * The super agent's eight loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
  * judge, a subagent or another session the owner opened cannot agree a batch, start, finish or stop a run.
  */
 export class LoopTools {
@@ -863,6 +1122,9 @@ export class LoopTools {
   static readonly FINISH = 'finish_loop'
   static readonly STOP = 'stop_batch'
   static readonly HELPER = 'start_helper'
+  static readonly READ = 'read_run'
+  static readonly DECIDE = 'decide_blocker'
+  static readonly CLEAR = 'clear_blocker'
   static readonly AGREE_DESCRIPTION = 'Record the batch of epics the owner agreed, in the agreed order. Call it only after the owner said yes to that'
     + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page. An epic'
     + ' with no stories is refused: tell the owner it needs planning first, and agree the batch without it only if they say so.'
@@ -882,6 +1144,48 @@ export class LoopTools {
     + ' Give the task in plain words, complete, as the helper cannot be told anything after it starts. The factory writes it to'
     + ' helper-<n>.md in the open run\'s operator folder and the helper writes helper-<n>-result.md beside it. One helper at a time: a second is'
     + ' refused until the first is done. The factory closes its tab when the result appears and tells you the result as a message.'
+  static readonly READ_DESCRIPTION = 'Read the open bmad-loop run when it pauses: status (the default) gives the run\'s state, the paused stage, story'
+    + ' and whole reason, a crash, the tasks not done and the end of the run\'s ATTENTION file; diagnose explains a crash; confirm-list says what a'
+    + ' story awaiting the operator owes; decisions-list shows sweep questions left open. Read before you decide.'
+  static readonly DECIDE_DESCRIPTION = 'Record your decision on a blocker of the open run before anything acts on it: what paused it, the background'
+    + ' (the pause, the ATTENTION text, what they point at), the options you weighed, your choice and your reason, in plain words a reader can'
+    + ' follow without this session, and the story when it concerns one. It is written to the factory\'s loop-decisions.jsonl and shows on the'
+    + ' review page. One decision per pause, even when clearing it takes a helper and a command: keep its id. Use it only for a mechanical blocker'
+    + ' you clear alone (environment, crash, a confirmation that is not the owner\'s, an epic boundary, attempts left behind); tell the owner of any'
+    + ' other.'
+  static readonly CLEAR_DESCRIPTION = 'Clear a blocker of the open run under the id decide_blocker gave, with one row of the factory\'s table: resume'
+    + ' (an environment pause once fixed, a crash once fixed, an epic boundary), resume-accept-baseline (a crash, only after a helper read git log'
+    + ' <baseline>..HEAD and found only commits to keep), resolve-reverify with the story (an environment fault inside a story, attempts left'
+    + ' behind, once fixed), confirm with the story (once its owed action is done). Have a helper change any file first. The factory then reads the'
+    + ' run\'s status for up to a minute and says whether it moves again; if it does not, read it again before you try anything else.'
+  static readonly READ_PARAMETERS = {
+    type: 'object',
+    properties: { what: { type: 'string', enum: LoopRunner.READS, description: 'What to read; status when left out.' } },
+    additionalProperties: false,
+  } as const
+  static readonly DECIDE_PARAMETERS = {
+    type: 'object',
+    properties: {
+      blocker: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'What paused the run, in one line.' },
+      background: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'What the decision rests on: the pause, the ATTENTION text, what they point at.' },
+      options: { type: 'array', items: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS }, minItems: 1, maxItems: LoopRunner.MAX_OPTIONS, description: 'The ways forward you weighed.' },
+      choice: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The way forward you take.' },
+      reason: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'Why.' },
+      story: { type: 'string', description: 'The story the blocker concerns; leave it out for a blocker of the whole run.' },
+    },
+    required: ['blocker', 'background', 'options', 'choice', 'reason'],
+    additionalProperties: false,
+  } as const
+  static readonly CLEAR_PARAMETERS = {
+    type: 'object',
+    properties: {
+      decision_id: { type: 'string', description: 'The id decide_blocker gave for this pause.' },
+      row: { type: 'string', enum: LoopRunner.CLEARING, description: 'The row of the factory\'s table to run.' },
+      story: { type: 'string', description: 'The story, for resolve-reverify and confirm.' },
+    },
+    required: ['decision_id', 'row'],
+    additionalProperties: false,
+  } as const
   static readonly HELPER_PARAMETERS = {
     type: 'object',
     properties: { task: { type: 'string', minLength: 1, maxLength: LoopRunner.TASK_CHARS, description: 'What the helper should do, in plain words.' } },
@@ -922,7 +1226,7 @@ export class LoopTools {
     ctx.on('agent/created', async ({ agent }) => { this.attach(agent as unknown as ToolAgent); return undefined })
   }
 
-  /** Registers the five tools on `agent`, unless it is a judge or has no session. */
+  /** Registers the eight tools on `agent`, unless it is a judge or has no session. */
   attach(agent: ToolAgent): void {
     const sessionId = (agent.session as { id?: unknown } | undefined)?.id
     if (typeof sessionId !== 'string' || this.isJudge(sessionId)) return
@@ -934,6 +1238,9 @@ export class LoopTools {
       [LoopTools.FINISH, LoopTools.FINISH_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.finish(sessionId)],
       [LoopTools.STOP, LoopTools.STOP_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.stop(sessionId)],
       [LoopTools.HELPER, LoopTools.HELPER_DESCRIPTION, LoopTools.HELPER_PARAMETERS, args => this.helper(sessionId, args)],
+      [LoopTools.READ, LoopTools.READ_DESCRIPTION, LoopTools.READ_PARAMETERS, args => this.read(sessionId, args)],
+      [LoopTools.DECIDE, LoopTools.DECIDE_DESCRIPTION, LoopTools.DECIDE_PARAMETERS, args => this.decide(sessionId, args)],
+      [LoopTools.CLEAR, LoopTools.CLEAR_DESCRIPTION, LoopTools.CLEAR_PARAMETERS, args => this.clear(sessionId, args)],
     ]
     for (const [name, description, parameters, answer] of tools) {
       agent.ctx.tools.register({ name, description, parameters, output, execute: async (args: unknown) => ({ text: await answer(args) }) })
@@ -971,6 +1278,32 @@ export class LoopTools {
     return LoopTools.answer(async () => {
       const helper = await this.runner.startHelper(LoopTools.field(args, 'task'))
       return `Helper ${helper.number} started in Orca tab ${helper.handle}. Its task: ${helper.taskFile}. Its result will come to you as a message.`
+    })
+  }
+
+  /** What `read_run` answers the session `sessionId`. It never throws. */
+  async read(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(() => this.runner.readRun(LoopTools.field(args, 'what') ?? 'status'))
+  }
+  /** What `decide_blocker` answers the session `sessionId`. It never throws. */
+  async decide(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const line = await this.runner.decide(args)
+      return `Decision recorded as ${line.decision_id} for the run ${line.run} of ${line.epic}${line.story === null ? '' : `, story ${line.story}`}. Clear the blocker under this id.`
+    })
+  }
+  /** What `clear_blocker` answers the session `sessionId`. It never throws. */
+  async clear(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const done = await this.runner.clear(LoopTools.field(args, 'decision_id'), LoopTools.field(args, 'row'), LoopTools.field(args, 'story'))
+      const where = done.handle === undefined ? '' : ` in Orca tab ${done.handle}`
+      if (done.failed !== undefined) return `\`${done.command}\` failed: ${done.failed}. The run is as it was (${done.status}); read it before you try anything else.`
+      return done.moved
+        ? `Ran \`${done.command}\`${where}. The run moves again: ${done.status}.`
+        : `Ran \`${done.command}\`${where}. The run has not moved in ${LoopRunner.MOVE_TRIES * LoopRunner.MOVE_WAIT_MS / 1000} seconds: ${done.status}. Read it again before you try anything else.`
     })
   }
 

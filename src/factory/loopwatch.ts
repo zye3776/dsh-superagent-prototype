@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { freezeMessage, MessageId } from '@deepseek-ai/dsh-llm'
 import { LoopRefusal, LoopRunner, LoopTools, type LoopHistory, type LoopPause, type LoopTable, type StartedRun } from './loop.ts'
+import { LoopBlockerGuide } from './blockers.ts'
 
 /** What the watcher tells the job log (`FactoryJob.messageIn` in `job.ts`). */
 export interface LoopNewsJob { messageIn(from: string, text: string): Promise<void> }
@@ -70,6 +71,8 @@ export class LoopWatcher {
   static readonly MAX_TIMER_MS = 2_147_483_647
   /** How many looks in a row must have a failed read before the watcher tells what they show. */
   static readonly FAILED_LOOKS = 3
+  /** What to do about each kind of pause, put under its line in the message. */
+  static readonly GUIDE = new LoopBlockerGuide()
   private readonly options: LoopWatcherOptions
   private readonly setTimer: (run: () => void, ms: number) => unknown
   private readonly clearTimer: (timer: unknown) => void
@@ -166,6 +169,8 @@ export class LoopWatcher {
       this.closeRefused = false
     }
     const lines = look.pauses.map(pause => LoopWatcher.lineOf(pause))
+    // What to do about each pause, under its line: the guide's words for its kind (story 8.7).
+    const guide = new Map(look.pauses.map(pause => [LoopWatcher.lineOf(pause), LoopWatcher.GUIDE.forPause(pause)] as const))
     const fresh = lines.filter(line => !this.told.has(line))
     if (look.complete) {
       this.failures = 0
@@ -179,7 +184,17 @@ export class LoopWatcher {
     const finished = lines.find(line => line.startsWith('- finished'))
     const close = finished !== undefined && (fresh.includes(finished) || this.closeRefused)
     if (fresh.length === 0 && !close) return
-    const message = [LoopWatcher.headerOf(look.run), ...fresh]
+    // One incident can show as two pauses (a paused run and its escalated task): the same instruction is written out once.
+    const given = new Set<string>()
+    const message = [LoopWatcher.headerOf(look.run), ...fresh.flatMap(line => {
+      const what = guide.get(line)
+      if (what === undefined) return [line]
+      const again = given.has(what)
+      given.add(what)
+      return [line, again ? '  What to do: as above, the same pause.' : `  What to do: ${what}`]
+    })]
+    // The order to act in, only when a pause there is one the super agent may clear alone.
+    if ([...given].some(what => what !== LoopBlockerGuide.NOT_MECHANICAL)) message.push(LoopBlockerGuide.ORDER)
     if (close) {
       try {
         message.push(`The factory closed it: ${LoopTools.finished(await this.options.runner.finish())}`)

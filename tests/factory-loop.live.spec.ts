@@ -11,6 +11,10 @@
  *   own bmad-loop policy (a git-ignored file it puts back afterwards), so the run pauses on an environment fault with nobody in the session. The
  *   loop watcher, looking every 2 seconds, must write the `message_in` line within two looks; then DSH "restarts" (a new job, runner and watcher
  *   on the same job log), the run is stopped, and the new watcher must keep the batch, repeat nothing and tell the stop.
+ * - The last case (story 8.7) runs only once the testbed is set up: the same planted probe pauses the run at `environment`; the probe is put back
+ *   (the fix a helper would make), then the runner reads the run, records the decision and clears it with `resume`. The run must move again, and
+ *   the testbed's `loop-decisions.jsonl` must hold one line for it, no team, by the super agent, with its `loop_decision` job log line before the
+ *   resume's `loop_command` line.
  */
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -20,7 +24,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { FactoryJob } from '../src/factory/job.ts'
 import { LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
 import { LoopWatcher } from '../src/factory/loopwatch.ts'
-import { FactoryRecordsModule, JobRecorder } from '../src/factory/records.ts'
+import { FactoryRecordsModule, JobRecorder, LoopDecisionWriter } from '../src/factory/records.ts'
 import { ExecFileRunner, OrcaLauncher } from '../src/factory/talk.ts'
 
 const FACTORY = process.env.ZEES_FACTORY_DIR?.trim() ?? ''
@@ -40,7 +44,7 @@ const terminals = (project: string): Terminal[] => {
 const sleep = (ms: number) => new Promise(resolve => { setTimeout(resolve, ms) })
 const recordsModule = () => join(FACTORY, 'lib', 'dist', 'jobLog.js')
 const jobLines = (project: string, jobId: string) => readFileSync(join(project, '.factory', 'actions.jsonl'), 'utf8').trim().split('\n')
-  .map(line => JSON.parse(line) as { job_id: string; kind: string; summary: string; from?: string }).filter(line => line.job_id === jobId)
+  .map(line => JSON.parse(line) as { job_id: string; kind: string; summary: string; from?: string; ref?: string }).filter(line => line.job_id === jobId)
 /** Waits until `found` gives a value, looking every second, for at most `ms`. */
 const until = async <T>(found: () => T | undefined, ms: number, what: string): Promise<T> => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(1_000)) {
@@ -59,6 +63,7 @@ class MemoryJob implements LoopJob {
   async batchStopped(_project: string, summary: string) { this.lines.push({ kind: 'batch_stopped', summary }) }
   async loopCommand(_project: string, command: string) { this.lines.push({ kind: 'loop_command', summary: command }) }
   async sessionStarted(_project: string, handle: string) { this.lines.push({ kind: 'session_start', summary: handle }) }
+  async loopDecided(line: { project: string; decision_id: string; blocker: string; choice: string }) { this.lines.push({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id } as never) }
 }
 
 describe.skipIf(!LIVE)(title, () => {
@@ -269,4 +274,50 @@ describe.skipIf(!LIVE)(title, () => {
       await job.stop()
     }
   }, 1_200_000)
+
+  it.skipIf(!SET_UP)('in the set-up testbed, an environment pause is read, decided, recorded and cleared with resume, and the run moves again', async () => {
+    const project = realpathSync(TESTBED)
+    const policy = join(project, '.bmad-loop', 'policy.toml')
+    const original = readFileSync(policy, 'utf8')
+    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
+    const records = new FactoryRecordsModule(recordsModule())
+    const job = new FactoryJob(new JobRecorder(records, [project]), project, () => {}, undefined, undefined, new LoopDecisionWriter(records))
+    const runner = new LoopRunner({ job, table: LoopTable.beside(recordsModule()), orca, runner: new ExecFileRunner() })
+    runners.push(runner)
+    const status = (run: string) => JSON.parse(execFileSync('bmad-loop', ['status', run, '--json'], { cwd: project, encoding: 'utf8' })) as { paused_stage?: string | null }
+    const decisionsFile = join(project, '.factory', 'loop-decisions.jsonl')
+    let run: string | undefined
+    writeFileSync(policy, planted)
+    try {
+      await runner.agree([EPICS[0]], 'main-live')
+      const started = await runner.start(EPICS[0])
+      run = started.run
+      expect(run, 'the run id showed in bmad-loop list').toBeDefined()
+      await until(() => (status(run!).paused_stage === 'environment' ? true : undefined), 600_000, 'the environment pause')
+      const read = await runner.readRun('status')
+      expect(read).toContain('paused_stage: environment')
+      writeFileSync(policy, original)
+      const decision = await runner.decide({
+        blocker: 'paused at environment: the [environment] probe failed', background: read.slice(0, 2_000),
+        options: ['put the probe back, then resume', 'leave it for the owner'], choice: 'put the probe back, then resume',
+        reason: 'An environment fault with one right answer: the probe was planted to fail and the story is not at fault.',
+      })
+      const cleared = await runner.clear(decision.decision_id, 'resume')
+      expect(cleared.moved, `the run moves again (${cleared.status})`).toBe(true)
+      const lines = readFileSync(decisionsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.run === run)
+      expect(lines).toEqual([expect.objectContaining({ decision_id: decision.decision_id, team: [], by: 'super_agent', story: null })])
+      const kinds = jobLines(project, job.id).map(line => [line.kind, line.kind === 'loop_decision' ? line.ref : line.summary])
+      const at = kinds.findIndex(([kind]) => kind === 'loop_decision')
+      expect(kinds[at]).toEqual(['loop_decision', decision.decision_id])
+      expect(kinds.slice(at + 1).find(([kind]) => kind === 'loop_command')?.[1]).toBe(`bmad-loop resume ${run}`)
+    } finally {
+      writeFileSync(policy, original)
+      if (run !== undefined) execFileSync('bmad-loop', ['stop', run], { cwd: project, encoding: 'utf8' })
+      await until(() => (run === undefined || status(run).paused_stage !== undefined ? true : undefined), 120_000, 'the stop').catch(() => {})
+      await runner.finish().catch(() => {})
+      for (const each of runner.running) for (const handle of each.tabs ?? []) await runner.close(handle).catch(() => {})
+      await job.stop()
+    }
+  }, 900_000)
 })

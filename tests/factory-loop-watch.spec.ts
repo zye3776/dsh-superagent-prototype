@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LoopRefusal, LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
 import { DshSessionDelivery, LoopWatcher, type SessionDelivery } from '../src/factory/loopwatch.ts'
+import { LoopBlockerGuide } from '../src/factory/blockers.ts'
 import { MainSessionWatch } from '../src/factory/mainsession.ts'
 import type { JobLogLine } from '../src/factory/records.ts'
 import type { OrcaRun, OrcaRunner, RunOptions } from '../src/factory/talk.ts'
@@ -22,8 +23,10 @@ const COMMANDS = `const ROWS = {
   stories: ['uv', 'run', '--no-cache', '_bmad/method/scripts/tickets.py', 'status', '<epic>'],
   run: ['bmad-loop', 'run', '--epic', '<epic>'], attach: ['bmad-loop', 'attach', '<run>'], close: ['orca', 'terminal', 'close', '--terminal', '<handle>', '--tab'],
   helper: ['claude', '--permission-mode', 'default', 'Read the file operator-<run>/helper-<number>.md in the folder of epic <epic>, do what it says, write your result to helper-<number>-result.md beside it, and end.'],
+  resume: ['bmad-loop', 'resume', '<run>'], 'resume-accept-baseline': ['bmad-loop', 'resume', '<run>', '--accept-baseline'],
+  'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'], confirm: ['bmad-loop', 'confirm', '<story>', '--yes', '--reverify'],
 }
-const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/ }
+const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
 export class LoopCommands {
   static titleOf(command) { return 'bmad-loop ' + command.name }
@@ -36,7 +39,7 @@ export class LoopCommands {
       if (typeof value !== 'string' || !PLACES[place].test(value)) refuse('The value for ' + place + ' is not a plain ' + place + ' name')
       return value
     }))
-    return { name, argv, tab: ['run', 'attach', 'helper'].includes(name), values: { ...values } }
+    return { name, argv, tab: ['run', 'attach', 'helper', 'resume', 'resume-accept-baseline', 'resolve-reverify'].includes(name), values: { ...values } }
   }
   tabOpen(root, title, argv) { return ['orca', 'terminal', 'create', '--worktree', 'path:' + root, '--title', title, '--command', argv.join(' '), '--json'] }
 }
@@ -89,6 +92,7 @@ class FakeJob implements LoopJob {
   async batchStopped(project: string, summary: string) { this.push('batch_stopped', project, summary) }
   async loopCommand(project: string, command: string, ms?: number) { this.push('loop_command', project, command, ms === undefined ? {} : { ms }) }
   async sessionStarted(project: string, handle: string) { this.push('session_start', project, handle) }
+  async loopDecided(line: { project: string; decision_id: string; blocker: string; choice: string }) { this.push('loop_decision', line.project, `${line.blocker}: ${line.choice}`, { ref: line.decision_id }) }
   async messageIn(from: string, text: string) { this.push('message_in', this.home, text, { from, to: 'super agent' }) }
   get news(): string[] { return this.lines.filter(line => line.kind === 'message_in').map(line => line.summary) }
   get commands(): string[] { return this.lines.filter(line => line.kind === 'loop_command').map(line => line.summary) }
@@ -123,7 +127,10 @@ class World implements OrcaRunner {
     if (this.gone.has(rest)) return { ok: false, error: 'terminal_handle_stale\nNext step: Terminal handles belong to the Orca server that issued them.' }
     const json = (value: unknown): OrcaRun => ({ ok: true, stdout: JSON.stringify(value) })
     if (program === '/bin/orca' && args[0] === 'terminal' && args[1] === 'create') {
-      const epic = /^bmad-loop run --epic (\S+)$/.exec(args[args.indexOf('--command') + 1] ?? '')?.[1]
+      const typed = args[args.indexOf('--command') + 1] ?? ''
+      const resumed = /^bmad-loop (?:resume|resolve) (\S+)/.exec(typed)?.[1]
+      if (resumed !== undefined) this.set(resumed, { status: 'running', paused_stage: null, paused_story_key: null, paused_reason: null })
+      const epic = /^bmad-loop run --epic (\S+)$/.exec(typed)?.[1]
       if (epic !== undefined) {
         const id = `20261204-00000${this.runs.length}-${epic.slice(-4)}`
         this.runs.push({ run_id: id, status: 'running' })
@@ -144,7 +151,8 @@ class World implements OrcaRunner {
       const status = /^status (\S+) --json$/.exec(rest)?.[1]
       if (status !== undefined) {
         const state = this.state.get(status)
-        return state === undefined ? { ok: false, error: 'no such run' } : json(state)
+        // bmad-loop's status says in-progress for a run its list shows running.
+        return state === undefined ? { ok: false, error: 'no such run' } : json(state.status === 'running' ? { ...state, status: 'in-progress' } : state)
       }
     }
     return { ok: false, error: `the fake world has no answer for ${line}` }
@@ -544,6 +552,81 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
     watcher.start()
     await poll()
     expect(timers.map(timer => timer.ms)).toEqual([5_000, 5_000])
+  })
+
+  describe('what to do about a pause (story 8.7)', () => {
+    const DECISION = { blocker: 'paused at environment', background: 'A probe failed.', options: ['fix, then resume'], choice: 'fix, then resume', reason: 'The environment, not the story.' }
+
+    it('puts under each pause what to do for its kind, and the order to do it in', async () => {
+      const { job, runner, watcher } = boot()
+      await started(runner)
+      world.set(world.last, { status: 'paused', paused_stage: 'environment', paused_story_key: null, paused_reason: 'probe false failed' })
+      watcher.start()
+      await poll()
+      const lines = job.news[0]!.split('\n')
+      const at = lines.findIndex(line => line.startsWith('- paused'))
+      expect(lines[at + 1]).toBe(`  What to do: ${LoopBlockerGuide.ENVIRONMENT}`)
+      expect(lines.at(-1)).toBe(LoopBlockerGuide.ORDER)
+    })
+
+    it('writes one instruction out once when one incident shows as two pauses', async () => {
+      const { job, runner, watcher } = boot()
+      await started(runner)
+      world.set(world.last, { status: 'paused', paused_stage: 'escalation', paused_story_key: '1.2', paused_reason: 'spec gap', tasks: [{ story_key: '1.2', phase: 'escalated' }] })
+      world.confirm = 1
+      watcher.start()
+      await poll()
+      const text = job.news[0]!
+      expect(text.split(LoopBlockerGuide.AWAITING)).toHaveLength(2)
+      expect(text.split('What to do:').length - 1).toBe(text.split('\n- ').length - 1)
+      if (text.includes('task escalated')) {
+        expect(text.split(LoopBlockerGuide.ESCALATION)).toHaveLength(2)
+        expect(text).toContain('  What to do: as above, the same pause.')
+      }
+    })
+
+    it('says a pause that is not mechanical is not cleared alone, and adds nothing to a finished run', async () => {
+      const { job, runner, watcher } = boot()
+      await started(runner)
+      world.set(world.last, { status: 'paused', paused_stage: 'spec-approval', paused_story_key: '1.2', paused_reason: 'checkpoint' })
+      watcher.start()
+      await poll()
+      expect(job.news[0]).toContain(`  What to do: ${LoopBlockerGuide.NOT_MECHANICAL}`)
+      // Nothing there to clear alone, so no order to clear it in.
+      expect(job.news[0]).not.toContain(LoopBlockerGuide.ORDER)
+      world.set(world.last, { status: 'finished', finished: true, paused_stage: null, paused_story_key: null })
+      await poll()
+      expect(job.news[1]).not.toContain('What to do')
+      expect(job.news[1]).not.toContain(LoopBlockerGuide.ORDER)
+    })
+
+    it('after a restart, still clears under a decision recorded before it, and closes the resume tab with the run', async () => {
+      const before = boot()
+      await started(before.runner)
+      const run = world.last
+      world.set(run, { status: 'paused', paused_stage: 'environment', paused_story_key: null })
+      const { decision_id: id } = await before.runner.decide(DECISION)
+      const cleared = await before.runner.clear(id, 'resume')
+      expect(cleared.moved).toBe(true)
+      world.set(run, { status: 'paused', paused_stage: 'escalation', paused_story_key: '1.2' })
+      const { decision_id: again } = await before.runner.decide({ ...DECISION, story: '1.2' })
+      const reverified = await before.runner.clear(again, 'resolve-reverify', '1.2')
+      expect(reverified.moved).toBe(true)
+      world.set(run, { status: 'paused', paused_stage: 'epic-boundary', paused_story_key: null })
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.running[0]?.tabs).toEqual([cleared.handle, reverified.handle])
+      // Both decisions recorded before the restart are still known.
+      expect((await after.runner.clear(id, 'resume')).moved).toBe(true)
+      expect((await after.runner.clear(again, 'resume')).moved).toBe(true)
+      expect(after.job.lines.filter(line => line.kind === 'loop_decision')).toHaveLength(2)
+      world.set(run, { status: 'finished', finished: true, paused_stage: null })
+      const done = await after.runner.finish()
+      expect(done.closed).toEqual(expect.arrayContaining([cleared.handle, reverified.handle]))
+      // The run's own two tabs, the two clearing tabs taken up from the job log, and the two opened after the restart.
+      expect(done.closed).toHaveLength(6)
+    })
   })
 
   describe('a helper (story 8.6)', () => {

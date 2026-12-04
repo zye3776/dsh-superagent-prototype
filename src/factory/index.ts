@@ -33,7 +33,7 @@ import { FactoryGuardModule, JudgeSessions } from './judge.ts'
 import { MainSessionWatch } from './mainsession.ts'
 import { LoopRunner, LoopTable, LoopTools } from './loop.ts'
 import { DshSessionDelivery, LoopWatcher } from './loopwatch.ts'
-import { JobRecorder } from './records.ts'
+import { JobRecorder, LoopDecisionWriter } from './records.ts'
 import { ReviewPage, ReviewRoute } from './review.ts'
 import { FactoryRepoSave, GlabProgram, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from './save.ts'
 import { ExecFileRunner, OrcaLauncher, ReviewTalks } from './talk.ts'
@@ -90,7 +90,8 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   // Before any session exists, so every agent DSH creates gets the guideline, judges included.
   const guideline = new GuidelineSection(records, warn)
   guideline.install(ctx)
-  const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) })
+  const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) },
+    new LoopDecisionWriter(records))
   const watch = new MainSessionWatch(job)
   watch.install(ctx)
   // The loop runner (AD-12): the main session's agree_batch, start_loop, finish_loop and stop_batch tools, with the factory's built files beside the job log's.
@@ -152,7 +153,7 @@ export { LoopRefusal, LoopRunner, LoopTable, LoopTools, type FilledLoopCommand, 
 export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
 export { DshSessionShelf, FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type SessionShelf, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
 export {
-  FactoryRecordFile, FactoryRecordsModule, JobRecorder, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogKind, type JobLogLine, type JobsSource, type JobStep,
+  FactoryRecordFile, FactoryRecordsModule, JobRecorder, LoopDecisionWriter, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogKind, type JobLogLine, type JobsSource, type JobStep,
   type ProjectJobs, type ReadJobLog, type RecordedJob, type RecordsMasker, type RecordsReader, type RecordsSource, type ReviewLine, type TrendReport, type StepAsked, type StepDetail,
   type StepOutcome, type StepSource, type StepWhy, type TimelineStep,
 } from './records.ts'

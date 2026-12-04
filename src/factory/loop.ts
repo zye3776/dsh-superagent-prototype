@@ -13,12 +13,15 @@
  * - Before the run, the dry-run plan is read and shown in the session. The run opens in a new Orca tab of the project, and a second tab,
  *   `bmad-loop attach <run>`, shows its build sessions; the owner sees both and can type into them. The runner closes only tabs it opened, by handle.
  * - When the run has finished (`bmad-loop status`, classified by the factory's `lib/dist/loopWatch.js`), `finish` runs `bmad-loop cleanup`, closes
- *   the run's tabs and starts the next epic of the batch. The watcher that calls it unasked is a later story; until then the super agent calls it.
+ *   the run's tabs and starts the next epic of the batch. The loop watcher (`loopwatch.ts`) looks at the open run (`look`) every `loop.poll_seconds`,
+ *   tells the main session each change and calls `finish` for a finished run; the super agent calls it for a run that stopped or crashed.
+ * - After a restart, `restore` rebuilds the batch, its main session, the open run and its tabs from the job log and `bmad-loop list`.
  * - The owner's "stop" ends the batch: one `batch_stopped` line, and no further epic starts. A run that is live goes on; it is not stopped here.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import { existsSync, realpathSync, statSync } from 'node:fs'
+import type { JobLogLine } from './records.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ExecFileRunner, type OrcaRun, type OrcaRunner } from './talk.ts'
@@ -44,6 +47,8 @@ interface LoopCommandsModule {
 }
 /** What this package uses of the factory's readiness check (`LoopReadiness` in `lib/loopReady.script.ts`). */
 interface LoopReadyModule { LoopReadiness: new (root: string) => { problems(): string[] } }
+/** How often the loop watcher looks at a run (`LoopPollSetting` in `lib/loopReady.script.ts`, the `loop.poll_seconds` setting). */
+interface LoopPollModule { LoopPollSetting: new () => { read(): { seconds: number; problem?: string } } }
 /** The snapshot of a run the factory's pause classification reads (`LoopSnapshot` in `lib/loopWatch.script.ts`). */
 interface LoopSnapshot {
   status: Record<string, unknown> | null
@@ -52,8 +57,10 @@ interface LoopSnapshot {
   attentionStamp: string
   markers: { resolution: boolean; ownerNeeded: boolean }
 }
+/** One thing in a run an operator must act on, as the factory's pause classification gives it. */
+export interface LoopPause { kind: string; story?: string; text: string }
 /** What this package uses of the factory's pause classification (`LoopWatch` in `lib/loopWatch.script.ts`). */
-interface LoopWatchModule { LoopWatch: new () => { pauses(snapshot: LoopSnapshot): { kind: string; text: string }[] } }
+interface LoopWatchModule { LoopWatch: new () => { pauses(snapshot: LoopSnapshot): LoopPause[] } }
 
 /** The factory's built files the runner uses, each loaded once. Without a loadable file every request that needs it is refused. */
 export class LoopTable {
@@ -88,29 +95,34 @@ export class LoopTable {
   watch(): Promise<LoopWatchModule> {
     return this.load(LoopTable.WATCH_FILE, 'pause classification', (module: Partial<LoopWatchModule>) => typeof module.LoopWatch === 'function')
   }
+  /** The `loop.poll_seconds` setting's reader, in the readiness check's file. */
+  poll(): Promise<LoopPollModule> {
+    return this.load(LoopTable.READY_FILE, 'poll setting', (module: Partial<LoopPollModule>) => typeof module.LoopPollSetting === 'function')
+  }
 
   private async load<T>(file: string, what: string, fits: (module: Partial<T>) => boolean): Promise<T> {
     if (this.modulePath === undefined) throw new LoopRefusal(`The factory's ${what} is not configured (recordsModule is not set), so no loop command runs`)
     const path = this.modulePath.replace(/[^/]+$/, file)
-    let loading = this.loaded.get(file) as Promise<T> | undefined
+    // One import per file; each caller checks the export it needs, since two of them share the readiness file.
+    let loading = this.loaded.get(file)
     if (loading === undefined) {
-      loading = import(pathToFileURL(path).href).then((module: Partial<T>) => {
-        if (!fits(module)) throw new Error(`no ${what}`)
-        return module as T
-      })
+      loading = import(pathToFileURL(path).href)
       this.loaded.set(file, loading)
     }
-    try { return await loading } catch {
+    let module: Partial<T>
+    try { module = await loading as Partial<T> } catch {
       this.loaded.delete(file)
       throw new LoopRefusal(`The factory's ${what} could not be loaded, so no loop command runs`)
     }
+    if (!fits(module)) throw new LoopRefusal(`The factory's ${what} could not be loaded, so no loop command runs`)
+    return module as T
   }
 }
 
 /** What the runner tells the job log (`FactoryJob` in `job.ts`). */
 export interface LoopJob {
   homeProject(): Promise<string | undefined>
-  batchAgreed(project: string, epics: readonly string[]): Promise<void>
+  batchAgreed(project: string, epics: readonly string[], sessionId?: string): Promise<void>
   batchStopped(project: string, summary: string): Promise<void>
   loopCommand(project: string, command: string, ms?: number): Promise<void>
   sessionStarted(project: string, handle: string): Promise<void>
@@ -164,6 +176,19 @@ export interface LoopRunnerOptions {
 /** One entry of `bmad-loop list --json`. */
 interface ListedRun { run_id: string; status: string }
 
+/** What the watcher saw of the run this job has open: the run, and the pauses the factory's classification found (none for a healthy run). */
+/** One look at the open run: its pauses, and whether every read of it worked (a look with a failed read may miss or invent a pause). */
+export interface RunLook { run: StartedRun; pauses: LoopPause[]; complete: boolean }
+
+/** Reads a project's job log back (`RecordsReader` through the plugin's records), for `restore`. */
+export interface LoopHistory { actions(project: string): Promise<readonly JobLogLine[]> }
+
+/**
+ * What `restore` rebuilt from the job log and `bmad-loop list`: the batch, the session it was agreed in, the run still open and the loop watcher's
+ * messages written since the batch was agreed (`news`, oldest first), or `problem` when part of it could not be read.
+ */
+export interface RestoredBatch { batch?: readonly string[]; sessionId?: string; live?: StartedRun; news: string[]; problem?: string }
+
 /**
  * Runs bmad-loop for the batch the owner agreed. One runner serves one job: it keeps the newest batch of that job, the run it started and the
  * handles of the tabs it opened, in memory.
@@ -183,6 +208,8 @@ export class LoopRunner {
    * interrupted (its engine died). `running`, `paused` and `unknown` count as live.
    */
   static readonly OVER = ['finished', 'stopped', 'crashed', 'interrupted']
+  /** Who the loop watcher's messages into the main session are from, on their `message_in` lines (`loopwatch.ts`). */
+  static readonly NEWS_FROM = 'bmad-loop'
   private readonly job: LoopJob
   private readonly table: LoopTable
   private readonly orca: string | undefined
@@ -190,6 +217,8 @@ export class LoopRunner {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private batch: readonly string[] | undefined
+  /** The main session the batch was agreed in, which the loop watcher wakes with the run's news. */
+  private batchSession: string | undefined
   /** The run this job started and has not finished. */
   private live: StartedRun | undefined
   /** The epics of the current batch whose run this job finished. */
@@ -214,12 +243,15 @@ export class LoopRunner {
   get agreed(): readonly string[] | undefined { return this.batch }
   /** The run started and not finished, as a list of none or one. */
   get running(): StartedRun[] { return this.live === undefined ? [] : [this.live] }
+  /** The main session the newest batch was agreed in, when known. */
+  get session(): string | undefined { return this.batchSession }
 
   /**
    * Records `epics` as the batch the owner agreed, in their order, replacing any earlier batch. Each must be a plain epic name, once, and have
-   * stories in the project; an epic without any is named as needing planning first, and nothing is recorded.
+   * stories in the project; an epic without any is named as needing planning first, and nothing is recorded. `sessionId` is the main session the owner
+   * agreed it in; the line carries it so the loop watcher can wake that session, after a restart too.
    */
-  agree(epics: unknown): Promise<readonly string[]> {
+  agree(epics: unknown, sessionId?: string): Promise<readonly string[]> {
     return this.serial(async () => {
       if (!Array.isArray(epics) || epics.length === 0 || epics.length > LoopRunner.MAX_EPICS) {
         throw new LoopRefusal(`A batch is a list of 1 to ${LoopRunner.MAX_EPICS} epic names`)
@@ -239,8 +271,9 @@ export class LoopRunner {
         throw new LoopRefusal(`${unplanned.join(', ')} ${unplanned.length === 1 ? 'has' : 'have'} no stories yet, so ${unplanned.length === 1 ? 'it needs' : 'they need'} planning first and cannot be in a batch; nothing was agreed`)
       }
       const batch = Object.freeze([...epics as string[]])
-      await this.job.batchAgreed(project, batch)
+      await this.job.batchAgreed(project, batch, sessionId)
       this.batch = batch
+      this.batchSession = sessionId
       this.finished.clear()
       return batch
     })
@@ -332,6 +365,126 @@ export class LoopRunner {
   /** Closes the tab `handle`, which this runner opened, with the table's `close` row. Refuses any other handle. */
   close(handle: unknown): Promise<void> {
     return this.serial(() => this.closeTab(handle))
+  }
+
+  /**
+   * Looks at the run this job has open, for the loop watcher, the way loop-operator's watcher does: `bmad-loop status`, the stories waiting for
+   * `confirm`, the sweep decisions waiting for an answer, the run's `ATTENTION` file and the paused story's resolve markers, classified by the
+   * factory's `lib/dist/loopWatch.js`. These reads change nothing and are not job log lines: a look every minute would bury the record, and a change
+   * the watcher finds is its own line. A run whose engine died reads `in-progress` in its status and `interrupted` in `bmad-loop list`; it is told
+   * as crashed. `undefined` when no run is open, or its id is not known yet.
+   */
+  look(): Promise<RunLook | undefined> {
+    return this.serial(async () => {
+      const live = this.live
+      if (live === undefined) return undefined
+      const { LoopCommands } = await this.table.module()
+      const table = new LoopCommands()
+      const read = (name: string, values: Record<string, string> = {}) => this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill(name, values)), false)
+      const listed = await read('list')
+      const runs = listed.ok ? LoopRunner.runsOf(listed.stdout) : undefined
+      live.run ??= runs?.find(each => !this.knownBefore.has(each.run_id))?.run_id
+      if (live.run === undefined) return undefined
+      const answer = await read('status', { run: live.run })
+      let status = answer.ok ? LoopRunner.json(answer.stdout) ?? null : null
+      if (status !== null && !status.crashed && !status.finished && !status.stopped && runs?.find(each => each.run_id === live.run)?.status === 'interrupted') {
+        status = { ...status, crashed: true, crash_error: 'its engine died (bmad-loop list shows it interrupted)' }
+      }
+      const confirm = await read('confirm-list')
+      const decisions = await read('decisions-list')
+      const runDir = join(live.project, '.bmad-loop', 'runs', live.run)
+      const story = typeof status?.paused_story_key === 'string' ? status.paused_story_key : ''
+      const marker = (name: string) => story !== '' && existsSync(join(runDir, 'resolve', story, name))
+      const snapshot: LoopSnapshot = {
+        status,
+        awaitingOperator: LoopRunner.countOf(confirm),
+        pendingDecisions: LoopRunner.countOf(decisions),
+        attentionStamp: LoopRunner.stampOf(join(runDir, 'ATTENTION')),
+        markers: { resolution: marker('resolution.json'), ownerNeeded: marker('owner-needed.json') },
+      }
+      const { LoopWatch } = await this.table.watch()
+      return { run: live, pauses: new LoopWatch().pauses(snapshot), complete: runs !== undefined && status !== null && confirm.ok && decisions.ok }
+    })
+  }
+
+  /**
+   * Rebuilds what a restart lost, from the job log of `project` and `bmad-loop list`: the newest agreed batch, unless the owner stopped it since,
+   * with the session it was agreed in; the epics of it already started; the run still open, with its tabs and its id; and the loop watcher's
+   * messages since the batch was agreed (`news`). The run is the newest `run --epic` tab whose handle no later `close` closed; its id is the one its
+   * attach tab was opened for, else the one live run `bmad-loop list` shows. When `list` cannot be read, the batch is kept and no run is taken.
+   * Epics started before count as done, so `finish` moves on past them. Nothing is restored over a batch this job already agreed.
+   */
+  restore(project: string, history: LoopHistory): Promise<RestoredBatch> {
+    return this.serial(async () => {
+      if (this.batch !== undefined || this.live !== undefined) return { news: [] }
+      const lines = await history.actions(project)
+      const at = lines.findLastIndex(line => line.kind === 'batch_agreed')
+      if (at < 0) return { news: [] }
+      const agreed = lines[at]!
+      const after = lines.slice(at + 1)
+      if (after.some(line => line.kind === 'batch_stopped')) return { news: [] }
+      const { LoopCommands } = await this.table.module()
+      const table = new LoopCommands()
+      const textOf = (name: string, values: Record<string, string>): string | undefined => {
+        try { return LoopCommands.shellText(table.fill(name, values).argv) } catch { return undefined }
+      }
+      const batch = agreed.summary.split(', ')
+      const runTexts = new Map(batch.map(epic => [textOf('run', { epic }), epic] as const))
+      if (runTexts.has(undefined) || runTexts.size !== batch.length) {
+        return { news: [], problem: 'The newest agreed batch in the job log could not be read, so no batch was restored' }
+      }
+      const started = new Set<string>()
+      const news: string[] = []
+      let open: StartedRun | undefined
+      // The tab command whose `session_start` line, with the tab's handle, comes next.
+      let tab: { epic: string; command: string } | { run: string } | undefined
+      for (const line of after) {
+        if (line.kind === 'message_in' && line.from === LoopRunner.NEWS_FROM) news.push(line.summary)
+        if (line.kind === 'session_start' && tab !== undefined) {
+          if ('epic' in tab) {
+            open = { epic: tab.epic, command: tab.command, handle: line.summary, project }
+            started.add(tab.epic)
+          } else if (open !== undefined && open.attach === undefined) {
+            open.attach = line.summary
+            open.run = tab.run
+          }
+          tab = undefined
+        }
+        if (line.kind !== 'loop_command') continue
+        tab = undefined
+        const epic = runTexts.get(line.summary)
+        const attach = /^bmad-loop attach (\S+)$/.exec(line.summary)?.[1]
+        if (epic !== undefined) tab = { epic, command: line.summary }
+        else if (attach !== undefined && textOf('attach', { run: attach }) === line.summary) tab = { run: attach }
+        else if (open !== undefined && line.summary === textOf('close', { handle: open.handle })) open = undefined
+      }
+      this.batch = Object.freeze(batch)
+      this.batchSession = agreed.dsh_session_id
+      this.finished.clear()
+      for (const epic of started) if (epic !== open?.epic) this.finished.add(epic)
+      // Every epic started and none open: the batch had ended.
+      if (open === undefined && batch.every(epic => started.has(epic))) this.batch = undefined
+      let problem: string | undefined
+      const listed = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('list')), false)
+      const runs = listed.ok ? LoopRunner.runsOf(listed.stdout) : undefined
+      if (runs === undefined) {
+        // The run's epic is not counted as done: start_loop can take it up again once bmad-loop answers.
+        if (open !== undefined) problem = `bmad-loop list could not be read in ${project}, so the run of ${open.epic} was not taken up again; the batch was kept`
+        open = undefined
+      } else if (open !== undefined && open.run === undefined) {
+        open.run = runs.filter(each => !LoopRunner.OVER.includes(each.status)).at(-1)?.run_id
+        this.knownBefore = new Set(runs.map(each => each.run_id).filter(id => id !== open?.run))
+      }
+      this.live = open
+      for (const handle of [open?.handle, open?.attach]) if (handle !== undefined) this.opened.set(handle, open!)
+      return {
+        ...(this.batch === undefined ? {} : { batch: this.batch }),
+        ...(this.batchSession === undefined ? {} : { sessionId: this.batchSession }),
+        ...(open === undefined ? {} : { live: open }),
+        news,
+        ...(problem === undefined ? {} : { problem }),
+      }
+    })
   }
 
   private async begin(epic: unknown): Promise<StartedRun> {
@@ -437,14 +590,17 @@ export class LoopRunner {
     this.opened.delete(handle as string)
   }
 
-  /** Runs a filled one-shot row as a subprocess in `project`, with the output captured, and records it. `orca` is the program Orca was found at. */
-  private async oneShot(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], command: FilledLoopCommand): Promise<OrcaRun> {
+  /**
+   * Runs a filled one-shot row as a subprocess in `project`, with the output captured, and records it unless `record` is false (the watcher's reads).
+   * `orca` is the program Orca was found at.
+   */
+  private async oneShot(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], command: FilledLoopCommand, record = true): Promise<OrcaRun> {
     const [name, ...args] = command.argv
     const program = name === 'orca' ? this.program() : name!
     const text = LoopCommands.shellText(command.argv)
     const started = this.now()
     const result = await this.runner.run(program, args, LoopRunner.COMMAND_MS, { cwd: project })
-    await this.job.loopCommand(project, result.ok ? text : `${text} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
+    if (record) await this.job.loopCommand(project, result.ok ? text : `${text} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
     return result
   }
 
@@ -496,6 +652,19 @@ export class LoopRunner {
     const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
     return repos.some(repo => typeof (repo as { path?: unknown } | null)?.path === 'string' && real((repo as { path: string }).path) === real(project))
   }
+  /** How many entries a `--list --json` answer holds: the list itself, or the first list in its object (as loop-operator counts); 0 when it failed. */
+  static countOf(answer: OrcaRun): number {
+    if (!answer.ok) return 0
+    let value: unknown
+    try { value = JSON.parse(answer.stdout) } catch { return 0 }
+    if (Array.isArray(value)) return value.length
+    const list = value !== null && typeof value === 'object' ? Object.values(value).find(Array.isArray) : undefined
+    return list?.length ?? 0
+  }
+  /** The change time of `file`, as loop-operator stamps the ATTENTION file, or `''` when there is none. */
+  private static stampOf(file: string): string {
+    try { return existsSync(file) ? `${statSync(file).mtimeMs}` : '' } catch { return '' }
+  }
   private static json(text: string): Record<string, unknown> | undefined {
     try {
       const value: unknown = JSON.parse(text)
@@ -539,6 +708,8 @@ export class LoopTools {
     + ' the plan, and tell them plainly what a refusal says is missing: change no setting yourself.'
   static readonly FINISH_DESCRIPTION = 'Close the run this job started once bmad-loop reports it finished: it runs `bmad-loop cleanup`, closes the'
     + ' run\'s Orca tabs and starts the next epic of the batch with the same checks as start_loop. A run that has not finished is left alone.'
+    + ' The factory watches the run and does this by itself when the run finishes; call it for a run that stopped or crashed, once you have'
+    + ' looked at it.'
   static readonly STOP_DESCRIPTION = 'End the agreed batch when the owner says stop: no further epic of it starts. A run that is live goes on; tell'
     + ' the owner it is still running.'
   static readonly AGREE_PARAMETERS = {
@@ -595,7 +766,7 @@ export class LoopTools {
   /** What `agree_batch` answers the session `sessionId`. It never throws. */
   async agree(sessionId: string, args: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
-    return LoopTools.answer(async () => `Batch agreed, in this order: ${(await this.runner.agree(LoopTools.field(args, 'epics'))).join(', ')}.`)
+    return LoopTools.answer(async () => `Batch agreed, in this order: ${(await this.runner.agree(LoopTools.field(args, 'epics'), sessionId)).join(', ')}.`)
   }
   /** What `start_loop` answers the session `sessionId`. It never throws. */
   async start(sessionId: string, args: unknown): Promise<string> {
@@ -605,19 +776,7 @@ export class LoopTools {
   /** What `finish_loop` answers the session `sessionId`. It never throws. */
   async finish(sessionId: string): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
-    return LoopTools.answer(async () => {
-      const done = await this.runner.finish()
-      const how = done.ended === undefined ? 'finished' : `ended without finishing (${done.ended})`
-      const cleanup = done.ended === 'never-listed' ? '' : 'bmad-loop cleanup ran and '
-      const lines = [`The run ${done.run} of ${done.epic} ${how}: ${cleanup}Orca tab(s) ${done.closed.join(', ') || '(none)'} closed.`]
-      for (const problem of done.problems) lines.push(`Problem: ${problem}`)
-      if (done.ended !== undefined) lines.push(LoopTools.ENDED[done.ended])
-      else if (done.next !== undefined) lines.push(`Next epic: ${LoopTools.started(done.next)}`)
-      else if (done.nextRefused !== undefined) lines.push(`The next epic did not start. Refused: ${done.nextRefused}`)
-      else if (done.batchStopped) lines.push('The owner stopped the batch, so no further epic starts.')
-      else if (done.batchDone) lines.push('That was the last epic: the batch is done.')
-      return lines.join('\n')
-    })
+    return LoopTools.answer(async () => LoopTools.finished(await this.runner.finish()))
   }
   /** What `stop_batch` answers the session `sessionId`. It never throws. */
   async stop(sessionId: string): Promise<string> {
@@ -629,6 +788,19 @@ export class LoopTools {
     })
   }
 
+  /** What `finish_loop` says of a closed run, and what the loop watcher adds when it closed a finished run itself. */
+  static finished(done: FinishedRun): string {
+    const how = done.ended === undefined ? 'finished' : `ended without finishing (${done.ended})`
+    const cleanup = done.ended === 'never-listed' ? '' : 'bmad-loop cleanup ran and '
+    const lines = [`The run ${done.run} of ${done.epic} ${how}: ${cleanup}Orca tab(s) ${done.closed.join(', ') || '(none)'} closed.`]
+    for (const problem of done.problems) lines.push(`Problem: ${problem}`)
+    if (done.ended !== undefined) lines.push(LoopTools.ENDED[done.ended])
+    else if (done.next !== undefined) lines.push(`Next epic: ${LoopTools.started(done.next)}`)
+    else if (done.nextRefused !== undefined) lines.push(`The next epic did not start. Refused: ${done.nextRefused}`)
+    else if (done.batchStopped) lines.push('The owner stopped the batch, so no further epic starts.')
+    else if (done.batchDone) lines.push('That was the last epic: the batch is done.')
+    return lines.join('\n')
+  }
   /** The answer for a run that started: its command, its tabs and the dry-run plan shown before it. */
   private static started(run: StartedRun): string {
     const attach = run.attach !== undefined

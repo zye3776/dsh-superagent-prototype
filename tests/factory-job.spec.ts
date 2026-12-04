@@ -146,6 +146,19 @@ it('records the loop runner\'s kinds and the ones later stories will call, each 
   expect(lines[4]).toMatchObject({ ref: 'decision-2', summary: 'Chose to keep one recorder.' })
 })
 
+it('names the main session on the batch line when the runner gives it, and its home project before it starts', async () => {
+  const running = job()
+  // Before any line: the project job_start will go to, and still no line written.
+  expect(running.plannedHome()).toBe(project)
+  expect(read()).toEqual([])
+  await running.batchAgreed(project, ['epic-a'], 'session-main')
+  await running.batchAgreed(project, ['epic-b'])
+  const batches = read().filter(line => line.kind === 'batch_agreed')
+  expect(batches[0]).toMatchObject({ summary: 'epic-a', dsh_session_id: 'session-main' })
+  expect(batches[1]).not.toHaveProperty('dsh_session_id')
+  expect(running.plannedHome()).toBe(project)
+})
+
 it('tells its home project once job_start is written, and none without one', async () => {
   const running = job()
   expect(await running.homeProject()).toBe(project)

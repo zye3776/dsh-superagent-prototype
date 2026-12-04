@@ -32,6 +32,7 @@ import { FactoryJob } from './job.ts'
 import { FactoryGuardModule, JudgeSessions } from './judge.ts'
 import { MainSessionWatch } from './mainsession.ts'
 import { LoopRunner, LoopTable, LoopTools } from './loop.ts'
+import { DshSessionDelivery, LoopWatcher } from './loopwatch.ts'
 import { JobRecorder } from './records.ts'
 import { ReviewPage, ReviewRoute } from './review.ts'
 import { FactoryRepoSave, GlabProgram, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from './save.ts'
@@ -93,8 +94,17 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   const watch = new MainSessionWatch(job)
   watch.install(ctx)
   // The loop runner (AD-12): the main session's agree_batch, start_loop, finish_loop and stop_batch tools, with the factory's built files beside the job log's.
-  const loop = new LoopRunner({ job, table: LoopTable.beside(config.recordsModule), orca: OrcaLauncher.find(config.review?.orca) })
+  const loopTable = LoopTable.beside(config.recordsModule)
+  const loop = new LoopRunner({ job, table: loopTable, orca: OrcaLauncher.find(config.review?.orca) })
   new LoopTools(loop, id => id === watch.mainSession, id => id.startsWith(JudgeSessions.PREFIX)).install(ctx)
+  // The loop watcher (AD-12, story 8.5): takes up a batch a restart left, then looks at the open run every loop.poll_seconds and tells the main session.
+  const loopWatcher = new LoopWatcher({
+    runner: loop, table: loopTable, job, delivery: new DshSessionDelivery(ctx.sessionController), warn,
+    // Without a working records module there is no job log to take up; the plugin says so once elsewhere.
+    history: { actions: async project => (await records.reader().catch(() => undefined))?.read(project).actions ?? [] },
+    home: () => job.plannedHome(), adopt: id => { watch.adopt(id) }, mainSession: () => watch.mainSession,
+  })
+  ctx.effect(() => loopWatcher.start(), 'factory: loop watcher')
   ctx.effect(() => () => job.stop(), 'factory: job stop')
   const judges = new JudgeSessions(ctx, new FactoryGuardModule(config.guardModule))
   const tokens = new SharedTokenFile(config.tokenFile ?? SharedTokenFile.DEFAULT_PATH)

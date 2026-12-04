@@ -7,6 +7,10 @@
  * - The second case runs on a copy of the testbed in a temporary folder whose loop profile names bypassPermissions: refused, naming the file.
  * - The third case runs only once the testbed is set up: a batch of the two sample epics runs one after the other with real build sessions (it can
  *   take many minutes), the first run's tabs closed before the second run's tab opens. Every tab it opens is closed by its handle at the end.
+ * - The fourth case (story 8.5) runs only once the testbed is set up. For its length it plants a failing `[environment]` probe in the testbed's
+ *   own bmad-loop policy (a git-ignored file it puts back afterwards), so the run pauses on an environment fault with nobody in the session. The
+ *   loop watcher, looking every 2 seconds, must write the `message_in` line within two looks; then DSH "restarts" (a new job, runner and watcher
+ *   on the same job log), the run is stopped, and the new watcher must keep the batch, repeat nothing and tell the stop.
  */
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -15,6 +19,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { FactoryJob } from '../src/factory/job.ts'
 import { LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
+import { LoopWatcher } from '../src/factory/loopwatch.ts'
 import { FactoryRecordsModule, JobRecorder } from '../src/factory/records.ts'
 import { ExecFileRunner, OrcaLauncher } from '../src/factory/talk.ts'
 
@@ -35,7 +40,15 @@ const terminals = (project: string): Terminal[] => {
 const sleep = (ms: number) => new Promise(resolve => { setTimeout(resolve, ms) })
 const recordsModule = () => join(FACTORY, 'lib', 'dist', 'jobLog.js')
 const jobLines = (project: string, jobId: string) => readFileSync(join(project, '.factory', 'actions.jsonl'), 'utf8').trim().split('\n')
-  .map(line => JSON.parse(line) as { job_id: string; kind: string; summary: string }).filter(line => line.job_id === jobId)
+  .map(line => JSON.parse(line) as { job_id: string; kind: string; summary: string; from?: string }).filter(line => line.job_id === jobId)
+/** Waits until `found` gives a value, looking every second, for at most `ms`. */
+const until = async <T>(found: () => T | undefined, ms: number, what: string): Promise<T> => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(1_000)) {
+    const value = found()
+    if (value !== undefined) return value
+  }
+  throw new Error(`${what} did not happen within ${ms / 1000} seconds`)
+}
 
 /** A job log kept in memory, for the copy of the testbed, which no recorder lists. */
 class MemoryJob implements LoopJob {
@@ -136,4 +149,65 @@ describe.skipIf(!LIVE)(title, () => {
     expect((await finish()).batchDone).toBe(true)
     await job.stop()
   }, 3_600_000)
+
+  it.skipIf(!SET_UP)('in the set-up testbed, a pause on an environment fault is in the job log within two looks, and a restart keeps the batch and tells the next change', async () => {
+    const project = realpathSync(TESTBED)
+    const policy = join(project, '.bmad-loop', 'policy.toml')
+    const original = readFileSync(policy, 'utf8')
+    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
+    const table = LoopTable.beside(recordsModule())
+    // The watcher looks every 2 seconds here, not every loop.poll_seconds of the owner's settings.
+    const quick = Object.assign(Object.create(table) as LoopTable, { poll: async () => ({ LoopPollSetting: class { read() { return { seconds: 2 } } } }) })
+    const told: string[] = []
+    const records = new FactoryRecordsModule(recordsModule())
+    const boot = () => {
+      const job = new FactoryJob(new JobRecorder(records, [project]), project, () => {})
+      const runner = new LoopRunner({ job, table, orca, runner: new ExecFileRunner() })
+      runners.push(runner)
+      const watcher = new LoopWatcher({
+        runner, table: quick, job, delivery: { deliver: async (_session, text) => { told.push(text) } },
+        history: { actions: async where => (await records.reader()).read(where).actions }, home: () => job.plannedHome(),
+        adopt: () => {}, mainSession: () => undefined, warn: () => {},
+      })
+      return { job, runner, watcher }
+    }
+    const status = (run: string) => JSON.parse(execFileSync('bmad-loop', ['status', run, '--json'], { cwd: project, encoding: 'utf8' })) as { paused_stage?: string | null; stopped?: boolean }
+    const news = (jobId: string) => jobLines(project, jobId).filter(line => line.kind === 'message_in' && line.from === 'bmad-loop').map(line => line.summary)
+    const stops: (() => void)[] = []
+    writeFileSync(policy, planted)
+    try {
+      const first = boot()
+      await first.runner.agree([EPICS[0]], 'main-live')
+      const started = await first.runner.start(EPICS[0])
+      expect(started.run, 'the run id showed in bmad-loop list').toBeDefined()
+      stops.push(first.watcher.start())
+      const pausedAt = await until(() => (status(started.run!).paused_stage === 'environment' ? Date.now() : undefined), 600_000, 'the environment pause')
+      const line = await until(() => news(first.job.id).find(text => text.includes('stage=environment')), 30_000, 'the message_in line')
+      expect(Date.now() - pausedAt, 'the line came within two looks of 2 seconds (and the time a look takes)').toBeLessThan(2 * 2_000 + 8_000)
+      expect(line).toMatch(/- paused \(story [^)]+\): paused stage=environment story=/)
+      expect(told).toContain(line)
+      stops.pop()!()
+      await first.job.stop()
+
+      // DSH restarts: a new job, runner and watcher on the same job log, while the run stays paused. Then the run is stopped: the next change.
+      const second = boot()
+      stops.push(second.watcher.start())
+      await until(() => (second.runner.running.length > 0 ? true : undefined), 30_000, 'the restore')
+      expect(second.runner.agreed).toEqual([EPICS[0]])
+      expect(second.runner.running[0]).toMatchObject({ run: started.run, handle: started.handle, attach: started.attach })
+      writeFileSync(policy, original)
+      execFileSync('bmad-loop', ['stop', started.run!], { cwd: project, encoding: 'utf8' })
+      const stopped = await until(() => news(second.job.id).find(text => text.includes('- stopped: run stopped')), 120_000, 'the stop message')
+      expect(stopped).not.toContain('stage=environment')
+      expect(news(second.job.id).filter(text => text.includes('stage=environment'))).toEqual([])
+      const done = await second.runner.finish()
+      expect(done.ended).toBe('stopped')
+      expect(done.closed).toEqual([started.handle, started.attach])
+      await second.job.stop()
+    } finally {
+      for (const stop of stops) stop()
+      writeFileSync(policy, original)
+    }
+  }, 900_000)
 })

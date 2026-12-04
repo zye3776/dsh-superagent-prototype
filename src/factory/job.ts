@@ -1,7 +1,7 @@
 /**
  * The job of one run of the factory plugin: from when DSH starts the plugin until it stops it. `FactoryJob` holds the job's `job_id` and is the one
  * caller of `JobRecorder` in the plugin. The plugin's own code calls it at each place the super agent acts: the `/assess` route after a decision
- * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), the loop runner for an agreed batch, each command it runs and each tab
+ * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), the loop watcher for a run's news (`messageIn`), the loop runner for an agreed batch, each command it runs and each tab
  * it opens (`batchAgreed`, `batchStopped`, `loopCommand`, `sessionStarted`, `loop.ts`), and the plugin's cleanup (`stop`). The calls for a steered session and a
  * technical fork's answer are ready for the stories that will make them.
  * This file imports only Node's own modules and `records.ts`, and uses only TypeScript that Node can strip (no constructor parameter properties),
@@ -75,9 +75,12 @@ export class FactoryJob {
   sessionStarted(project: string, handle: string): Promise<void> {
     return this.step({ kind: 'session_start', project, summary: handle })
   }
-  /** The batch the owner agreed for `project`: the epic slugs in their agreed order, which are the line's summary. */
-  batchAgreed(project: string, epics: readonly string[]): Promise<void> {
-    return this.step({ kind: 'batch_agreed', project, summary: epics.join(', ') })
+  /**
+   * The batch the owner agreed for `project`: the epic slugs in their agreed order, which are the line's summary. `sessionId` is the main session it
+   * was agreed in, which the loop watcher wakes with a run's news, also after a restart (`loopwatch.ts`).
+   */
+  batchAgreed(project: string, epics: readonly string[], sessionId?: string): Promise<void> {
+    return this.step({ kind: 'batch_agreed', project, summary: epics.join(', '), dshSessionId: sessionId })
   }
   /** The owner ended the batch of `project`: no further epic of it starts. `summary` says which batch. */
   batchStopped(project: string, summary: string): Promise<void> {
@@ -94,6 +97,14 @@ export class FactoryJob {
   async homeProject(): Promise<string | undefined> {
     await this.enqueue(async () => {})
     return this.home
+  }
+  /**
+   * The project the job's own lines go to, without starting the job: the one `job_start` went to once it is written, else the one it would go to.
+   * The loop watcher reads the job log there when DSH starts, before the main session is known, so `job_start` can still carry that session.
+   */
+  plannedHome(): string | undefined {
+    if (this.started) return this.home
+    try { return this.folder === undefined ? undefined : this.recorder.homeOf(this.folder) } catch { return undefined }
   }
   /** A message the super agent sent to steer a running session in `project`. */
   sessionSteered(project: string, summary: string): Promise<void> {

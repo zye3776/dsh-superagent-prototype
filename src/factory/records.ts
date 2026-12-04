@@ -19,7 +19,8 @@ export type JobLogKind = 'job_start' | 'job_stop' | 'permission_answer' | 'fork_
   | 'batch_agreed' | 'batch_stopped' | 'loop_command'
 /**
  * One line of `actions.jsonl`, the job log, in the shape the factory's `lib/jobLog` checks. Which optional fields a line may or must have depends on its kind:
- * `ref` on the two answer kinds, `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`.
+ * `ref` on the two answer kinds, `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`, and `dsh_session_id`
+ * on `batch_agreed` (the main session the batch was agreed in).
  */
 export interface JobLogLine {
   ts: string; project: string; job_id: string; step_id: string; kind: JobLogKind; summary: string
@@ -299,6 +300,11 @@ export class JobRecorder {
     // A log that fails must not stop DSH either.
     try { warn(`No job_start line was written: ${reason}`) } catch { /* nothing more can be said */ }
     return undefined
+  }
+  /** The project `start` would write the `job_start` line to for `folder`, without writing anything: a listed project with its `.factory/` folder. */
+  homeOf(folder: string): string | undefined {
+    const project = this.listed(folder)
+    return project !== undefined && FactoryRecordFile.hasFolder(project) ? project : undefined
   }
   /** The listed project that `folder` is, or `undefined`. Compared as the system names each folder, so `/tmp/x` and `/private/tmp/x` are one folder on macOS. */
   private listed(folder: string): string | undefined {

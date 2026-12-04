@@ -1405,7 +1405,7 @@ export class LoopRunner {
     const project = await this.project()
     await this.ready(project, LoopCommands, table)
     const before = await this.listed(project, LoopCommands, table)
-    const busy = before.find(each => !LoopRunner.OVER.includes(each.status))
+    const busy = await this.liveRun(project, LoopCommands, table, before)
     if (busy !== undefined) throw new LoopRefusal(`The run ${busy.run_id} is ${busy.status} in ${project}: one run at a time, so ${epic} does not start`)
     const dry = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('dry-run', { epic })))
     if (!dry.ok) throw new LoopRefusal(`The dry run of ${epic} failed, so no run starts: ${LoopRunner.clip(dry.error, 600)}`)
@@ -1452,6 +1452,20 @@ export class LoopRunner {
     const runs = answer.ok ? LoopRunner.runsOf(answer.stdout) : undefined
     if (runs === undefined) throw new LoopRefusal(`bmad-loop list could not be read in ${project}, so a live run there cannot be ruled out and nothing starts`)
     return runs
+  }
+
+  /**
+   * The first listed run that is still live, or `undefined`. bmad-loop lists a run that was stopped while it was paused as `paused` (its `runs._classify`
+   * checks paused before stopped), so a listed run that is not over has its `status --json` read: one that says `stopped: true` is over. A status that
+   * cannot be read leaves the run live, since a live run could not be ruled out. These reads are not job log lines.
+   */
+  private async liveRun(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable, runs: readonly ListedRun[]): Promise<ListedRun | undefined> {
+    for (const run of runs.filter(each => !LoopRunner.OVER.includes(each.status))) {
+      const answer = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('status', { run: run.run_id })), false)
+      const status = answer.ok ? LoopRunner.json(answer.stdout) : undefined
+      if (status?.stopped !== true) return run
+    }
+    return undefined
   }
 
   /** The id of the run that appeared since `known`, read from `bmad-loop list` a few times; `undefined` when none appeared. */

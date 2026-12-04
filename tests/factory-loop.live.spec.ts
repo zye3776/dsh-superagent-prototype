@@ -6,7 +6,9 @@
  *   with the missing `.bmad-loop/` named and no tab opened; once it is set up, that case is skipped.
  * - The second case runs on a copy of the testbed in a temporary folder whose loop profile names bypassPermissions: refused, naming the file.
  * - The third case runs only once the testbed is set up: a batch of the two sample epics runs one after the other with real build sessions (it can
- *   take many minutes), the first run's tabs closed before the second run's tab opens. Every tab it opens is closed by its handle at the end.
+ *   take many minutes), the first run's tabs closed before the second run's tab opens. Each run pauses at its epic's boundary; the test clears that
+ *   pause as the super agent does, with a recorded decision and resume, so nobody resumes a run by hand (story 8.14). Every tab it opens is closed
+ *   by its handle at the end.
  * - The fourth case (story 8.5) runs only once the testbed is set up. For its length it plants a failing `[environment]` probe in the testbed's
  *   own bmad-loop policy (a git-ignored file it puts back afterwards), so the run pauses on an environment fault with nobody in the session. The
  *   loop watcher, looking every 2 seconds, must write the `message_in` line within two looks; then DSH "restarts" (a new job, runner and watcher
@@ -128,7 +130,8 @@ describe.skipIf(!LIVE)(title, () => {
 
   it.skipIf(!SET_UP)('in the set-up testbed, a batch of two epics runs one after the other, the first run\'s tabs closed before the second starts', async () => {
     const project = realpathSync(TESTBED)
-    const job = new FactoryJob(new JobRecorder(new FactoryRecordsModule(recordsModule()), [project]), project, () => {})
+    const records = new FactoryRecordsModule(recordsModule())
+    const job = new FactoryJob(new JobRecorder(records, [project]), project, () => {}, undefined, undefined, new LoopDecisionWriter(records))
     const runner = new LoopRunner({ job, table: LoopTable.beside(recordsModule()), orca, runner: new ExecFileRunner() })
     runners.push(runner)
     await runner.agree(EPICS)
@@ -137,20 +140,37 @@ describe.skipIf(!LIVE)(title, () => {
     expect(first.attach).toBeDefined()
     await expect(runner.start(EPICS[1])).rejects.toThrow('one run at a time')
 
+    // Each run pauses at its epic's boundary ("close the epic, then resume"). The test clears that pause as the super agent does (story 8.7):
+    // a recorded decision, then resume under its id, which opens a tab that `finish` closes with the run's own.
+    const resumed: string[] = []
+    const status = (run: string) => JSON.parse(execFileSync('bmad-loop', ['status', run, '--json'], { cwd: project, encoding: 'utf8' })) as { paused_stage?: string | null }
     const finish = async () => {
       for (let tries = 0; tries < 120; tries++) {
         try { return await runner.finish() } catch (error) {
           if (!(error as Error).message.includes('has not finished')) throw error
+          const run = runner.running[0]?.run
+          if (run !== undefined && status(run).paused_stage === 'epic-boundary') {
+            const decision = await runner.decide({
+              blocker: 'paused at epic-boundary: the epic is done and awaits closure', background: (await runner.readRun('status')).slice(0, 2_000),
+              options: ['resume, so the run finishes', 'leave it for the owner'], choice: 'resume, so the run finishes',
+              reason: 'Every story of the sample epic is built; nothing is left to close by hand in the testbed.',
+            })
+            const cleared = await runner.clear(decision.decision_id, 'resume')
+            if (cleared.handle !== undefined) resumed.push(cleared.handle)
+            continue
+          }
           await sleep(15_000)
         }
       }
       throw new Error('the run did not finish within 30 minutes')
     }
     const done = await finish()
-    expect(done.closed).toEqual([first.handle, first.attach])
+    expect(done.closed).toEqual([first.handle, first.attach, ...resumed])
+    resumed.length = 0
     for (const handle of done.closed) expect(terminals(project).some(terminal => terminal.handle === handle)).toBe(false)
     expect(done.next?.epic).toBe(EPICS[1])
     const kinds = jobLines(project, job.id).map(line => `${line.kind} ${line.summary}`)
+    expect(kinds, 'the end-of-epic pause was decided and recorded, not resumed by hand').toContain('loop_decision paused at epic-boundary: the epic is done and awaits closure: resume, so the run finishes')
     const closeAttach = kinds.indexOf(`loop_command orca terminal close --terminal ${first.attach} --tab`)
     const secondRun = kinds.indexOf(`loop_command bmad-loop run --epic ${EPICS[1]}`)
     expect(closeAttach).toBeGreaterThan(-1)

@@ -220,8 +220,13 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     savedHome = process.env.HOME
     process.env.HOME = home
     // A ready project: the factory's own loop settings when the real files are used, an empty .bmad-loop/ for the stand-in.
-    if (FACTORY !== '') cpSync(join(FACTORY, 'tools', 'loop-policy'), join(project, '.bmad-loop'), { recursive: true })
-    else mkdirSync(join(project, '.bmad-loop'))
+    // The real files also want the render step's allow rule in the project's settings (story 8.14).
+    if (FACTORY !== '') {
+      cpSync(join(FACTORY, 'tools', 'loop-policy'), join(project, '.bmad-loop'), { recursive: true })
+      mkdirSync(join(project, '.claude'))
+      const render = `Bash(uv run --no-cache "${join(project, '_bmad', 'scripts', 'render_skill.py')}" *)`
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: [render] } }))
+    } else mkdirSync(join(project, '.bmad-loop'))
     job = new FakeJob(project)
     world = new World(project)
     world.stories = { 'epic-one': 2, 'epic-two': 2, 'epic-empty': 0 }
@@ -340,6 +345,36 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     world.runs = [{ run_id: '20261204-010825-18eb', status: 'finished' }, { run_id: '20261204-024037-a41e', status: 'paused' }]
     await runner.agree(['epic-one'])
     await expect(runner.start('epic-one')).rejects.toThrow('The run 20261204-024037-a41e is paused in')
+    expect(world.calls.some(call => call.line.includes('dry-run') || call.line.includes('terminal create'))).toBe(false)
+  })
+
+  // Only the factory's real readiness check reads the render rule; the stand-in does not (story 8.14).
+  it('refuses to start, naming the settings file and the rule, when the render step is not allowed (real files)', async () => {
+    if (FACTORY === '' || !jobLogFile.startsWith(FACTORY)) return
+    rmSync(join(project, '.claude'), { recursive: true, force: true })
+    await runner.agree(['epic-one'])
+    const refusal = await runner.start('epic-one').then(() => 'started', (error: Error) => error.message)
+    expect(refusal).toContain(`${join(project, '.claude', 'settings.json')} does not allow bmad-build's render step`)
+    expect(refusal).toContain(`Bash(uv run --no-cache "${join(project, '_bmad', 'scripts', 'render_skill.py')}" *)`)
+    expect(world.calls.some(call => call.line.includes('terminal create'))).toBe(false)
+  })
+
+  // bmad-loop lists a run stopped while it was paused as paused; its status says stopped (story 8.14).
+  it('starts when the only listed run was stopped while paused, reading its status without a job log line', async () => {
+    world.runs = [{ run_id: '20261204-090324-8ddb', status: 'paused' }]
+    world.paused.set('20261204-090324-8ddb', { paused_stage: 'environment', stopped: true })
+    await runner.agree(['epic-one'])
+    const run = await runner.start('epic-one')
+    expect(run.run).toBeDefined()
+    expect(world.calls.map(call => call.line)).toContain('bmad-loop status 20261204-090324-8ddb --json')
+    expect(job.commands).not.toContain('bmad-loop status 20261204-090324-8ddb --json')
+  })
+
+  it('still refuses when the listed run\'s status cannot be read: a live run cannot be ruled out', async () => {
+    world.runs = [{ run_id: '20261204-090324-8ddb', status: 'paused' }]
+    world.failing.set('bmad-loop status 20261204-090324-8ddb --json', 'no such run')
+    await runner.agree(['epic-one'])
+    await expect(runner.start('epic-one')).rejects.toThrow('The run 20261204-090324-8ddb is paused in')
     expect(world.calls.some(call => call.line.includes('dry-run') || call.line.includes('terminal create'))).toBe(false)
   })
 

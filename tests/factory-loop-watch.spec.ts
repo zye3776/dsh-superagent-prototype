@@ -219,8 +219,13 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
     home = mkdtempSync(join(tmpdir(), 'factory-loop-watch-home-'))
     savedHome = process.env.HOME
     process.env.HOME = home
-    if (FACTORY !== '') cpSync(join(FACTORY, 'tools', 'loop-policy'), join(project, '.bmad-loop'), { recursive: true })
-    else mkdirSync(join(project, '.bmad-loop'))
+    // The real files also want the render step's allow rule in the project's settings (story 8.14).
+    if (FACTORY !== '') {
+      cpSync(join(FACTORY, 'tools', 'loop-policy'), join(project, '.bmad-loop'), { recursive: true })
+      mkdirSync(join(project, '.claude'))
+      const render = `Bash(uv run --no-cache "${join(project, '_bmad', 'scripts', 'render_skill.py')}" *)`
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: [render] } }))
+    } else mkdirSync(join(project, '.bmad-loop'))
     world = new World(project)
     delivery = new FakeDelivery()
     warnings = []

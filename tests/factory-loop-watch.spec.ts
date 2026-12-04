@@ -25,6 +25,8 @@ const COMMANDS = `const ROWS = {
   helper: ['claude', '--permission-mode', 'default', 'Read the file operator-<run>/helper-<number>.md in the folder of epic <epic>, do what it says, write your result to helper-<number>-result.md beside it, and end.'],
   resume: ['bmad-loop', 'resume', '<run>'], 'resume-accept-baseline': ['bmad-loop', 'resume', '<run>', '--accept-baseline'],
   'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'], confirm: ['bmad-loop', 'confirm', '<story>', '--yes', '--reverify'],
+  'resolve-resume': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--no-interactive', '--resume'],
+  'resolve-abandon': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--abandon'],
 }
 const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
@@ -39,7 +41,7 @@ export class LoopCommands {
       if (typeof value !== 'string' || !PLACES[place].test(value)) refuse('The value for ' + place + ' is not a plain ' + place + ' name')
       return value
     }))
-    return { name, argv, tab: ['run', 'attach', 'helper', 'resume', 'resume-accept-baseline', 'resolve-reverify'].includes(name), values: { ...values } }
+    return { name, argv, tab: ['run', 'attach', 'helper', 'resume', 'resume-accept-baseline', 'resolve-reverify', 'resolve-resume', 'resolve-abandon'].includes(name), values: { ...values } }
   }
   tabOpen(root, title, argv) { return ['orca', 'terminal', 'create', '--worktree', 'path:' + root, '--title', title, '--command', argv.join(' '), '--json'] }
 }
@@ -585,13 +587,13 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       }
     })
 
-    it('says a pause that is not mechanical is not cleared alone, and adds nothing to a finished run', async () => {
+    it('says a ticket marked for a person is the owner\'s, and adds nothing to a finished run', async () => {
       const { job, runner, watcher } = boot()
       await started(runner)
-      world.set(world.last, { status: 'paused', paused_stage: 'spec-approval', paused_story_key: '1.2', paused_reason: 'checkpoint' })
+      world.set(world.last, { status: 'paused', paused_stage: 'ticket-hitl', paused_story_key: '1.2', paused_reason: 'hitl' })
       watcher.start()
       await poll()
-      expect(job.news[0]).toContain(`  What to do: ${LoopBlockerGuide.NOT_MECHANICAL}`)
+      expect(job.news[0]).toContain(`  What to do: ${LoopBlockerGuide.HITL}`)
       // Nothing there to clear alone, so no order to clear it in.
       expect(job.news[0]).not.toContain(LoopBlockerGuide.ORDER)
       world.set(world.last, { status: 'finished', finished: true, paused_stage: null, paused_story_key: null })
@@ -600,7 +602,18 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       expect(job.news[1]).not.toContain(LoopBlockerGuide.ORDER)
     })
 
+    it('tells a judgement pause with the team route and the order to act in (story 8.8)', async () => {
+      const { job, runner, watcher } = boot()
+      await started(runner)
+      world.set(world.last, { status: 'paused', paused_stage: 'spec-approval', paused_story_key: '1.2', paused_reason: 'checkpoint' })
+      watcher.start()
+      await poll()
+      expect(job.news[0]).toContain(`  What to do: ${LoopBlockerGuide.CHECKPOINT}`)
+      expect(job.news[0]).toContain(LoopBlockerGuide.ORDER)
+    })
+
     it('after a restart, still clears under a decision recorded before it, and closes the resume tab with the run', async () => {
+
       const before = boot()
       await started(before.runner)
       const run = world.last
@@ -668,7 +681,42 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       expect(delivery.told.at(-1)!.text).toContain('helper 1 finished')
     })
 
+    it('after a restart, knows a team meeting at work as a meeting, and tells its end with the next step (story 8.8)', async () => {
+      const before = boot()
+      await started(before.runner)
+      const meeting = await before.runner.callTeam({ question: 'Add a heading?', evidence: 'The spec is silent.' })
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.helperAtWork).toMatchObject({ number: 1, kind: 'meeting', handle: meeting.handle })
+      writeFileSync(meeting.resultFile, 'the views')
+      after.watcher.start()
+      await poll()
+      expect(delivery.told.at(-1)!.text).toContain('team meeting (helper 1) finished')
+      expect(delivery.told.at(-1)!.text).toContain(LoopRunner.NEXT.meeting)
+    })
+
+    it('after a restart, keeps a re-arm (resolve-resume) and an abandon tab with the run, and closes them with it (story 8.8)', async () => {
+      const before = boot()
+      await started(before.runner)
+      const run = world.last
+      world.set(run, { status: 'paused', paused_stage: 'escalation', paused_story_key: '1.2' })
+      const { decision_id: id } = await before.runner.decide({ blocker: 'spec gap', background: 'silent spec', options: ['add it'], choice: 'add it', reason: 'the PRD asks', story: '1.2' })
+      const marker = LoopRunner.resolutionFile(project, run, '1.2')
+      mkdirSync(join(marker, '..'), { recursive: true })
+      writeFileSync(marker, '{"story_key":"1.2","decision":"add it"}')
+      const rearmed = await before.runner.clear(id, 'resolve-resume', '1.2')
+      const dropped = await before.runner.clear(id, 'resolve-abandon', '1.3')
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.running[0]?.tabs).toEqual([rearmed.handle, dropped.handle])
+      world.set(run, { status: 'finished', finished: true, paused_stage: null })
+      expect((await after.runner.finish()).closed).toEqual(expect.arrayContaining([rearmed.handle, dropped.handle]))
+    })
+
     it('after a restart, takes up no helper whose tab was already closed', async () => {
+
       const before = boot()
       await started(before.runner)
       const helper = await before.runner.startHelper(TASK)

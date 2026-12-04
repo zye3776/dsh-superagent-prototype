@@ -193,8 +193,9 @@ export class LoopWatcher {
       given.add(what)
       return [line, again ? '  What to do: as above, the same pause.' : `  What to do: ${what}`]
     })]
-    // The order to act in, only when a pause there is one the super agent may clear alone.
-    if ([...given].some(what => what !== LoopBlockerGuide.NOT_MECHANICAL)) message.push(LoopBlockerGuide.ORDER)
+    // The order to act in, only when a pause there is one the super agent acts on itself.
+    if ([...given].some(what => LoopBlockerGuide.acts(what))) message.push(LoopBlockerGuide.ORDER)
+
     if (close) {
       try {
         message.push(`The factory closed it: ${LoopTools.finished(await this.options.runner.finish())}`)

@@ -15,6 +15,10 @@
  *   (the fix a helper would make), then the runner reads the run, records the decision and clears it with `resume`. The run must move again, and
  *   the testbed's `loop-decisions.jsonl` must hold one line for it, no team, by the super agent, with its `loop_decision` job log line before the
  *   resume's `loop_command` line.
+ * - The judgement-call case (story 8.8) runs only once the testbed is set up: the same planted probe pauses the run, and the runner calls the decision
+ *   team on a question about it. A real helper, Claude Code with permission prompts on (so DSH with the factory plugin must be running for the judge to
+ *   answer its requests), holds the party-mode meeting and writes the result; the runner records the decision with the four views from it, then a
+ *   carry-out helper appends the memlog line. The testbed's memlog, policy and operator folder are put back afterwards.
  */
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -320,4 +324,57 @@ describe.skipIf(!LIVE)(title, () => {
       await job.stop()
     }
   }, 900_000)
+
+  it.skipIf(!SET_UP)('in the set-up testbed, the team meets in a helper with prompts on, and the decision holds its four views and a memlog line', async () => {
+    const project = realpathSync(TESTBED)
+    const policy = join(project, '.bmad-loop', 'policy.toml')
+    const original = readFileSync(policy, 'utf8')
+    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
+    const memlog = join(LoopRunner.epicFolder(project, EPICS[0]!), '.memlog.md')
+    const memlogBefore = existsSync(memlog) ? readFileSync(memlog, 'utf8') : undefined
+    const records = new FactoryRecordsModule(recordsModule())
+    const job = new FactoryJob(new JobRecorder(records, [project]), project, () => {}, undefined, undefined, new LoopDecisionWriter(records))
+    const runner = new LoopRunner({ job, table: LoopTable.beside(recordsModule()), orca, runner: new ExecFileRunner() })
+    runners.push(runner)
+    const status = (run: string) => JSON.parse(execFileSync('bmad-loop', ['status', run, '--json'], { cwd: project, encoding: 'utf8' })) as { paused_stage?: string | null }
+    const finished = async () => {
+      await until(() => (existsSync(runner.helperAtWork!.resultFile) ? true : undefined), 1_200_000, 'the helper\'s result file')
+      // The watcher's look, by hand: it closes the helper's tab once its result is there.
+      for (const end = Date.now() + 60_000; Date.now() < end; await sleep(1_000)) if (await runner.helperLook() !== undefined) return
+      throw new Error('the helper\'s tab did not close within 60 seconds')
+
+    }
+    let run: string | undefined
+    let operator: string | undefined
+    writeFileSync(policy, planted)
+    try {
+      await runner.agree([EPICS[0]], 'main-live')
+      run = (await runner.start(EPICS[0])).run
+      expect(run, 'the run id showed in bmad-loop list').toBeDefined()
+      await until(() => (status(run!).paused_stage === 'environment' ? true : undefined), 600_000, 'the environment pause')
+      const evidence = await runner.readRun('status')
+      const meeting = await runner.callTeam({ question: 'The run paused because the [environment] probe `false` failed. Should the probe be put back and the run resumed, or left for the owner?', evidence })
+      operator = join(meeting.taskFile, '..')
+      await finished()
+      const decision = await runner.decide({
+        blocker: 'paused at environment: the [environment] probe failed', background: evidence.slice(0, 2_000), meeting: meeting.number, option: 1,
+        choice: 'put the probe back, then resume', reason: 'The probe was planted to fail; the story is not at fault.', against_team: 'The guideline puts a planted fault right first.',
+      })
+      expect(decision.team.map(member => member.role)).toEqual(['architect', 'product_owner', 'developer', 'product_manager'])
+      for (const member of decision.team) expect(member.view).toMatch(/^Leans to option [0-9]+: \S/)
+      await runner.carryOut(decision.decision_id, 'Nothing in the project changes: only append the memlog line.')
+      await finished()
+      expect(readFileSync(memlog, 'utf8')).toContain(decision.decision_id)
+    } finally {
+      writeFileSync(policy, original)
+      if (memlogBefore === undefined) rmSync(memlog, { force: true }); else writeFileSync(memlog, memlogBefore)
+      if (run !== undefined) execFileSync('bmad-loop', ['stop', run], { cwd: project, encoding: 'utf8' })
+      await runner.finish().catch(() => {})
+      if (runner.helperAtWork !== undefined) await runner.close(runner.helperAtWork.handle).catch(() => {})
+      if (operator !== undefined) rmSync(operator, { recursive: true, force: true })
+      await job.stop()
+    }
+  }, 2_700_000)
 })
+

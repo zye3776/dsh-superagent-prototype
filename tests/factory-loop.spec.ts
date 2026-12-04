@@ -4,7 +4,9 @@
  * `lib/dist/loopCommands.js`, `loopReady.js` and `loopWatch.js`; when ZEES_FACTORY_DIR says where the factory is, every case runs again with the real
  * built files (the project is then a temporary folder holding the factory's own loop settings, and the home folder a temporary one).
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+
+
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -22,6 +24,8 @@ const COMMANDS = `const ROWS = {
   confirm: ['bmad-loop', 'confirm', '<story>', '--yes', '--reverify'], 'decisions-list': ['bmad-loop', 'decisions', '--list', '--json'],
   resume: ['bmad-loop', 'resume', '<run>'], 'resume-accept-baseline': ['bmad-loop', 'resume', '<run>', '--accept-baseline'],
   'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'],
+  'resolve-resume': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--no-interactive', '--resume'],
+  'resolve-abandon': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--abandon'],
 }
 const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
@@ -37,7 +41,7 @@ export class LoopCommands {
       return value
     }))
     for (const place of Object.keys(values)) if (!row.some(arg => arg.includes('<' + place + '>'))) refuse('The command ' + name + ' has no place for ' + place)
-    return { name, argv, tab: ['run', 'attach', 'helper', 'resume', 'resume-accept-baseline', 'resolve-reverify'].includes(name), values: { ...values } }
+    return { name, argv, tab: ['run', 'attach', 'helper', 'resume', 'resume-accept-baseline', 'resolve-reverify', 'resolve-resume', 'resolve-abandon'].includes(name), values: { ...values } }
   }
   tabOpen(root, title, argv) { return ['orca', 'terminal', 'create', '--worktree', 'path:' + root, '--title', title, '--command', argv.join(' '), '--json'] }
 }
@@ -851,10 +855,300 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(await tools.clear('main-1', { decision_id: 'nope', row: 'resume' })).toMatch(/^Refused: No decision with that id/)
     })
 
-    it('registers eight tools, the three new ones among them', () => {
+    it('registers ten tools, the three of story 8.7 and the two of story 8.8 among them', () => {
       const names: string[] = []
       new LoopTools(runner, () => true, () => false).attach({ id: 'a', session: { id: 'main-1' }, ctx: { tools: { register: (tool: { name: string }) => { names.push(tool.name) } } } } as never)
-      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker'])
+      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision'])
+    })
+
+    describe('a judgement call (story 8.8)', () => {
+      const ASK = { question: 'Should GOODBYE.md get a "# Goodbye" heading the spec does not ask for?', evidence: 'paused_reason: CRITICAL escalation: the spec says nothing of a heading; the PRD FR-2 says every page has one.', story: '1.2' }
+      const epicFolder = () => join(project, '_bmad-output', 'initiative-x', 'tickets', 'epic-one')
+      /** A meeting result in the fork's shape: `leanings` gives each member's option, in the order architect, product owner, developer, product manager. */
+      const result = (leanings: number[], drop?: string) => [
+        '## Question', 'Should GOODBYE.md get a heading?', '', '## Options', '1. Add the heading: follows the PRD, goes beyond the spec.', '2. Leave it out: follows the spec, breaks PRD FR-2.', '3. Ask the owner.', '',
+        ...LoopRunner.TEAM.filter(({ role }) => role !== drop).flatMap(({ role }, index) => [`## ${role}`, `Leans to: ${leanings[index]}`, `The ${role} view, checked against the files.`, '']),
+        '## Decision', 'None. The team does not decide; the super agent decides.', '',
+      ].join('\n')
+      /** A spec-gap pause of story 1.2 with the epic's folder made, and a team meeting held whose result is `text`; its number. */
+      const met = async (text: string | undefined) => {
+        mkdirSync(epicFolder(), { recursive: true })
+        const run = await paused('escalation', '1.2', [{ story_key: '1.2', phase: 'escalated' }])
+        const meeting = await runner.callTeam(ASK)
+        writeFileSync(meeting.resultFile, text ?? 'gone')
+        await runner.helperLook()
+        // No text: the meeting ended (its tab is closed) and its result is gone.
+        if (text === undefined) rmSync(meeting.resultFile)
+        return { run, meeting }
+      }
+      const TEAM_DECISION = { blocker: 'paused at escalation: spec gap on story 1.2', background: 'The spec is silent on a heading; the PRD asks for one.', choice: 'Add the heading', reason: 'The PRD rules every page; the spec only forgot it.', story: '1.2' }
+
+      it('calls the team in a helper whose task the fork writes: party mode, the four roles, the result shape, the question and the evidence', async () => {
+        mkdirSync(epicFolder(), { recursive: true })
+        const run = await paused('escalation', '1.2')
+        const meeting = await runner.callTeam(ASK)
+        expect(meeting).toMatchObject({ number: 1, kind: 'meeting', handle: 'term_tab-3' })
+        const task = readFileSync(meeting.taskFile, 'utf8')
+        expect(task.split('\n')[0]).toBe(`# Team meeting (helper 1) for epic-one, bmad-loop run ${run}`)
+        for (const part of ['`bmad-party-mode`', '`--non-interactive --mode subagent`', 'the architect (Winston), the product owner (Sofia), the developer (Amelia), the product manager (John)', 'You decide nothing',
+          join(epicFolder(), '.memlog.md'), 'Story: 1.2', ASK.question, ASK.evidence, 'helper-1-result.md', '## Options', 'Leans to:', 'None. The team does not decide; the super agent decides.']) {
+          expect(task).toContain(part)
+        }
+        for (const { role } of LoopRunner.TEAM) expect(task).toContain(`## ${role}\nLeans to:`)
+        expect(job.lines.slice(-2).map(line => line.kind)).toEqual(['loop_command', 'session_start'])
+        // The team meets in the 8.6 helper row: Claude Code with prompts on.
+        expect(job.commands.at(-1)).toMatch(/^claude --permission-mode default /)
+        expect(world.calls.at(-1)!.line).not.toContain('GOODBYE')
+      })
+
+      it.each([
+        [{ ...ASK, question: ' ' }, 'A team meeting needs the question'],
+        [{ ...ASK, evidence: undefined }, 'A team meeting needs the evidence'],
+        [{ ...ASK, story: '../x' }, 'story'],
+      ])('refuses a meeting with no question, no evidence or a bad story, writing nothing (%#)', async (ask, said) => {
+        mkdirSync(epicFolder(), { recursive: true })
+        await paused('escalation', '1.2')
+        const calls = world.calls.length
+        await expect(runner.callTeam(ask)).rejects.toThrow(said)
+        expect(world.calls.length).toBe(calls)
+        expect(runner.helperAtWork).toBeUndefined()
+      })
+
+      it('refuses a meeting with no open run, or while a helper is at work', async () => {
+        await expect(runner.callTeam(ASK)).rejects.toThrow('No bmad-loop run of this job is open')
+        mkdirSync(epicFolder(), { recursive: true })
+        await paused('escalation', '1.2')
+        await runner.startHelper('fix a file')
+        await expect(runner.callTeam(ASK)).rejects.toThrow('Helper 1 is still at work')
+      })
+
+      it('tells the meeting\'s end with the next step: decide with the meeting, by the guideline', async () => {
+        mkdirSync(epicFolder(), { recursive: true })
+        await paused('escalation', '1.2')
+        const meeting = await runner.callTeam(ASK)
+        writeFileSync(meeting.resultFile, result([1, 1, 1, 2]))
+        const news = await runner.helperLook()
+        expect(news?.text).toContain('team meeting (helper 1) finished; its tab term_tab-3 is closed')
+        expect(news?.text).toContain(LoopRunner.NEXT.meeting)
+      })
+
+      it('records the decision with the four views taken from the meeting\'s result, the meeting\'s options, and the lines it contradicts', async () => {
+        const { run } = await met(result([1, 1, 2, 1]))
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1, contradicts: ['PRD FR-2: every page has a heading'] })
+        expect(line).toMatchObject({ run, story: '1.2', by: 'super_agent', contradicts: ['PRD FR-2: every page has a heading'], critical: false, reason: TEAM_DECISION.reason })
+        expect(line.options).toEqual(['Add the heading: follows the PRD, goes beyond the spec.', 'Leave it out: follows the spec, breaks PRD FR-2.', 'Ask the owner.'])
+        expect(line.team).toEqual([
+          { role: 'architect', view: 'Leans to option 1: The architect view, checked against the files.' },
+          { role: 'product_owner', view: 'Leans to option 1: The product_owner view, checked against the files.' },
+          { role: 'developer', view: 'Leans to option 2: The developer view, checked against the files.' },
+          { role: 'product_manager', view: 'Leans to option 1: The product_manager view, checked against the files.' },
+        ])
+        expect(job.decisions).toEqual([line])
+        // Options given with a meeting are the ones recorded, in place of the meeting's (the plan's matrix: "the given ones or else the meeting's").
+        expect((await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 0, options: ['Split the story'], against_team: 'A smaller story is safer.' })).options).toEqual(['Split the story'])
+      })
+
+      it('reads a meeting result the way a model writes it: headings by title or persona, bold or same-line leanings, sub-headings and long options', () => {
+        const text = [
+          '### Options:', '**1.** Add the heading', '   because the PRD asks for one', '   1. a note under it, not an option', '- Option 2: Leave it out', '',
+          '## Architect (Winston)', '**Leans to:** 1', 'The PRD rules.', '', '## Risks', 'A risk the architect sees.', '',
+          '## Product Owner', 'Leans toward option 2 — the spec is what was agreed.', '',
+          '## Amelia, developer', 'Leans to: **2**', 'Smaller change.', '',
+          '## product-manager', 'Leaning to #1: users expect a heading.', '',
+          '## Decision', 'None. The team does not decide; the super agent decides.',
+        ].join('\n')
+        const meeting = LoopRunner.meetingOf(text, 1)
+        expect(meeting.options).toEqual(['Add the heading because the PRD asks for one 1. a note under it, not an option', 'Leave it out'])
+        expect(meeting.team).toEqual([
+          { role: 'architect', option: 1, view: 'The PRD rules.\n\n## Risks\nA risk the architect sees.' },
+          { role: 'product_owner', option: 2, view: 'the spec is what was agreed.' },
+          { role: 'developer', option: 2, view: 'Smaller change.' },
+          { role: 'product_manager', option: 1, view: 'users expect a heading.' },
+        ])
+      })
+
+      it.each([
+        [['## Options', '1. A', '3. B'], 'does not number its options 1, 2, 3 in order'],
+        [['## Options', ...Array.from({ length: LoopRunner.MAX_OPTIONS + 1 }, (_, at) => `${at + 1}. option ${at + 1}`)], `lists more than ${LoopRunner.MAX_OPTIONS} options`],
+      ])('refuses options out of order or too many (%#)', (lines, said) => {
+        expect(() => LoopRunner.meetingOf(lines.join('\n'), 1)).toThrow(said)
+      })
+
+      it('takes a decision that goes against a PRD line all the same, naming the line', async () => {
+        await met(result([2, 2, 2, 2]))
+        const line = await runner.decide({ ...TEAM_DECISION, choice: 'Leave it out', meeting: 1, option: 2, contradicts: ['PRD FR-2: every page has a heading'] })
+        expect(line.contradicts).toEqual(['PRD FR-2: every page has a heading'])
+        expect(job.lines.at(-1)).toMatchObject({ kind: 'loop_decision', ref: line.decision_id })
+      })
+
+      it('asks why when the choice goes against 3 or 4 of the members, and says so in the reason', async () => {
+        await met(result([2, 2, 1, 2]))
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })).rejects.toThrow('3 of 4 members lean to option 2 and your choice is not it: say why in against_team')
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1, against_team: '  ' })).rejects.toThrow('say why in against_team')
+        // A way none of the members named goes against the majority too.
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 0 })).rejects.toThrow('say why in against_team')
+        expect(job.decisions).toEqual([])
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1, against_team: 'The guideline puts the PRD first.' })
+        expect(line.reason).toBe(`${TEAM_DECISION.reason}\nAgainst the team's majority (option 2, 3 of 4): The guideline puts the PRD first.`)
+        expect((await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 2 })).reason).toBe(TEAM_DECISION.reason)
+      })
+
+      it.each([[[1, 1, 2, 2]], [[1, 2, 3, 1]]])('needs no reason against the team when it has no majority (%j)', async leanings => {
+        await met(result(leanings))
+        expect((await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 3 })).reason).toBe(TEAM_DECISION.reason)
+      })
+
+      it.each([
+        [undefined, {}, 'wrote no result file'],
+        [result([1, 1, 1, 1], 'developer'), {}, 'has no view of the developer'],
+        [result([1, 1, 1, 1]).replace('## product_owner\nLeans to: 1', '## product_owner\nI lean to the first'), {}, 'the product owner\'s section does not start with "Leans to: <an option\'s number>"'],
+        [result([1, 1, 9, 1]), {}, 'the developer\'s section does not start with "Leans to'],
+        [result([1, 1, 1, 1]).replace('The architect view, checked against the files.', ''), {}, 'the architect gave no view'],
+        [result([1, 1, 1, 1]).replace(/^[123]\. .*$/gm, ''), {}, 'lists no options'],
+        [result([1, 1, 1, 1]), { option: 4 }, 'option says which of its 3 options'],
+        [result([1, 1, 1, 1]), { option: undefined }, 'option says which of its 3 options'],
+        [result([1, 1, 1, 1]), { meeting: 7 }, 'was not a team meeting'],
+        [result([1, 1, 1, 1]), { meeting: 'one' }, 'meeting is the number call_team gave'],
+      ])('refuses a decision on a meeting whose result is missing, incomplete or misread, writing nothing (%#)', async (text, extra, said) => {
+        await met(text)
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1, ...extra })).rejects.toThrow(said)
+        expect(job.decisions).toEqual([])
+      })
+
+      it('refuses a decision on a meeting still at work, and one on a plain helper', async () => {
+        mkdirSync(epicFolder(), { recursive: true })
+        await paused('escalation', '1.2')
+        const meeting = await runner.callTeam(ASK)
+        writeFileSync(meeting.resultFile, result([1, 1, 1, 1]))
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })).rejects.toThrow('The team meeting (helper 1) is still at work')
+        await runner.helperLook()
+        const plain = await runner.startHelper('look at the logs')
+        writeFileSync(plain.resultFile, result([1, 1, 1, 1]))
+        await runner.helperLook()
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 2, option: 1 })).rejects.toThrow('Helper 2 of this run was not a team meeting')
+      })
+
+      it('refuses contradicts that is not a short list of filled lines', async () => {
+        await met(result([1, 1, 1, 1]))
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1, contradicts: 'PRD FR-2' })).rejects.toThrow('contradicts is a list')
+        await expect(runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1, contradicts: [' '] })).rejects.toThrow('contradicts entry 1 is empty')
+        expect(job.decisions).toEqual([])
+      })
+
+      it('carries the recorded decision out in a second helper, after its decision line, with the marker, the memlog line and no planning change', async () => {
+        const { run } = await met(result([1, 1, 1, 1]))
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
+        const helper = await runner.carryOut(line.decision_id, 'Add a "# Goodbye" heading to the spec\'s acceptance criteria.')
+        expect(helper).toMatchObject({ number: 2, kind: 'carry-out' })
+        const task = readFileSync(helper.taskFile, 'utf8')
+        expect(task.split('\n')[0]).toBe(`# Carry out decision ${line.decision_id} (helper 2) for epic-one, bmad-loop run ${run}`)
+        for (const part of [`- Choice: ${TEAM_DECISION.choice}`, `- Reason: ${TEAM_DECISION.reason}`, '- Story: 1.2', 'Add a "# Goodbye" heading', '`bmad-loop-resolve` skill',
+          LoopRunner.resolutionFile(project, run, '1.2'), '`story_key` "1.2"', `uv run _bmad/scripts/memlog.py append --workspace ${epicFolder()} --type decision`, `decision ${line.decision_id}`,
+          'Change no planning document', 'Run no `bmad-loop` command other than one the task above names (such as `bmad-loop sweep --only <DW-id>`', 'never `resolve`, `resume`, `run` or `stop`',
+          'If the story is re-armed after this decision', 'replace a marker already there', 'For any other pause (a checkpoint, a ticket, a story gate) write no marker']) {
+          expect(task).toContain(part)
+        }
+        const kinds = job.lines.map(each => each.kind)
+        expect(kinds.lastIndexOf('loop_decision')).toBeLessThan(kinds.lastIndexOf('loop_command'))
+        writeFileSync(helper.resultFile, 'Edited the spec; wrote resolution.json; appended the memlog line.')
+        const news = await runner.helperLook()
+        expect(news?.text).toContain('carry-out helper 2 finished')
+        expect(news?.text).toContain(LoopRunner.NEXT['carry-out'])
+      })
+
+      it('writes no marker step for a decision of the whole run', async () => {
+        await met(result([1, 1, 1, 1]))
+        const line = await runner.decide({ ...TEAM_DECISION, story: undefined, meeting: 1, option: 1 })
+        const helper = await runner.carryOut(line.decision_id, 'Note the checkpoint passed.')
+        expect(readFileSync(helper.taskFile, 'utf8')).not.toContain('resolution.json')
+      })
+
+      it('refuses to carry out an unknown decision, an empty task, or while a helper is at work, writing nothing', async () => {
+        await met(result([1, 1, 1, 1]))
+        await expect(runner.carryOut('loop-made-up', 'do it')).rejects.toThrow('No decision with that id was recorded for the open run in this session')
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
+        await expect(runner.carryOut(line.decision_id, ' ')).rejects.toThrow('A helper needs a task')
+        await runner.startHelper('something else')
+        await expect(runner.carryOut(line.decision_id, 'do it')).rejects.toThrow('Helper 2 is still at work')
+        expect(existsSync(join(epicFolder(), `operator-${line.run}`, 'helper-3.md'))).toBe(false)
+      })
+
+      it('re-arms the story with resolve-resume only once the marker is there and no helper is at work, in a tab kept with the run', async () => {
+        const { run } = await met(result([1, 1, 1, 1]))
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
+        const calls = world.calls.length
+        await expect(runner.clear(line.decision_id, 'resolve-resume')).rejects.toThrow('resolve-resume needs the story it is for')
+        await expect(runner.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow('No resolution.json for story 1.2')
+        const helper = await runner.carryOut(line.decision_id, 'Edit the spec.')
+        const marker = LoopRunner.resolutionFile(project, run, '1.2')
+        mkdirSync(join(marker, '..'), { recursive: true })
+        writeFileSync(marker, JSON.stringify({ story_key: '1.2', decision: 'Add the heading.' }))
+        const opened = world.calls.length
+        await expect(runner.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow(`Helper 2 is still at work (Orca tab ${helper.handle}): wait until its result is told before the story is re-armed`)
+
+        expect(world.calls.length).toBe(opened)
+        writeFileSync(helper.resultFile, 'done')
+        await runner.helperLook()
+        const cleared = await runner.clear(line.decision_id, 'resolve-resume', '1.2')
+        expect(cleared).toMatchObject({ command: `bmad-loop resolve ${run} --story 1.2 --no-interactive --resume`, moved: true })
+        expect(runner.running[0]?.tabs).toEqual([cleared.handle])
+        expect(job.commands.at(-1)).toBe(`bmad-loop resolve ${run} --story 1.2 --no-interactive --resume`)
+        const kinds = job.lines.map(each => each.kind)
+        expect(kinds.indexOf('loop_decision')).toBeLessThan(kinds.lastIndexOf('loop_command'))
+        expect(calls).toBeLessThan(world.calls.length)
+      })
+
+      it('refuses a marker an earlier pause left, older than the decision (a story that paused twice in one run)', async () => {
+        const { run } = await met(result([1, 1, 1, 1]))
+        const marker = LoopRunner.resolutionFile(project, run, '1.2')
+        mkdirSync(join(marker, '..'), { recursive: true })
+        writeFileSync(marker, JSON.stringify({ story_key: '1.2', decision: 'the first pause\'s decision' }))
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
+        const before = new Date(Date.parse(line.ts) - 60_000)
+        utimesSync(marker, before, before)
+        const calls = world.calls.length
+        await expect(runner.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow(`The resolution.json for story 1.2 is older than decision ${line.decision_id}: an earlier pause left it`)
+        expect(world.calls.length).toBe(calls)
+        // The carry-out writes a new one: then the story is re-armed.
+        writeFileSync(marker, JSON.stringify({ story_key: '1.2', decision: 'Add the heading.' }))
+        expect((await runner.clear(line.decision_id, 'resolve-resume', '1.2')).command).toBe(`bmad-loop resolve ${run} --story 1.2 --no-interactive --resume`)
+      })
+
+      it('offers the model the fields and rows of a judgement call in its tool schemas', () => {
+        expect(Object.keys(LoopTools.DECIDE_PARAMETERS.properties)).toEqual(expect.arrayContaining(['meeting', 'option', 'against_team', 'contradicts', 'story']))
+        expect(LoopTools.DECIDE_PARAMETERS.required).toEqual(['blocker', 'background', 'choice', 'reason'])
+        expect(LoopTools.CLEAR_PARAMETERS.properties.row.enum).toEqual(expect.arrayContaining(['resolve-resume', 'resolve-abandon']))
+        expect(LoopTools.CALL_TEAM_PARAMETERS.required).toEqual(['question', 'evidence'])
+        expect(LoopTools.CARRY_OUT_PARAMETERS.required).toEqual(['decision_id', 'task'])
+      })
+
+      it('refuses a marker that is a link, and abandons a story with resolve-abandon', async () => {
+        const { run } = await met(result([1, 1, 1, 1]))
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
+        const marker = LoopRunner.resolutionFile(project, run, '1.2')
+        mkdirSync(join(marker, '..'), { recursive: true })
+        writeFileSync(join(project, 'elsewhere.json'), '{}')
+        symlinkSync(join(project, 'elsewhere.json'), marker)
+        await expect(runner.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow('No resolution.json for story 1.2')
+        await expect(runner.clear(line.decision_id, 'resolve-abandon')).rejects.toThrow('resolve-abandon needs the story it is for')
+        const dropped = await runner.clear(line.decision_id, 'resolve-abandon', '1.2')
+        expect(dropped.command).toBe(`bmad-loop resolve ${run} --story 1.2 --abandon`)
+      })
+
+      it('the two tools answer only the main session, in plain words', async () => {
+        mkdirSync(epicFolder(), { recursive: true })
+        await paused('escalation', '1.2')
+        const tools = new LoopTools(runner, id => id === 'main-1', () => false)
+        expect(await tools.callTeam('other', ASK)).toBe(LoopTools.NOT_MAIN)
+        expect(await tools.carryOut('other', { decision_id: 'x', task: 'y' })).toBe(LoopTools.NOT_MAIN)
+        expect(await tools.callTeam('main-1', ASK)).toMatch(/^The team meets in helper 1, Orca tab term_tab-3\. Its task: .*helper-1\.md\. Its result will come to you as a message; then decide with decide_blocker, meeting 1\.$/)
+        writeFileSync(runner.helperAtWork!.resultFile, result([1, 1, 1, 1]))
+        await runner.helperLook()
+        const decided = await tools.decide('main-1', { ...TEAM_DECISION, meeting: 1, option: 1 })
+        expect(decided).toMatch(/^Decision recorded as loop-id-1 /)
+        expect(await tools.carryOut('main-1', { decision_id: 'loop-id-1', task: 'Edit the spec.' })).toMatch(/^Helper 2 carries the decision out in Orca tab term_tab-4\. .*then re-arm with clear_blocker\.$/)
+        expect(await tools.carryOut('main-1', { decision_id: 'nope', task: 'Edit the spec.' })).toMatch(/^Refused: No decision with that id/)
+      })
     })
   })
 })
@@ -903,13 +1197,13 @@ describe('the loop tools', () => {
   afterEach(() => { rmSync(project, { recursive: true, force: true }) })
   const tools = () => new LoopTools(runner, id => id === 'main', id => id.startsWith('factory-judge-'))
 
-  it('gives every agent but a judge the eight tools, and they work only in the main session', async () => {
+  it('gives every agent but a judge the ten tools, and they work only in the main session', async () => {
     const main = agent('main')
     const other = agent('other')
     const judge = agent('factory-judge-1')
     const loop = tools()
     for (const each of [main, other, judge]) loop.attach(each.agent)
-    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker'])
+    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision'])
     expect(judge.tools).toEqual([])
     for (const [index, args] of [{ epics: ['epic-one'] }, { epic: 'epic-one' }, {}, {}].entries()) expect((await other.tools[index]!.execute(args)).text).toBe(LoopTools.NOT_MAIN)
     expect(job.lines).toEqual([])
@@ -942,7 +1236,7 @@ describe('the loop tools', () => {
     tools().install({ on: (_name: string, fn: (event: { agent: unknown }) => unknown) => { listener = fn; return () => {} } } as never)
     const main = agent('main')
     listener!({ agent: main.agent })
-    expect(main.tools).toHaveLength(8)
+    expect(main.tools).toHaveLength(10)
   })
 
   it('starts a helper only from the main session, and says where its task is and how its result comes', async () => {

@@ -25,11 +25,17 @@
  *   with the whole paused reason and the run's `ATTENTION` text, or `diagnose`, `confirm --list`, `decisions --list`); `decide` records the decision
  *   (one line in `loop-decisions.jsonl`, then a `loop_decision` job log line pointing at it); `clear` runs one clearing row of the table under that
  *   decision's id, and only under one, then reads `status --json` until the run moves again or `MOVE_TRIES` reads have passed.
+ * - A judgement call (story 8.8) is decided by the super agent after the decision team gave its views (architecture AD-12, "Clearing a
+ *   blocker", step 2): `callTeam` starts a helper whose task the fork writes, a `bmad-party-mode` meeting of the four roles that writes the
+ *   options and each member's leaning and view to its result file and decides nothing; `decide` with `meeting` takes the four views from that
+ *   file into the decision's `team`, and the PRD, architecture or earlier-decision lines the choice goes against into `contradicts`; `carryOut`
+ *   starts a second helper with the recorded decision (edit the spec by the bmad-loop-resolve skill's rules, write `resolution.json`, append the
+ *   gist to the epic's memlog, change no planning document); `clear` then re-arms the story with `resolve-resume`, only once the marker is there.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { RecordsRefusal, type JobLogLine, type LoopDecision } from './records.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -188,8 +194,21 @@ export interface LoopRunnerOptions {
   newId?: () => string
 }
 
-/** What the super agent gives `decide` about one blocker: what paused the run, what the decision rests on, the ways weighed, the way taken and why. */
-export interface BlockerDecision { story?: string | null; blocker: string; background: string; options: string[]; choice: string; reason: string }
+/**
+ * What the super agent gives `decide` about one blocker: what paused the run, what the decision rests on, the ways weighed, the way taken and why.
+ * For a judgement call also the team meeting it heard (`meeting`, a helper number), which of the meeting's options the choice is (`option`, 0 for a
+ * way none of them named), why it goes against the team's majority when it does (`against_team`), and the lines the choice contradicts.
+ */
+export interface BlockerDecision {
+  story?: string | null; blocker: string; background: string; options?: string[]; choice: string; reason: string
+  meeting?: number; option?: number; against_team?: string; contradicts?: string[]
+}
+
+/** What a team meeting's result file says: the options it listed, in order, and each member's leaning (an option's number) and view. */
+export interface TeamMeeting { options: string[]; team: { role: LoopTeamRole; option: number; view: string }[] }
+
+/** A role of the decision team, as the factory's `LoopDecisionSchema.ROLES` names it. */
+export type LoopTeamRole = LoopDecision['team'][number]['role']
 
 /** One read of the open run for the move check: its `status --json`, and its status in `bmad-loop list`; each left out when it could not be read. */
 export interface RunRead { status?: Record<string, unknown>; listed?: string }
@@ -212,9 +231,14 @@ interface ListedRun { run_id: string; status: string }
 /** What names a helper: the epic and run whose operator folder holds its task, and its number there. */
 export interface HelperName { epic: string; run: string; number: number }
 
+/** What `startHelper` gives an `OpenHelper` (`task`), and what `callTeam` (`meeting`) and `carryOut` (`carry-out`) give theirs. */
+export type HelperKind = 'task' | 'meeting' | 'carry-out'
+
 /** The helper session this job has open: its number, the run and epic whose operator folder holds its files, its task, and its tab. */
 export interface OpenHelper {
   number: number
+  /** What the helper is for, read back from its task file's first line after a restart; a plain task when that line is not the fork's. */
+  kind?: HelperKind
   epic: string
   run: string
   project: string
@@ -272,7 +296,24 @@ export class LoopRunner {
   static readonly TASK_CHARS = 20_000
   static readonly RESULT_CHARS = 2_000
   /** The rows `clear_blocker` may run, and the rows `read_run` may read: all for the open run (architecture AD-12, "Clearing a blocker"). */
-  static readonly CLEARING = ['resume', 'resume-accept-baseline', 'resolve-reverify', 'confirm']
+  static readonly CLEARING = ['resume', 'resume-accept-baseline', 'resolve-reverify', 'confirm', 'resolve-resume', 'resolve-abandon']
+  /** The clearing rows that act on one story, and so need it. */
+  static readonly STORY_ROWS = ['resolve-reverify', 'confirm', 'resolve-resume', 'resolve-abandon']
+  /** The decision team, in the order its views are written (the factory's `LoopDecisionSchema.ROLES`), with the persona party mode gives each. */
+  static readonly TEAM: readonly { role: LoopTeamRole; who: string }[] = [
+    { role: 'architect', who: 'the architect (Winston)' },
+    { role: 'product_owner', who: 'the product owner (Sofia)' },
+    { role: 'developer', who: 'the developer (Amelia)' },
+    { role: 'product_manager', who: 'the product manager (John)' },
+  ]
+  /** How many members leaning to one option make a majority the super agent must answer when it goes against it. */
+  static readonly MAJORITY = 3
+  /** The first words of a task file the fork wrote for a team meeting and for carrying a decision out; `restore` reads them back. */
+  static readonly MEETING_TITLE = '# Team meeting'
+  static readonly CARRY_OUT_TITLE = '# Carry out decision'
+  /** The largest meeting result file that is read, and the most lines a decision may name as contradicted. */
+  static readonly MEETING_BYTES = 100_000
+  static readonly MAX_CONTRADICTS = 10
   static readonly READS = ['status', 'diagnose', 'confirm-list', 'decisions-list']
   /** How much of a read, and of the end of the run's `ATTENTION` file, is told. */
   static readonly READ_CHARS = 8_000
@@ -292,6 +333,9 @@ export class LoopRunner {
   private readonly newId: () => string
   /** The loop decisions recorded in this job: decision id → the run it was taken for. `clear` acts only under one of them. */
   private readonly decided = new Map<string, string>()
+  /** The decisions taken in this session of DSH, whole, by id: `carryOut` hands one to its helper. */
+  private readonly decisionLines = new Map<string, LoopDecision>()
+
   private batch: readonly string[] | undefined
   /** The main session the batch was agreed in, which the loop watcher wakes with the run's news. */
   private batchSession: string | undefined
@@ -578,7 +622,9 @@ export class LoopRunner {
       if (helper !== undefined) {
         // The helper still at work when DSH stopped: a second one stays refused, and the watcher still closes its tab.
         try {
-          this.helper = LoopRunner.helperFiles(project, helper)
+          const files = LoopRunner.helperFiles(project, helper)
+          this.helper = { ...files, kind: LoopRunner.kindOf(files.taskFile) }
+
           this.opened.set(helper.handle, this.helper)
         } catch (error) {
           problem = `${problem === undefined ? '' : `${problem}; `}helper ${helper.number} (tab ${helper.handle}) was not taken up again: ${LoopRunner.messageOf(error)}`
@@ -605,28 +651,82 @@ export class LoopRunner {
    */
   startHelper(task: unknown): Promise<OpenHelper> {
     return this.serial(async () => {
-      if (typeof task !== 'string' || task.trim() === '') throw new LoopRefusal('A helper needs a task: say in plain words what it should do')
-      if (task.length > LoopRunner.TASK_CHARS) throw new LoopRefusal(`The task is longer than ${LoopRunner.TASK_CHARS} characters: say it shorter`)
-      const busy = this.helper
-      if (busy !== undefined) {
-        throw new LoopRefusal(`Helper ${busy.number} is still at work (Orca tab ${busy.handle}); one helper at a time, so wait until its result is told`)
-      }
-      const live = this.live
-      if (live?.run === undefined) throw new LoopRefusal('No bmad-loop run of this job is open with a known id, so a helper\'s task has no operator folder')
-      const name: HelperName = { epic: live.epic, run: live.run, number: 0 }
-      const folder = LoopRunner.operatorFolder(live.project, name)
-      name.number = LoopRunner.nextHelper(folder)
-      const { LoopCommands } = await this.table.module()
-      const table = new LoopCommands()
-      const command = LoopRunner.refused(() => table.fill('helper', { epic: name.epic, run: name.run, number: String(name.number) }))
-      mkdirSync(folder, { recursive: true })
-      const files = LoopRunner.helperFiles(live.project, { ...name, handle: '', startedAt: 0 })
-      writeFileSync(files.taskFile, LoopRunner.taskText(name, task), { flag: 'wx' })
-      const handle = await this.openTab(live.project, LoopCommands, table, command)
-      this.helper = { ...files, handle, startedAt: this.now() }
-      this.opened.set(handle, this.helper)
-      return this.helper
+      const words = LoopRunner.taskOf(task)
+      return this.openHelper('task', name => LoopRunner.taskText(name, words))
     })
+  }
+
+  /**
+   * Calls the decision team on a judgement call of the open run: starts a helper, as `startHelper` does, whose task the fork writes. It holds a
+   * `bmad-party-mode` meeting (`--non-interactive --mode subagent`) of the four roles, gives each the question, the evidence and the planning
+   * sections that bear on it, and writes the options and each member's leaning and view to its result file in the shape `meetingOf` reads, deciding
+   * nothing. `fields` are the super agent's `question`, `evidence` and, when the pause concerns one, `story`. Refused like `startHelper`, and for a
+   * missing question or evidence or a story the table would not take; then nothing is written.
+   */
+  callTeam(fields: unknown): Promise<OpenHelper> {
+    return this.serial(async () => {
+      const given = LoopRunner.fieldsOf(fields)
+      const question = LoopRunner.filled(given, 'question', 'A team meeting needs the question, in plain words', LoopRunner.DECISION_CHARS)
+      const evidence = LoopRunner.filled(given, 'evidence', 'A team meeting needs the evidence: the reason, the ATTENTION text, the spec and code they point at', LoopRunner.TASK_CHARS)
+      const story = await this.storyOf(given.story)
+      const live = this.openRun()
+      const memlog = join(LoopRunner.epicFolder(live.project, live.epic), '.memlog.md')
+      return this.openHelper('meeting', name => LoopRunner.meetingText(name, { question, evidence, story, memlog }))
+    })
+  }
+
+  /**
+   * Carries out the decision `decisionId`, recorded by `decide` in this session of DSH for the open run: starts a helper, as `startHelper` does,
+   * whose task the fork writes around the super agent's `task`: the decision itself, the bmad-loop-resolve skill's rules for where a spec edit
+   * lands, the `resolution.json` to write for the decision's story, the memlog line to append, and that no planning document changes. Refused for
+   * an unknown decision, an empty task, or while a helper is at work; then nothing is written.
+   */
+  carryOut(decisionId: unknown, task: unknown): Promise<OpenHelper> {
+    return this.serial(async () => {
+      const live = this.openRun()
+      const line = typeof decisionId === 'string' ? this.decisionLines.get(decisionId) : undefined
+      if (line === undefined || line.run !== live.run) {
+        throw new LoopRefusal('No decision with that id was recorded for the open run in this session: record it with decide_blocker, then carry it out under its id')
+      }
+      const words = LoopRunner.taskOf(task)
+      const epicFolder = LoopRunner.epicFolder(live.project, live.epic)
+      const marker = line.story === null ? undefined : LoopRunner.resolutionFile(live.project, live.run, line.story)
+      return this.openHelper('carry-out', name => LoopRunner.carryOutText(name, { line, task: words, epicFolder, marker }))
+    })
+  }
+
+  /** The task as the super agent gave it; refused when empty or too long. */
+  private static taskOf(task: unknown): string {
+    if (typeof task !== 'string' || task.trim() === '') throw new LoopRefusal('A helper needs a task: say in plain words what it should do')
+    if (task.length > LoopRunner.TASK_CHARS) throw new LoopRefusal(`The task is longer than ${LoopRunner.TASK_CHARS} characters: say it shorter`)
+    return task
+  }
+
+  /**
+   * Starts one helper of `kind` for the open run: writes the task `textOf` gives to `helper-<n>.md` in the run's operator folder (`<epic
+   * folder>/operator-<run>/`, made if missing; `n` is one more than the highest helper number there) and opens the table's `helper` row in a new
+   * Orca tab of the project, which records its `loop_command` and `session_start` lines. Refused while a helper is at work or with no open run.
+   */
+  private async openHelper(kind: HelperKind, textOf: (name: HelperName) => string): Promise<OpenHelper> {
+    const busy = this.helper
+    if (busy !== undefined) {
+      throw new LoopRefusal(`Helper ${busy.number} is still at work (Orca tab ${busy.handle}); one helper at a time, so wait until its result is told`)
+    }
+    const live = this.live
+    if (live?.run === undefined) throw new LoopRefusal('No bmad-loop run of this job is open with a known id, so a helper\'s task has no operator folder')
+    const name: HelperName = { epic: live.epic, run: live.run, number: 0 }
+    const folder = LoopRunner.operatorFolder(live.project, name)
+    name.number = LoopRunner.nextHelper(folder)
+    const { LoopCommands } = await this.table.module()
+    const table = new LoopCommands()
+    const command = LoopRunner.refused(() => table.fill('helper', { epic: name.epic, run: name.run, number: String(name.number) }))
+    mkdirSync(folder, { recursive: true })
+    const files = LoopRunner.helperFiles(live.project, { ...name, handle: '', startedAt: 0 })
+    writeFileSync(files.taskFile, textOf(name), { flag: 'wx' })
+    const handle = await this.openTab(live.project, LoopCommands, table, command)
+    this.helper = { ...files, kind, handle, startedAt: this.now() }
+    this.opened.set(handle, this.helper)
+    return this.helper
   }
 
   /**
@@ -651,7 +751,9 @@ export class LoopRunner {
       try { result = LoopRunner.clip(readFileSync(helper.resultFile, 'utf8').trim(), LoopRunner.RESULT_CHARS) } catch (error) {
         result = `(the result file could not be read: ${LoopRunner.messageOf(error)})`
       }
-      return { number: helper.number, text: `helper ${helper.number} finished; its tab ${helper.handle} is closed. Its result (${helper.resultFile}):\n${result}` }
+      const what = helper.kind === 'meeting' ? `team meeting (helper ${helper.number})` : helper.kind === 'carry-out' ? `carry-out helper ${helper.number}` : `helper ${helper.number}`
+      return { number: helper.number, text: `${what} finished; its tab ${helper.handle} is closed. Its result (${helper.resultFile}):\n${result}${LoopRunner.NEXT[helper.kind ?? 'task']}` }
+
     })
   }
 
@@ -685,39 +787,36 @@ export class LoopRunner {
   decide(fields: unknown): Promise<LoopDecision> {
     return this.serial(async () => {
       const live = this.openRun()
-      const given = (typeof fields === 'object' && fields !== null && !Array.isArray(fields) ? fields : {}) as Record<string, unknown>
-      const text = (name: string): string => {
-        const value = given[name]
-        if (typeof value !== 'string' || value.trim() === '') throw new LoopRefusal(`A decision needs ${name}, in plain words`)
-        if (value.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`The decision's ${name} is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
-        return value.trim()
-      }
+      const given = LoopRunner.fieldsOf(fields)
+      const text = (name: string): string => LoopRunner.filled(given, name, `A decision needs ${name}, in plain words`, LoopRunner.DECISION_CHARS, `The decision's ${name}`)
+      const meeting = given.meeting === undefined || given.meeting === null ? undefined : this.meetingFor(live, given.meeting)
       const options = given.options
-      if (!Array.isArray(options) || options.length === 0 || options.length > LoopRunner.MAX_OPTIONS) {
+      // With a meeting and no options given, the options it listed are the ones weighed.
+      const own = meeting !== undefined && (options === undefined || options === null) ? meeting.options : options
+      if (!Array.isArray(own) || own.length === 0 || own.length > LoopRunner.MAX_OPTIONS) {
         throw new LoopRefusal(`A decision needs options: the ways forward you weighed, 1 to ${LoopRunner.MAX_OPTIONS}`)
       }
-      const weighed = options.map((option, index) => {
+      const weighed = own.map((option, index) => {
         if (typeof option !== 'string' || option.trim() === '') throw new LoopRefusal(`Option ${index + 1} is empty`)
         if (option.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`Option ${index + 1} is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
         return option.trim()
       })
-      let story: string | null = null
-      // An empty story is the model's way of leaving it out: the blocker is the whole run's.
-      if (given.story !== undefined && given.story !== null && given.story !== '') {
-        const { LoopCommands } = await this.table.module()
-        const table = new LoopCommands()
-        story = String(LoopRunner.refused(() => table.fill('confirm', { story: given.story as string })).values.story)
-      }
+      const story = await this.storyOf(given.story)
+      let reason = text('reason')
+      if (meeting !== undefined) reason += LoopRunner.againstTeam(meeting, given.option, given.against_team)
+      const contradicts = LoopRunner.contradictsOf(given.contradicts)
       const line: LoopDecision = {
         ts: new Date(this.now()).toISOString(), project: live.project, decision_id: `loop-${this.newId()}`, run: live.run, epic: live.epic, story,
-        blocker: text('blocker'), background: text('background'), options: weighed, team: [], choice: text('choice'), reason: text('reason'),
-        by: 'super_agent', contradicts: [], critical: false,
+        blocker: text('blocker'), background: text('background'), options: weighed,
+        team: (meeting?.team ?? []).map(({ role, option, view }) => ({ role, view: LoopRunner.clip(`Leans to option ${option}: ${view}`, LoopRunner.DECISION_CHARS) })),
+        choice: text('choice'), reason, by: 'super_agent', contradicts, critical: false,
       }
       try { await this.job.loopDecided(line) } catch (error) {
         const said = error instanceof RecordsRefusal ? error.message : 'the line could not be appended'
         throw new LoopRefusal(`The decision was not recorded, so nothing may act on it: ${said}`)
       }
       this.decided.set(line.decision_id, live.run)
+      this.decisionLines.set(line.decision_id, line)
       return line
     })
   }
@@ -735,12 +834,26 @@ export class LoopRunner {
         throw new LoopRefusal('No decision with that id was recorded for the open run: record it first with decide_blocker, then clear under its id')
       }
       if (typeof row !== 'string' || !LoopRunner.CLEARING.includes(row)) throw new LoopRefusal(`clear_blocker runs only ${LoopRunner.CLEARING.join(', ')}`)
-      const needsStory = row === 'resolve-reverify' || row === 'confirm'
+      const needsStory = LoopRunner.STORY_ROWS.includes(row)
       if (needsStory && (typeof story !== 'string' || story === '')) throw new LoopRefusal(`${row} needs the story it is for`)
       const values: Record<string, string> = row === 'confirm' ? { story: story as string } : needsStory ? { run: live.run, story: story as string } : { run: live.run }
       const { LoopCommands } = await this.table.module()
       const table = new LoopCommands()
       const command = LoopRunner.refused(() => table.fill(row, values))
+      if (row === 'resolve-resume') {
+        // Re-arming starts the story again from its spec, so the decision must have been carried out, and its helper be done.
+        const busy = this.helper
+        if (busy !== undefined) throw new LoopRefusal(`Helper ${busy.number} is still at work (Orca tab ${busy.handle}): wait until its result is told before the story is re-armed`)
+        const marker = LoopRunner.resolutionFile(live.project, live.run, command.values.story!)
+        if (!LoopRunner.isFile(marker)) {
+          throw new LoopRefusal(`No resolution.json for story ${command.values.story} in the run's resolve folder (${marker}): carry the decision out first with carry_out_decision, then re-arm`)
+        }
+        // bmad-loop leaves the marker in place after a re-arm, so a story that pauses again still has its last one: it must be newer than this decision.
+        const decided = this.decisionLines.get(decisionId)
+        if (decided !== undefined && lstatSync(marker).mtimeMs < Date.parse(decided.ts)) {
+          throw new LoopRefusal(`The resolution.json for story ${command.values.story} is older than decision ${decisionId}: an earlier pause left it. Carry this decision out first with carry_out_decision, then re-arm`)
+        }
+      }
       const text = LoopCommands.shellText(command.argv)
       const before = await this.readNow(live, LoopCommands, table)
       const watched = needsStory ? story as string : undefined
@@ -855,9 +968,153 @@ export class LoopRunner {
 
   /** The clearing rows and values that could have written `command` for run `run`, for `restore` to compare with the table's own text. */
   private static clearingTexts(run: string, command: string): [string, Record<string, string>][] {
-    const story = /^bmad-loop resolve \S+ --story (\S+) --reverify$/.exec(command)?.[1]
-    return [['resume', { run }], ['resume-accept-baseline', { run }], ...(story === undefined ? [] : [['resolve-reverify', { run, story }] as [string, Record<string, string>]])]
+    const story = /^bmad-loop resolve \S+ --story (\S+)(?: |$)/.exec(command)?.[1]
+    const forStory = story === undefined ? [] : ['resolve-reverify', 'resolve-resume', 'resolve-abandon'].map(name => [name, { run, story }] as [string, Record<string, string>])
+    return [['resume', { run }], ['resume-accept-baseline', { run }], ...forStory]
   }
+
+  /** The story a request names, as the table's story place takes it, or `null` for none (an empty story is the model's way of leaving it out). */
+  private async storyOf(story: unknown): Promise<string | null> {
+    if (story === undefined || story === null || story === '') return null
+    const { LoopCommands } = await this.table.module()
+    const table = new LoopCommands()
+    return String(LoopRunner.refused(() => table.fill('confirm', { story: story as string })).values.story)
+  }
+
+  /**
+   * The team meeting `number` held for the open run, read from its result file in the run's operator folder. Refused while that helper is still
+   * at work, when its task file is not one the fork wrote for a meeting, and when its result is missing, too large or not in the shape (`meetingOf`).
+   */
+  private meetingFor(live: StartedRun & { run: string }, number: unknown): TeamMeeting {
+    if (typeof number !== 'number' || !Number.isInteger(number) || number < 1) throw new LoopRefusal('meeting is the number call_team gave the team\'s helper')
+    if (this.helper?.number === number) throw new LoopRefusal(`The team meeting (helper ${number}) is still at work: wait until its result is told`)
+    let files: OpenHelper
+    try { files = LoopRunner.helperFiles(live.project, { epic: live.epic, run: live.run, number, handle: '', startedAt: 0 }) } catch (error) {
+      throw new LoopRefusal(`The team meeting's files were not found: ${LoopRunner.messageOf(error)}`)
+    }
+    if (LoopRunner.kindOf(files.taskFile) !== 'meeting') throw new LoopRefusal(`Helper ${number} of this run was not a team meeting called with call_team`)
+    if (!LoopRunner.isFile(files.resultFile)) throw new LoopRefusal(`Team meeting ${number} wrote no result file (${files.resultFile}): call the team again`)
+    if (statSync(files.resultFile).size > LoopRunner.MEETING_BYTES) throw new LoopRefusal(`Team meeting ${number}'s result is larger than ${LoopRunner.MEETING_BYTES} bytes, so it is not read`)
+    return LoopRunner.meetingOf(readFileSync(files.resultFile, 'utf8'), number)
+  }
+
+  /**
+   * The options and the four members' leanings and views in a meeting result. The shape is the one the task file asks for (`## Options` with numbered
+   * lines; one `## <role>` section per member, starting `Leans to: <option number>`, then the view), read the way a model writes it: a heading may be
+   * `##` or `###`, in any case, with the member's name or a colon (`## Product Owner (Sofia)`); a leaning may be bold or say "toward"; the view may
+   * start on the leaning's line; any other heading inside a section stays part of it; an option may be bold, start with "Option", or go on over more
+   * lines, and only an option at the start of a line counts. Refused, naming what is missing, when any of it is not there.
+   */
+  static meetingOf(text: string, number = 0): TeamMeeting {
+    const sections = LoopRunner.sectionsOf(text)
+    const said = `Team meeting ${number}'s result`
+    const options: string[] = []
+    for (const line of (sections.get('options') ?? '').split('\n')) {
+      const option = /^(?:[-*][ \t]+)?(?:\*\*)?(?:option[ \t]+)?([0-9]+)(?:\*\*)?[.):](?:\*\*)?[ \t]+(.+)$/i.exec(line)
+      if (option !== null) {
+        if (Number(option[1]) !== options.length + 1) throw new LoopRefusal(`${said} does not number its options 1, 2, 3 in order: call the team again`)
+        options.push(option[2]!.trim())
+      } else if (line.trim() !== '' && options.length > 0) {
+        // A line that is not an option goes on the option above it: its trade-off, or a note under it.
+        options[options.length - 1] += ` ${line.trim()}`
+      }
+    }
+    if (options.length === 0) throw new LoopRefusal(`${said} lists no options under "## Options" (numbered lines): call the team again`)
+    if (options.length > LoopRunner.MAX_OPTIONS) throw new LoopRefusal(`${said} lists more than ${LoopRunner.MAX_OPTIONS} options`)
+    const team = LoopRunner.TEAM.map(({ role }) => {
+      const who = `the ${role.replace('_', ' ')}`
+      const body = sections.get(role)
+      if (body === undefined || body === '') throw new LoopRefusal(`${said} has no view of ${who} (a "## ${role}" section): call the team again`)
+      const [first = '', ...rest] = body.split('\n')
+      const leaning = /^lean(?:s|ing)?[ \t]+to(?:wards?)?[ \t]*:?[ \t]*(?:option[ \t]*)?#?[ \t]*([0-9]+)\b[ \t]*[.:;,)–—-]*[ \t]*(.*)$/i.exec(first.replace(/[*_`]/g, '').trim())
+      const option = leaning === null ? 0 : Number(leaning[1])
+      if (option < 1 || option > options.length) throw new LoopRefusal(`${said}: ${who}'s section does not start with "Leans to: <an option's number>": call the team again`)
+      const view = [leaning![2]!, ...rest].join('\n').trim()
+      if (view === '') throw new LoopRefusal(`${said}: ${who} gave no view: call the team again`)
+      return { role, option, view }
+    })
+    return { options: options.map(option => LoopRunner.clip(option, LoopRunner.DECISION_CHARS)), team }
+  }
+
+  /**
+   * The sections of a meeting result by what they are (`question`, `options`, `decision`, or a role of the team), each the text under its heading. A
+   * heading is one of them when its words name it: `options`, or a role's words or its persona's name (`Product Owner (Sofia)`). The first heading
+   * for each counts; any other heading, and a later one for the same, stays in the text of the section it is in.
+   */
+  private static sectionsOf(text: string): Map<string, string> {
+    const sections = new Map<string, string[]>()
+    let current: string[] | undefined
+    for (const line of text.split('\n')) {
+      const heading = /^#{2,3}[ \t]+(.+?)[ \t]*$/.exec(line)
+      const key = heading === null ? undefined : LoopRunner.sectionKey(heading[1]!)
+      if (key !== undefined && !sections.has(key)) {
+        current = []
+        sections.set(key, current)
+      } else current?.push(line)
+    }
+    return new Map([...sections].map(([key, lines]) => [key, lines.join('\n').trim()]))
+  }
+
+  /** What a meeting result's heading names: `question`, `options`, `decision`, a role of the team, or nothing. */
+  private static sectionKey(heading: string): string | undefined {
+    const words = heading.toLowerCase().replace(/[^a-z]+/g, ' ').trim().split(' ')
+    const has = (...wanted: string[]) => wanted.every(word => words.includes(word))
+    for (const key of ['question', 'options', 'decision']) if (words[0] === key || (key === 'options' && words[0] === 'option')) return key
+    const persona = { architect: 'winston', product_owner: 'sofia', developer: 'amelia', product_manager: 'john' } as const
+    return LoopRunner.TEAM.map(({ role }) => role).find(role => has(...role.split('_')) || words.includes(persona[role]))
+  }
+
+  /**
+   * What the reason gains when the choice goes against the meeting's majority (`MAJORITY` members or more leaning to one option): the super agent's
+   * `against` words, refused when missing. Nothing when the choice is that option, or the team had no majority. `option` is the meeting's option the
+   * choice is, 0 for a way none of them named.
+   */
+  private static againstTeam(meeting: TeamMeeting, option: unknown, against: unknown): string {
+    if (typeof option !== 'number' || !Number.isInteger(option) || option < 0 || option > meeting.options.length) {
+      throw new LoopRefusal(`With a meeting, option says which of its ${meeting.options.length} options your choice is (0 for a way none of them named)`)
+    }
+    const counts = new Map<number, number>()
+    for (const member of meeting.team) counts.set(member.option, (counts.get(member.option) ?? 0) + 1)
+    const [majority, count] = [...counts].find(([, votes]) => votes >= LoopRunner.MAJORITY) ?? []
+    if (majority === undefined || majority === option) return ''
+    if (typeof against !== 'string' || against.trim() === '') {
+      throw new LoopRefusal(`${count} of ${meeting.team.length} members lean to option ${majority} and your choice is not it: say why in against_team`)
+    }
+    if (against.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`against_team is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
+    return `\nAgainst the team's majority (option ${majority}, ${count} of ${meeting.team.length}): ${against.trim()}`
+  }
+
+  /** The lines a choice goes against, as the super agent named them; none when left out. */
+  private static contradictsOf(value: unknown): string[] {
+    if (value === undefined || value === null) return []
+    if (!Array.isArray(value) || value.length > LoopRunner.MAX_CONTRADICTS) {
+      throw new LoopRefusal(`contradicts is a list of at most ${LoopRunner.MAX_CONTRADICTS} lines, each naming a PRD, architecture or earlier-decision line`)
+    }
+    return value.map((entry, index) => {
+      if (typeof entry !== 'string' || entry.trim() === '') throw new LoopRefusal(`contradicts entry ${index + 1} is empty`)
+      if (entry.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`contradicts entry ${index + 1} is longer than ${LoopRunner.DECISION_CHARS} characters`)
+      return entry.trim()
+    })
+  }
+
+  /** The request's fields, or none when it is not an object. */
+  private static fieldsOf(fields: unknown): Record<string, unknown> {
+    return (typeof fields === 'object' && fields !== null && !Array.isArray(fields) ? fields : {}) as Record<string, unknown>
+  }
+
+  /** The filled text field `name`, trimmed; refused with `missing` when it is not there, and when longer than `max`. */
+  private static filled(given: Record<string, unknown>, name: string, missing: string, max: number, called = name): string {
+    const value = given[name]
+    if (typeof value !== 'string' || value.trim() === '') throw new LoopRefusal(missing)
+    if (value.length > max) throw new LoopRefusal(`${called} is longer than ${max} characters: say it shorter`)
+    return value.trim()
+  }
+
+  /** bmad-loop's resolution marker for `story` of `run` (`bmad_loop/resolve.py`, `resolution_path`). */
+  static resolutionFile(project: string, run: string, story: string): string {
+    return join(project, '.bmad-loop', 'runs', run, 'resolve', story, 'resolution.json')
+  }
+
 
   private async begin(epic: unknown): Promise<StartedRun> {
     if (this.batch === undefined) throw new LoopRefusal('No batch is agreed in this job yet, so no run starts')
@@ -1044,6 +1301,107 @@ export class LoopRunner {
       + `Write what you did and what you found to helper-${name.number}-result.md in this folder, then stop. Start no other session.\n`
   }
 
+  /** What the watcher's news adds after a helper's result: the super agent's next step for that kind of helper. */
+  static readonly NEXT: Readonly<Record<HelperKind, string>> = {
+    task: '',
+    meeting: '\nNext: decide_blocker with meeting set to this helper\'s number. Weigh each view against your decision guideline rather than adopting'
+      + ' the majority, say which option your choice is, and name in contradicts every PRD, architecture or earlier-decision line it goes against.',
+    'carry-out': '\nNext: check the result, then clear_blocker under the decision\'s id (resolve-resume with the story, for an escalated story).',
+  }
+
+  /** The task file of a team meeting: the fixed way to hold it, the super agent's question and evidence, and the result's shape. */
+  private static meetingText(name: HelperName, ask: { question: string; evidence: string; story: string | null; memlog: string }): string {
+    const result = `helper-${name.number}-result.md`
+    const roles = LoopRunner.TEAM.map(member => member.who).join(', ')
+    const sections = LoopRunner.TEAM.map(({ role }) => `## ${role}\nLeans to: <the number of one option above>\n<the member's view and its reason>\n`).join('\n')
+    return [
+      `${LoopRunner.MEETING_TITLE} (helper ${name.number}) for ${name.epic}, bmad-loop run ${name.run}`,
+      '',
+      'The super agent asks the decision team for its views on a judgement call that paused this bmad-loop run. You hold the meeting and write',
+      'down what the team said. You decide nothing, and the team does not decide either: the super agent decides afterwards.',
+      '',
+      '## How to hold it',
+      '',
+      `1. Run the \`bmad-party-mode\` skill with \`--non-interactive --mode subagent\`, with exactly four members: ${roles}. You chair it and give no view of your own.`,
+      `2. Give every member the question, the evidence below, and the planning sections that bear on it: the PRD and the architecture under _bmad-output/, the root CLAUDE.md, and the decisions in the epic's memlog (${ask.memlog}). Ask each to check the evidence against the files rather than echo it, to weigh the options, and to say which one they lean to and why. Then give each the others' views for a second round.`,
+      '3. Change no file but the result file: apply no option, edit no spec or plan, run no bmad-loop command, and start no other session.',
+      '',
+      `Story: ${ask.story ?? 'none (the pause is the whole run\'s)'}`,
+      '',
+      '## Question',
+      '',
+      ask.question,
+      '',
+      '## Evidence',
+      '',
+      ask.evidence,
+      '',
+      '## Result',
+      '',
+      `Write ${result} in this folder in exactly the shape below, then stop. Number the options 1, 2, 3 in order, each with its trade-off. Each member's`,
+      'section starts with "Leans to:" and the number of one option, and then gives their view.',
+      '',
+      '```markdown',
+      '## Question',
+      '<the question in one plain sentence>',
+      '',
+      '## Options',
+      '1. <an option and its trade-off>',
+      '2. <another option and its trade-off>',
+      '',
+      sections,
+      '## Decision',
+      'None. The team does not decide; the super agent decides.',
+      '```',
+      '',
+    ].join('\n')
+  }
+
+  /** The task file of a carry-out helper: the recorded decision, the super agent's words, and the fixed rules of carrying it out. */
+  private static carryOutText(name: HelperName, given: { line: LoopDecision; task: string; epicFolder: string; marker: string | undefined }): string {
+    const { line } = given
+    const gist = `(super agent, run ${line.run}, decision ${line.decision_id}) <the choice and its reason, in one line>`
+    const rules = [
+      `If the decision changes the story's spec, edit it where the re-drive will read it, by the rules of the \`bmad-loop-resolve\` skill (its SKILL.md: \`spec_reaches_the_redrive\`, \`redrive_base_ref\`, the special cases). The decision above is the answer that skill waits for from a person: do not ask anyone, and do not decide again. The run's state is in .bmad-loop/runs/${line.run}/.`,
+      ...(given.marker === undefined ? [] : [
+        `If the story is re-armed after this decision (an escalated story: a spec gap or contradiction, a blocked plan, attempts used up), write bmad-loop's resolution marker ${given.marker} (make its folder if missing; replace a marker already there, which an earlier pause left) in the shape that skill gives: \`story_key\` "${line.story}", \`decision\` the choice in one or two sentences, and \`spec_file\` when you edited one. For any other pause (a checkpoint, a ticket, a story gate) write no marker.`,
+      ]),
+      `Append the gist to the epic's memlog: \`uv run _bmad/scripts/memlog.py append --workspace ${given.epicFolder} --type decision --text "${gist}"\`.`,
+      'Change no planning document: no PRD, architecture, brief, UX, initiative, epic or ticket file. Run no `bmad-loop` command other than one the task above names (such as `bmad-loop sweep --only <DW-id>` or `bmad-loop decisions`), and never `resolve`, `resume`, `run` or `stop`: the super agent re-arms or resumes the run afterwards. Commit only where the skill\'s rules for the spec edit say so.',
+      `Write what you did, file by file, to helper-${name.number}-result.md in this folder, then stop. Start no other session.`,
+    ]
+    return [
+      `${LoopRunner.CARRY_OUT_TITLE} ${line.decision_id} (helper ${name.number}) for ${name.epic}, bmad-loop run ${name.run}`,
+      '',
+      'The super agent decided a judgement call that paused this run, after hearing the decision team. Carry its decision out.',
+      '',
+      `## The decision (line ${line.decision_id} of .factory/loop-decisions.jsonl)`,
+      '',
+      `- Blocker: ${line.blocker}`,
+      `- Story: ${line.story ?? 'none (the whole run)'}`,
+      `- Choice: ${line.choice}`,
+      `- Reason: ${line.reason}`,
+      '',
+      '## What to do',
+      '',
+      given.task.trim(),
+      '',
+      '## Rules',
+      '',
+      ...rules.map((rule, index) => `${index + 1}. ${rule}`),
+      '',
+    ].join('\n')
+  }
+
+  /** What a helper's task file says it is for, from its first line: a meeting, a carry-out, or a plain task (also when it cannot be read). */
+  static kindOf(taskFile: string): HelperKind {
+    let first = ''
+    try { first = readFileSync(taskFile, 'utf8').split('\n', 1)[0] ?? '' } catch {}
+    if (first.startsWith(`${LoopRunner.MEETING_TITLE} `)) return 'meeting'
+    if (first.startsWith(`${LoopRunner.CARRY_OUT_TITLE} `)) return 'carry-out'
+    return 'task'
+  }
+
   private static messageOf(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
   }
@@ -1097,6 +1455,10 @@ export class LoopRunner {
   private static isFolder(path: string): boolean {
     try { return existsSync(path) && statSync(path).isDirectory() } catch { return false }
   }
+  /** Whether `path` is a regular file itself, not a link to one. */
+  private static isFile(path: string): boolean {
+    try { return lstatSync(path).isFile() } catch { return false }
+  }
   private static firstLine(text: string): string { return text.split(/\r?\n/)[0]!.trim().slice(0, 200) }
   /** `text` trimmed to at most `n` characters. */
   private static clip(text: string, n: number): string {
@@ -1113,7 +1475,7 @@ interface ToolAgent {
 }
 
 /**
- * The super agent's eight loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
+ * The super agent's ten loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
  * judge, a subagent or another session the owner opened cannot agree a batch, start, finish or stop a run.
  */
 export class LoopTools {
@@ -1125,6 +1487,8 @@ export class LoopTools {
   static readonly READ = 'read_run'
   static readonly DECIDE = 'decide_blocker'
   static readonly CLEAR = 'clear_blocker'
+  static readonly CALL_TEAM = 'call_team'
+  static readonly CARRY_OUT = 'carry_out_decision'
   static readonly AGREE_DESCRIPTION = 'Record the batch of epics the owner agreed, in the agreed order. Call it only after the owner said yes to that'
     + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page. An epic'
     + ' with no stories is refused: tell the owner it needs planning first, and agree the batch without it only if they say so.'
@@ -1150,14 +1514,48 @@ export class LoopTools {
   static readonly DECIDE_DESCRIPTION = 'Record your decision on a blocker of the open run before anything acts on it: what paused it, the background'
     + ' (the pause, the ATTENTION text, what they point at), the options you weighed, your choice and your reason, in plain words a reader can'
     + ' follow without this session, and the story when it concerns one. It is written to the factory\'s loop-decisions.jsonl and shows on the'
-    + ' review page. One decision per pause, even when clearing it takes a helper and a command: keep its id. Use it only for a mechanical blocker'
-    + ' you clear alone (environment, crash, a confirmation that is not the owner\'s, an epic boundary, attempts left behind); tell the owner of any'
-    + ' other.'
+    + ' review page. One decision per pause, even when clearing it takes a helper and a command: keep its id. For a mechanical blocker you clear'
+    + ' alone (environment, crash, a confirmation that is not the owner\'s, an epic boundary, attempts left behind) leave meeting out. For a judgement'
+    + ' call, first call_team; once its result is told, give meeting (its helper number) and option (which of its options your choice is, 0 for'
+    + ' none of them): the factory takes each member\'s view from the meeting\'s result. Decide by your decision guideline, not by counting views;'
+    + ' when 3 of the 4 members lean to another option, say why in against_team. Name in contradicts every PRD, architecture or earlier recorded'
+    + ' decision line your choice goes against, and take the decision all the same.'
   static readonly CLEAR_DESCRIPTION = 'Clear a blocker of the open run under the id decide_blocker gave, with one row of the factory\'s table: resume'
     + ' (an environment pause once fixed, a crash once fixed, an epic boundary), resume-accept-baseline (a crash, only after a helper read git log'
     + ' <baseline>..HEAD and found only commits to keep), resolve-reverify with the story (an environment fault inside a story, attempts left'
-    + ' behind, once fixed), confirm with the story (once its owed action is done). Have a helper change any file first. The factory then reads the'
+    + ' behind, once fixed), confirm with the story (once its owed action is done), resolve-resume with the story (re-arms a story after a judgement'
+    + ' call, once carry_out_decision wrote its resolution.json and its helper is done), resolve-abandon with the story (when the decision is to drop'
+    + ' it). Have a helper change any file first. The factory then reads the'
     + ' run\'s status for up to a minute and says whether it moves again; if it does not, read it again before you try anything else.'
+  static readonly CALL_TEAM_DESCRIPTION = 'Call the decision team on a judgement call that paused the open run (a spec gap or contradiction, a blocked'
+    + ' plan, a checkpoint, a ticket not refined, a tree fault, a story gate, an open sweep question, a story whose attempts are used up): a helper'
+    + ' holds a party-mode meeting of the architect, product owner, developer and product manager in a new Orca tab, with permission prompts on,'
+    + ' and writes the options and each member\'s view to its result file. The team decides nothing. Give the question in one or two sentences and'
+    + ' the evidence complete (the paused reason, the ATTENTION text, the spec and code they point at), as the helper cannot be told anything'
+    + ' later. Its result comes to you as a message; then decide with decide_blocker, meeting set to its number. One helper at a time.'
+  static readonly CARRY_OUT_DESCRIPTION = 'Carry out a judgement call you recorded with decide_blocker: a helper in a new Orca tab, with permission'
+    + ' prompts on, gets the decision as recorded and your task, edits the story\'s spec where bmad-loop\'s re-drive reads it, writes bmad-loop\'s'
+    + ' resolution.json for the story, and appends the gist to the epic\'s memlog. It changes no planning document. Say in the task exactly what'
+    + ' must change and where. Its result comes to you as a message; then re-arm the story with clear_blocker row resolve-resume. One helper at a time.'
+  static readonly CALL_TEAM_PARAMETERS = {
+    type: 'object',
+    properties: {
+      question: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The question the team gives its views on, in plain words.' },
+      evidence: { type: 'string', minLength: 1, maxLength: LoopRunner.TASK_CHARS, description: 'What the question rests on: the paused reason, the ATTENTION text, the spec and code they point at.' },
+      story: { type: 'string', description: 'The story the pause concerns; leave it out for a pause of the whole run.' },
+    },
+    required: ['question', 'evidence'],
+    additionalProperties: false,
+  } as const
+  static readonly CARRY_OUT_PARAMETERS = {
+    type: 'object',
+    properties: {
+      decision_id: { type: 'string', description: 'The id decide_blocker gave the decision.' },
+      task: { type: 'string', minLength: 1, maxLength: LoopRunner.TASK_CHARS, description: 'What must change, and where, in plain words.' },
+    },
+    required: ['decision_id', 'task'],
+    additionalProperties: false,
+  } as const
   static readonly READ_PARAMETERS = {
     type: 'object',
     properties: { what: { type: 'string', enum: LoopRunner.READS, description: 'What to read; status when left out.' } },
@@ -1168,12 +1566,17 @@ export class LoopTools {
     properties: {
       blocker: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'What paused the run, in one line.' },
       background: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'What the decision rests on: the pause, the ATTENTION text, what they point at.' },
-      options: { type: 'array', items: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS }, minItems: 1, maxItems: LoopRunner.MAX_OPTIONS, description: 'The ways forward you weighed.' },
+      options: { type: 'array', items: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS }, maxItems: LoopRunner.MAX_OPTIONS, description: 'The ways forward you weighed; with a meeting, leave it out to record the options the meeting listed.' },
+
       choice: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The way forward you take.' },
       reason: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'Why.' },
       story: { type: 'string', description: 'The story the blocker concerns; leave it out for a blocker of the whole run.' },
+      meeting: { type: 'integer', minimum: 1, description: 'For a judgement call: the helper number call_team gave the team meeting.' },
+      option: { type: 'integer', minimum: 0, maximum: LoopRunner.MAX_OPTIONS, description: 'With meeting: which of its numbered options your choice is; 0 for a way none of them named.' },
+      against_team: { type: 'string', maxLength: LoopRunner.DECISION_CHARS, description: 'With meeting: why your choice goes against the option 3 or 4 members lean to.' },
+      contradicts: { type: 'array', items: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS }, maxItems: LoopRunner.MAX_CONTRADICTS, description: 'Each PRD, architecture or earlier recorded decision line the choice goes against, named so a reader finds it (for example "PRD FR-3: ...").' },
     },
-    required: ['blocker', 'background', 'options', 'choice', 'reason'],
+    required: ['blocker', 'background', 'choice', 'reason'],
     additionalProperties: false,
   } as const
   static readonly CLEAR_PARAMETERS = {
@@ -1181,7 +1584,7 @@ export class LoopTools {
     properties: {
       decision_id: { type: 'string', description: 'The id decide_blocker gave for this pause.' },
       row: { type: 'string', enum: LoopRunner.CLEARING, description: 'The row of the factory\'s table to run.' },
-      story: { type: 'string', description: 'The story, for resolve-reverify and confirm.' },
+      story: { type: 'string', description: 'The story, for resolve-reverify, confirm, resolve-resume and resolve-abandon.' },
     },
     required: ['decision_id', 'row'],
     additionalProperties: false,
@@ -1226,7 +1629,7 @@ export class LoopTools {
     ctx.on('agent/created', async ({ agent }) => { this.attach(agent as unknown as ToolAgent); return undefined })
   }
 
-  /** Registers the eight tools on `agent`, unless it is a judge or has no session. */
+  /** Registers the ten tools on `agent`, unless it is a judge or has no session. */
   attach(agent: ToolAgent): void {
     const sessionId = (agent.session as { id?: unknown } | undefined)?.id
     if (typeof sessionId !== 'string' || this.isJudge(sessionId)) return
@@ -1241,6 +1644,8 @@ export class LoopTools {
       [LoopTools.READ, LoopTools.READ_DESCRIPTION, LoopTools.READ_PARAMETERS, args => this.read(sessionId, args)],
       [LoopTools.DECIDE, LoopTools.DECIDE_DESCRIPTION, LoopTools.DECIDE_PARAMETERS, args => this.decide(sessionId, args)],
       [LoopTools.CLEAR, LoopTools.CLEAR_DESCRIPTION, LoopTools.CLEAR_PARAMETERS, args => this.clear(sessionId, args)],
+      [LoopTools.CALL_TEAM, LoopTools.CALL_TEAM_DESCRIPTION, LoopTools.CALL_TEAM_PARAMETERS, args => this.callTeam(sessionId, args)],
+      [LoopTools.CARRY_OUT, LoopTools.CARRY_OUT_DESCRIPTION, LoopTools.CARRY_OUT_PARAMETERS, args => this.carryOut(sessionId, args)],
     ]
     for (const [name, description, parameters, answer] of tools) {
       agent.ctx.tools.register({ name, description, parameters, output, execute: async (args: unknown) => ({ text: await answer(args) }) })
@@ -1281,7 +1686,25 @@ export class LoopTools {
     })
   }
 
+  /** What `call_team` answers the session `sessionId`. It never throws. */
+  async callTeam(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const helper = await this.runner.callTeam(args)
+      return `The team meets in helper ${helper.number}, Orca tab ${helper.handle}. Its task: ${helper.taskFile}. Its result will come to you as a message; then decide with decide_blocker, meeting ${helper.number}.`
+    })
+  }
+  /** What `carry_out_decision` answers the session `sessionId`. It never throws. */
+  async carryOut(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const helper = await this.runner.carryOut(LoopTools.field(args, 'decision_id'), LoopTools.field(args, 'task'))
+      return `Helper ${helper.number} carries the decision out in Orca tab ${helper.handle}. Its task: ${helper.taskFile}. Its result will come to you as a message; then re-arm with clear_blocker.`
+    })
+  }
+
   /** What `read_run` answers the session `sessionId`. It never throws. */
+
   async read(sessionId: string, args: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
     return LoopTools.answer(() => this.runner.readRun(LoopTools.field(args, 'what') ?? 'status'))

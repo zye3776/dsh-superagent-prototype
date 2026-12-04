@@ -56,7 +56,18 @@ describe.each(MODULES)('loop decisions with %s', (_name, moduleOf) => {
     expect(lines[1]).toMatchObject({ decision_id: 'loop-2', story: null })
   })
 
+  it('writes a judgement call with the four members\' views and the lines it contradicts, as the review page reads them (story 8.8)', async () => {
+    const writer = new LoopDecisionWriter(new FactoryRecordsModule(moduleOf(root)))
+    const team: LoopDecision['team'] = [
+      { role: 'architect', view: 'Leans to option 1: the PRD rules every page.' }, { role: 'product_owner', view: 'Leans to option 1: the spec forgot it.' },
+      { role: 'developer', view: 'Leans to option 2: the spec is what is built.' }, { role: 'product_manager', view: 'Leans to option 1: users expect a heading.' },
+    ]
+    await writer.write(decision({ team, contradicts: ['PRD FR-2: every page has a heading'], options: ['add the heading', 'leave it out'], choice: 'leave it out' }))
+    expect(decisions()[0]).toMatchObject({ team, contradicts: ['PRD FR-2: every page has a heading'], choice: 'leave it out', by: 'super_agent' })
+  })
+
   it('refuses a line not in the agreed shape, naming the field, and writes nothing', async () => {
+
     const writer = new LoopDecisionWriter(new FactoryRecordsModule(moduleOf(root)))
     await expect(writer.write(decision({ options: [] }))).rejects.toThrow(/not in the agreed shape: options/)
     expect(decisions()).toEqual([])

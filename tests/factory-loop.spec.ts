@@ -26,6 +26,7 @@ const COMMANDS = `const ROWS = {
   'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'],
   'resolve-resume': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--no-interactive', '--resume'],
   'resolve-abandon': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--abandon'], stop: ['bmad-loop', 'stop', '<run>'],
+  terminals: ['orca', 'terminal', 'list', '--json'], merges: ['git', 'log', '--merges', '--format=%H%x09%cI%x09%s', '-n', '300'],
 }
 const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
@@ -113,6 +114,12 @@ class World implements OrcaRunner {
   paused = new Map<string, Record<string, unknown>>()
   /** Whether a `resume`, `resolve` or `confirm` moves the run on: its pause is lifted and it reads running. */
   clearingMoves = true
+  /** Each epic's tickets in full, as `tickets.py status` lists them; an epic not named here gets `stories` tickets with an id only. */
+  tickets: Record<string, Record<string, unknown>[]> = {}
+  /** The tabs Orca shows open: each one a `terminal create` opened and no `close` closed, and these besides. */
+  readonly openTabs = new Set<string>()
+  /** The lines `git log --merges --format=%H%x09%cI%x09%s` prints, newest first. */
+  merges: string[] = []
   private tabs = 0
   constructor(project: string) { this.repos = [project] }
 
@@ -144,12 +151,16 @@ class World implements OrcaRunner {
       const cleared = /^bmad-loop (?:resume|resolve) (\S+)/.exec(typed)?.[1]
       if (cleared !== undefined && this.clearingMoves) this.lift(cleared)
       if (epic !== undefined) this.runs.push({ run_id: `20261204-0000${this.runs.length}0-${epic.slice(0, 4)}`, status: 'running' })
-      return json({ ok: true, result: { terminal: { handle: `term_tab-${++this.tabs}` } } })
+      this.openTabs.add(`term_tab-${++this.tabs}`)
+      return json({ ok: true, result: { terminal: { handle: `term_tab-${this.tabs}` } } })
     }
-    if (program === '/bin/orca' && args[0] === 'terminal' && args[1] === 'close') return json({ ok: true })
+    if (program === '/bin/orca' && args[0] === 'terminal' && args[1] === 'close') { this.openTabs.delete(args[3]!); return json({ ok: true }) }
+    if (program === '/bin/orca' && args.join(' ') === 'terminal list --json') return json({ id: 'x', ok: true, result: { terminals: [...this.openTabs].map(handle => ({ handle, title: 'a tab' })) } })
+    if (program === 'git' && args.join(' ') === 'log --merges --format=%H%x09%cI%x09%s -n 300') return { ok: true, stdout: this.merges.join('\n') }
     if (program === '/bin/orca' && args.join(' ') === 'repo list --json') return json({ ok: true, result: { repos: this.repos.map(path => ({ path })) } })
     if (program === 'uv') {
       const epic = args.at(-1)!
+      if (this.tickets[epic] !== undefined) return json({ tickets: this.tickets[epic] })
       const count = this.stories[epic]
       return count === undefined ? { ok: false, error: `{"error": "not a folder: ${epic}"}` } : json({ tickets: Array.from({ length: count }, (_, id) => ({ id: id + 1 })) })
     }
@@ -842,10 +853,10 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       await tools.decide('main-1', DECISION)
       world.failing.set('bmad-loop confirm 1.2 --yes --reverify', 'error: story 1.2 is not awaiting the operator')
       expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'confirm', story: '1.2' }))
-        .toBe('`bmad-loop confirm 1.2 --yes --reverify` failed: error: story 1.2 is not awaiting the operator. The run is as it was (status paused, paused at environment, bmad-loop list says paused); read it before you try anything else.')
+        .toBe(`\`bmad-loop confirm 1.2 --yes --reverify\` failed: error: story 1.2 is not awaiting the operator. The run is as it was (status paused, paused at environment, bmad-loop list says paused); read it before you try anything else.\n${LoopTools.TELL_OWNER}`)
       world.clearingMoves = false
       expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' }))
-        .toBe(`Ran \`bmad-loop resume ${run}\` in Orca tab term_tab-3. The run has not moved in 60 seconds: status paused, paused at environment, bmad-loop list says paused. Read it again before you try anything else.`)
+        .toBe(`Ran \`bmad-loop resume ${run}\` in Orca tab term_tab-3. The run has not moved in 60 seconds: status paused, paused at environment, bmad-loop list says paused. Read it again before you try anything else.\n${LoopTools.TELL_OWNER}`)
     })
 
     it('the three tools answer only the main session, and in plain words', async () => {
@@ -856,15 +867,15 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       }
       expect(await tools.read('main-1', {})).toContain('paused_stage: environment')
       const decided = await tools.decide('main-1', DECISION)
-      expect(decided).toBe(`Decision recorded as loop-id-1 for the run ${run} of epic-one. Clear the blocker under this id.`)
-      expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' })).toBe(`Ran \`bmad-loop resume ${run}\` in Orca tab term_tab-3. The run moves again: status in-progress, bmad-loop list says running.`)
+      expect(decided).toBe(`Decision recorded as loop-id-1 for the run ${run} of epic-one. Clear the blocker under this id.\n${LoopTools.TELL_OWNER}`)
+      expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' })).toBe(`Ran \`bmad-loop resume ${run}\` in Orca tab term_tab-3. The run moves again: status in-progress, bmad-loop list says running.\n${LoopTools.TELL_OWNER}`)
       expect(await tools.clear('main-1', { decision_id: 'nope', row: 'resume' })).toMatch(/^Refused: No decision with that id/)
     })
 
-    it('registers twelve tools, the three of story 8.7, the two of story 8.8 and the two of story 8.9 among them', () => {
+    it('registers thirteen tools, the three of story 8.7, the two of story 8.8, the two of story 8.9 and the report of story 8.12 among them', () => {
       const names: string[] = []
       new LoopTools(runner, () => true, () => false).attach({ id: 'a', session: { id: 'main-1' }, ctx: { tools: { register: (tool: { name: string }) => { names.push(tool.name) } } } } as never)
-      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision', 'wait_for_owner', 'answer_owner'])
+      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision', 'wait_for_owner', 'answer_owner', 'report_batch'])
     })
 
     describe('a judgement call (story 8.8)', () => {
@@ -1356,14 +1367,179 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           expect(await tools.answerOwner('other', { wait_id: 'x', answer: 'y' })).toBe(LoopTools.NOT_MAIN)
           expect(job.decisions).toEqual([])
           const said = await tools.waitForOwner('main-1', HITL)
-          expect(said).toBe(`Recorded as loop-id-1: Story 1.3 waits for the owner; nothing was cleared, and bmad-loop picks no further story of this epic until the story is marked theirs after their answer. Tell the owner now, in this session, in plain words: ${HITL.question} When they answer here, record it with answer_owner, wait_id loop-id-1.`)
+          expect(said).toBe(`Recorded as loop-id-1: Story 1.3 waits for the owner; nothing was cleared, and bmad-loop picks no further story of this epic until the story is marked theirs after their answer. Tell the owner now, in this session, in plain words: ${HITL.question} When they answer here, record it with answer_owner, wait_id loop-id-1.\n${LoopTools.TELL_OWNER}`)
           expect(await tools.waitForOwner('main-1', { ...HITL, why: 'never-decide', story: '1.2' })).toContain('nothing was cleared, and the run goes on as far as bmad-loop lets it.')
-          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'Mine.' })).toBe('The owner\'s answer is recorded as loop-id-3 for story 1.3. Carry it out with carry_out_decision under this id, then clear_blocker under it.')
+          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'Mine.' })).toBe(`The owner's answer is recorded as loop-id-3 for story 1.3. Carry it out with carry_out_decision under this id, then clear_blocker under it.\n${LoopTools.TELL_OWNER}`)
           expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' })).toBe(`Refused: ${LoopRunner.WAITS}`)
           expect(await tools.finish('main-1', { owner_answer: 'loop-id-1' })).toBe(`Refused: ${LoopRunner.WAITS}`)
           expect(await tools.finish('main-1', { owner_answer: 'loop-made-up' })).toMatch(/^Refused: owner_answer must be the id answer_owner gave/)
         })
       })
+    })
+  })
+
+  describe('the report (story 8.12)', () => {
+    const AGREED = '2026-12-04T01:00:00.000Z'
+    const ticket = (ref: string, title: string, extra: Record<string, unknown> = {}) => ({ ref, title, status: '', state: 'planned', hitl: false, ...extra })
+    const decision = (id: string, ts: string, extra: Record<string, unknown> = {}) => ({
+      ts, project, decision_id: id, run: world.runs[0]?.run_id ?? 'r', epic: 'epic-one', story: '1.2', blocker: 'paused at environment', background: 'the probe failed',
+      options: ['Fix the probe', 'Drop the story'], team: [], choice: 'Fix the probe', reason: 'The tooling was missing. Nothing else was wrong.', by: 'super_agent',
+      contradicts: [], critical: false, ...extra,
+    })
+    const merge = (sha: string, at: string, story: string, epic = 'epic-one') => `${sha}\t${at}\tMerge bmad-loop/20261204-0000-x/${epic}/${story} into feature (bmad-loop)`
+    /** The job log as the records module reads it back: the runner's lines, the batch agreed at `AGREED`. */
+    const history = () => ({ actions: async () => job.lines.map(line => ({ ...line, ts: line.kind === 'batch_agreed' ? AGREED : '2026-12-04T01:30:00.000Z' })) as never })
+    const writeRecord = (file: string, lines: unknown[]) => {
+      mkdirSync(join(project, '.factory'), { recursive: true })
+      writeFileSync(join(project, '.factory', file), `${lines.map(line => JSON.stringify(line)).join('\n')}\n`)
+    }
+
+    /** The ticket's sample batch: one epic of three stories, 1.1 and 1.2 merged, 1.3 marked hitl; the run paused with 1.3 left; three decisions, one against the PRD. */
+    const sample = async () => {
+      world.tickets['epic-one'] = [ticket('1.1', 'First story', { status: 'built', state: 'review' }), ticket('1.2', 'Second story', { status: 'built', state: 'review' }), ticket('1.3', 'Third story', { hitl: true })]
+      await runner.agree(['epic-one'])
+      await runner.start('epic-one')
+      const run = world.runs[0]!.run_id
+      world.pause(run, 'ticket-hitl', 'ticket 1.3 is marked hitl', '1.3', [
+        { story_key: '1.1', phase: 'done', ticket: { title: 'First story' } },
+        { story_key: '1.2', phase: 'awaiting-operator', ticket: { title: 'Second story' } },
+        { story_key: '1.4', phase: 'dev-running', ticket: { title: 'Fourth story' } },
+      ])
+      world.merges = [merge('b'.repeat(40), '2026-12-04T03:00:00+00:00', '1.2'), merge('a'.repeat(40), '2026-12-04T02:00:00+00:00', '1.1'),
+        merge('c'.repeat(40), '2026-12-03T23:00:00+00:00', '0.9'), 'd'.repeat(40) + '\t2026-12-04T02:30:00+00:00\tMerge branch \'main\' into feature']
+      writeRecord('loop-decisions.jsonl', [
+        decision('loop-old', '2026-12-03T22:00:00.000Z'),
+        decision('loop-a', '2026-12-04T01:10:00.000Z'),
+        decision('loop-b', '2026-12-04T01:20:00.000Z', { story: '1.2', choice: 'Build the cache in memory', reason: 'Faster to ship. The PRD can follow.', contradicts: ['PRD FR-3: the cache is on disk'] }),
+        decision('loop-c', '2026-12-04T01:40:00.000Z', { story: null, choice: 'Resume the run', reason: 'The environment is fixed.' }),
+      ])
+      return run
+    }
+
+    it('starts with what needs the owner: the contradicting decision and the hitl story, then the two merged stories, then every decision in one line', async () => {
+      const run = await sample()
+      const logged = job.lines.length
+      const report = await runner.report(history())
+      // Every read is a read: the report adds no job log line.
+      expect(job.lines.length).toBe(logged)
+      const lines = report.text.split('\n')
+      expect(lines[0]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC.')
+      expect(lines[1]).toBe('Built and merged: 2 · Running: 1 · Left: 1 · Decisions: 3 · Needs you: 2')
+      const section = (name: string) => { const from = lines.indexOf(name); const to = lines.indexOf('', from); return lines.slice(from + 1, to < 0 ? undefined : to) }
+      expect(lines.indexOf('Needs you:')).toBe(3)
+      expect(section('Needs you:')).toEqual([
+        '- Decision loop-b on story 1.2 of epic-one goes against the plans: Build the cache in memory Follow-up: "PRD FR-3: the cache is on disk": update the PRD through bmad-prd. The super agent changes no planning document.',
+        '- Story 1.3 of epic-one, "Third story", needs a person\'s hand (hitl): it is yours to build.',
+      ])
+      expect(section('Built and merged:')).toEqual([
+        `- 1.1 of epic-one: First story (merge aaaaaaa, 2026-12-04 02:00)`,
+        `- 1.2 of epic-one: Second story (merge bbbbbbb, 2026-12-04 03:00)`,
+      ])
+      expect(section('Running:')).toEqual([
+        `- Run ${run} of epic-one: paused at ticket-hitl on story 1.3: ticket 1.3 is marked hitl.`,
+        '  - 1.4 Fourth story: dev-running',
+        '- Orca tab term_tab-1, the run of epic-one: open.',
+        '- Orca tab term_tab-2, its build sessions (bmad-loop attach): open.',
+      ])
+      expect(section('Left:')).toEqual(['- 1.3 of epic-one: Third story (hitl)'])
+      expect(section('Decisions:')).toEqual([
+        '- 2026-12-04 01:10 · super agent · story 1.2 · Fix the probe — The tooling was missing. (loop-a)',
+        '- 2026-12-04 01:20 · super agent · story 1.2 · Build the cache in memory — Faster to ship. [contradicts the plans] (loop-b)',
+        '- 2026-12-04 01:40 · super agent · whole run · Resume the run — The environment is fixed. (loop-c)',
+      ])
+    })
+
+    it('gives the figures bmad-loop\'s status and the record give, counted on their own', async () => {
+      const run = await sample()
+      const report = await runner.report(history())
+      // Counted from the raw answers and files the fake world and the project hold, not from the report.
+      const answer = await world.run('bmad-loop', ['status', run, '--json'], 0)
+      const tasks = (JSON.parse(answer.ok ? answer.stdout : '{}') as { tasks: { story_key: string }[] }).tasks.map(task => task.story_key)
+      const merged = world.merges.filter(text => text.includes('Merge bmad-loop/') && text.split('\t')[1]! >= '2026-12-04T01:00').map(text => text.split('/').at(-1)!.split(' ')[0]!)
+      const tickets = world.tickets['epic-one']! as { ref: string; state: string; hitl: boolean }[]
+      const recorded = readFileSync(join(project, '.factory', 'loop-decisions.jsonl'), 'utf8').trim().split('\n').map(text => JSON.parse(text) as { ts: string; contradicts: string[] })
+        .filter(line => line.ts >= AGREED)
+      expect(merged).toEqual(['1.2', '1.1'])
+      expect(report.figures).toEqual({
+        merged: merged.length,
+        running: tasks.filter(story => !merged.includes(story)).length,
+        left: tickets.filter(ticket => !merged.includes(ticket.ref) && ticket.state === 'planned' && !tasks.includes(ticket.ref)).length,
+        decisions: recorded.length,
+        needsOwner: recorded.filter(line => line.contradicts.length > 0).length + tickets.filter(ticket => ticket.hitl && !merged.includes(ticket.ref)).length,
+      })
+      expect(report.text.split('\n')[1]).toBe(`Built and merged: ${report.figures.merged} · Running: ${report.figures.running} · Left: ${report.figures.left} · Decisions: ${report.figures.decisions} · Needs you: ${report.figures.needsOwner}`)
+    })
+
+    it('lists a question still waiting and a handover session at the top, and an answered question only among the decisions', async () => {
+      await sample()
+      writeRecord('loop-decisions.jsonl', [
+        decision('loop-w1', '2026-12-04T01:10:00.000Z', { story: '1.3', by: 'owner', choice: `${LOOP_WAIT_PREFIX}Do you build 1.3 yourself?`, reason: LoopRunner.OWNER_WHY.hitl, options: ['The owner answers'] }),
+        decision('loop-w2', '2026-12-04T01:11:00.000Z', { story: '1.2', by: 'owner', choice: `${LOOP_WAIT_PREFIX}May the key be rotated?`, reason: LoopRunner.OWNER_WHY['never-decide'] }),
+        decision('loop-w3', '2026-12-04T01:12:00.000Z', { story: null, by: 'owner', choice: `${LOOP_WAIT_PREFIX}Drop the epic?`, reason: LoopRunner.OWNER_WHY.critical, critical: true }),
+        decision('loop-a3', '2026-12-04T01:13:00.000Z', { story: null, by: 'owner', choice: 'Keep it.', reason: 'The owner answered in the session (wait loop-w3): Keep it.' }),
+      ])
+      writeRecord('handovers.jsonl', [
+        { worktree: '/work/docs', orca_id: 'term_handover-old', ts: '2026-12-03T10:00:00.000Z', project },
+        { worktree: '/work/docs', orca_id: 'term_handover-1', ts: '2026-12-04T01:50:00.000Z', project },
+        { worktree: '/work/docs', orca_id: 'term_handover-2', ts: '2026-12-04T01:55:00.000Z', project },
+      ])
+      world.openTabs.add('term_handover-1')
+      const text = (await runner.report(history())).text
+      const lines = text.split('\n')
+      const needs = lines.slice(lines.indexOf('Needs you:') + 1, lines.indexOf('Built and merged:') - 1)
+      expect(needs).toEqual([
+        '- Question loop-w2 on story 1.2 of epic-one: May the key be rotated? Why it is yours: It asks for an action on the never-decide list (secrets and credentials, cloud sign-ins, agent permission settings), which only the owner takes.',
+        '- Story 1.3 of epic-one, "Third story", needs a person\'s hand (hitl): it is yours to build. Its question loop-w1 waits for your answer.',
+        '- A /bmad session waits for you in Orca (tab term_handover-1, /work/docs), handed over at 2026-12-04 01:50.',
+      ])
+      expect(text).toContain('- Handover sessions since the batch was agreed that are closed now: 1.')
+      expect(text).toContain('- 2026-12-04 01:12 · owner · whole run · asks the owner: Drop the epic? — The super agent judged the question critical, so the owner answers it. [critical] (loop-w3)')
+      expect(text).toContain('- 2026-12-04 01:13 · owner · whole run · Keep it. — The owner answered in the session (wait loop-w3): Keep it. (loop-a3)')
+    })
+
+    it('names a source it cannot read and gives the rest; says so when no batch was agreed', async () => {
+      expect((await runner.report(history())).text).toBe('No batch has been agreed in this job yet, so there is nothing to report.')
+      await sample()
+      world.failing.set('git log --merges --format=%H%x09%cI%x09%s -n 300', 'fatal: not a git repository')
+      world.failing.set('/bin/orca terminal list --json', 'Orca is not running')
+      const text = (await runner.report(history())).text
+      expect(text).toContain('Could not read: the project\'s merges (fatal: not a git repository); the figures leave it out.')
+      expect(text).toContain('Could not read: Orca\'s open tabs (Orca is not running); the figures leave it out.')
+      expect(text).toContain('- Orca tab term_tab-1, the run of epic-one: whether it is open could not be read.')
+      // Without the merges nothing counts as merged: 1.1 (done), 1.2 (awaiting the operator) and 1.4 are the run's; 1.3 is left.
+      expect(text.split('\n')[1]).toBe('Built and merged: 0 · Running: 3 · Left: 1 · Decisions: 3 · Needs you: 2')
+      // A record that is no plain file, and a ticket script that fails, are named too.
+      rmSync(join(project, '.factory', 'loop-decisions.jsonl'))
+      mkdirSync(join(project, '.factory', 'loop-decisions.jsonl'))
+      delete world.tickets['epic-one']
+      world.stories = {}
+      const worse = (await runner.report(history())).text
+      expect(worse).toContain('Could not read: .factory/loop-decisions.jsonl (not a plain file, too large or unreadable); the figures leave it out.')
+      expect(worse).toMatch(/Could not read: the tickets of epic-one \(.*not a folder: epic-one.*\); the figures leave it out\./)
+      expect(worse.split('\n')[1]).toBe('Built and merged: 0 · Running: 3 · Left: 0 · Decisions: 0 · Needs you: 0')
+      expect(text).toContain('  - 1.1 First story: done\n  - 1.2 Second story: awaiting-operator\n  - 1.4 Fourth story: dev-running')
+    })
+
+    it('reports a batch whose run closed, and one the owner stopped, from the job log alone', async () => {
+      const run = await sample()
+      world.finish(run)
+      await runner.finish()
+      const done = (await runner.report(history())).text
+      expect(done).toContain('Running:\n- No run is open.\n')
+      expect(done).toContain('Built and merged:\n- 1.1 of epic-one')
+      await runner.agree(['epic-one'])
+      await runner.stop()
+      const stopped = (await runner.report(history())).text
+      expect(stopped.split('\n')[0]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC (the owner stopped it since); every time is UTC.')
+      expect(stopped).toContain('- No run is open; the owner stopped the batch.')
+    })
+
+    it('answers report_batch only in the main session, and refuses without a job log', async () => {
+      await sample()
+      const tools = new LoopTools(runner, id => id === 'main-1', () => false, history())
+      expect(await tools.report('other')).toBe(LoopTools.NOT_MAIN)
+      expect(await tools.report('main-1')).toMatch(/^Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC\.\nBuilt and merged: 2 · /)
+      expect(await new LoopTools(runner, () => true, () => false).report('main-1')).toBe('Refused: The job log cannot be read here, so no report can be made')
     })
   })
 })
@@ -1412,24 +1588,25 @@ describe('the loop tools', () => {
   afterEach(() => { rmSync(project, { recursive: true, force: true }) })
   const tools = () => new LoopTools(runner, id => id === 'main', id => id.startsWith('factory-judge-'))
 
-  it('gives every agent but a judge the twelve tools, and they work only in the main session', async () => {
+  it('gives every agent but a judge the thirteen tools, and they work only in the main session', async () => {
     const main = agent('main')
     const other = agent('other')
     const judge = agent('factory-judge-1')
     const loop = tools()
     for (const each of [main, other, judge]) loop.attach(each.agent)
-    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision', 'wait_for_owner', 'answer_owner'])
+    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision', 'wait_for_owner', 'answer_owner', 'report_batch'])
     expect(judge.tools).toEqual([])
     for (const [index, args] of [{ epics: ['epic-one'] }, { epic: 'epic-one' }, {}, {}].entries()) expect((await other.tools[index]!.execute(args)).text).toBe(LoopTools.NOT_MAIN)
     expect(job.lines).toEqual([])
     expect((await main.tools[0]!.execute({ epics: ['epic-one', 'epic-two'] })).text).toBe('Batch agreed, in this order: epic-one, epic-two.')
     const started = (await main.tools[1]!.execute({ epic: 'epic-one' })).text
     const runId = world.runs[0]!.run_id
-    expect(started).toBe(`Started \`bmad-loop run --epic epic-one\` in Orca tab term_tab-1 of ${project}. Its build sessions show in Orca tab term_tab-2 (\`bmad-loop attach ${runId}\`).\nDry-run plan:\nplan: 2 stories of epic-one`)
+    expect(started).toBe(`Started \`bmad-loop run --epic epic-one\` in Orca tab term_tab-1 of ${project}. Its build sessions show in Orca tab term_tab-2 (\`bmad-loop attach ${runId}\`).\nDry-run plan:\nplan: 2 stories of epic-one\n${LoopTools.TELL_OWNER}`)
     expect((await main.tools[2]!.execute({})).text).toBe(`Refused: The run ${runId} of epic-one has not finished (its status is in-progress), so nothing was closed`)
     world.finish(runId)
     const finished = (await main.tools[2]!.execute({})).text
     expect(finished.split('\n')[0]).toBe(`The run ${runId} of epic-one finished: bmad-loop cleanup ran and Orca tab(s) term_tab-1, term_tab-2 closed.`)
+    expect(finished.split('\n').at(-1)).toBe(LoopTools.TELL_OWNER)
     expect(finished.split('\n')[1]).toBe(`Next epic: Started \`bmad-loop run --epic epic-two\` in Orca tab term_tab-3 of ${project}. Its build sessions show in Orca tab term_tab-4 (\`bmad-loop attach ${world.runs[1]!.run_id}\`).`)
     expect((await main.tools[3]!.execute({})).text).toBe('Batch stopped: no further epic of epic-one, epic-two starts. The run of epic-two (Orca tab term_tab-3) is still running; it was not stopped.')
     world.finish(world.runs[1]!.run_id)
@@ -1451,7 +1628,7 @@ describe('the loop tools', () => {
     tools().install({ on: (_name: string, fn: (event: { agent: unknown }) => unknown) => { listener = fn; return () => {} } } as never)
     const main = agent('main')
     listener!({ agent: main.agent })
-    expect(main.tools).toHaveLength(12)
+    expect(main.tools).toHaveLength(13)
   })
 
   it('starts a helper only from the main session, and says where its task is and how its result comes', async () => {

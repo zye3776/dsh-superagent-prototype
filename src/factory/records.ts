@@ -88,6 +88,13 @@ export const LOOP_WAIT_PREFIX = 'Waits for the owner: '
 export function isOwnerWait(line: Pick<LoopDecision, 'by' | 'choice'>): boolean {
   return line.by === 'owner' && line.choice.startsWith(LOOP_WAIT_PREFIX)
 }
+/** How the owner's answer to a wait starts its `reason`, naming the wait's id (story 8.9); the words the owner said follow. */
+export const LOOP_ANSWER_REASON = /^The owner answered in the session \(wait (\S+)\): /
+/** The id of the wait that `line` answers, when it is the owner's answer to one; `undefined` for any other line. */
+export function waitAnsweredBy(line: Pick<LoopDecision, 'by' | 'choice' | 'reason'>): string | undefined {
+  if (line.by !== 'owner' || isOwnerWait(line)) return undefined
+  return LOOP_ANSWER_REASON.exec(line.reason)?.[1]
+}
 /**
  * One step's detail as the factory's `StepDetailReader` gives it, read through the step's pointers from the records that hold each part. A part is `null`
  * when no record holds it for this step. `loop` is set only on a `loop_decision` step whose decision was found; it is left out by a factory module built

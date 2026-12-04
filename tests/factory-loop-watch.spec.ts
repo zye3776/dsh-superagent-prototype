@@ -568,7 +568,8 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       const lines = job.news[0]!.split('\n')
       const at = lines.findIndex(line => line.startsWith('- paused'))
       expect(lines[at + 1]).toBe(`  What to do: ${LoopBlockerGuide.ENVIRONMENT}`)
-      expect(lines.at(-1)).toBe(LoopBlockerGuide.ORDER)
+      expect(lines.at(-2)).toBe(LoopBlockerGuide.ORDER)
+      expect(lines.at(-1)).toBe(LoopTools.TELL_OWNER)
     })
 
     it('writes one instruction out once when one incident shows as two pauses', async () => {
@@ -657,7 +658,7 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       await poll()
       expect(delivery.told).toHaveLength(1)
       expect(delivery.told[0]!.session).toBe('main-1')
-      expect(delivery.told[0]!.text).toMatch(/^helper 1 finished; its tab term_tab-\d+ is closed\. Its result .*:\nRemoved the trailing comma\.$/)
+      expect(delivery.told[0]!.text).toMatch(/^helper 1 finished; its tab term_tab-\d+ is closed\. Its result .*:\nRemoved the trailing comma\.\nIf the owner is in this session, tell them what this changed in one line now, unasked\.$/)
       expect(job.news).toEqual([delivery.told[0]!.text])
       expect(job.commands.at(-1)).toBe(`orca terminal close --terminal ${helper.handle} --tab`)
       await poll()

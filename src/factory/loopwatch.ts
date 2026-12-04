@@ -211,7 +211,9 @@ export class LoopWatcher {
   }
 
   /** Writes the `message_in` line and steers the text into the main session; a failed delivery is warned about once and the line stays. */
-  private async tell(text: string): Promise<void> {
+  private async tell(news: string): Promise<void> {
+    // Every message is news the owner hears of unasked when they are in the session (story 8.12).
+    const text = LoopTools.news(news)
     await this.options.job.messageIn(LoopRunner.NEWS_FROM, text)
     const session = this.options.runner.session ?? this.options.mainSession()
     if (session === undefined) {

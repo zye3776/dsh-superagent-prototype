@@ -42,7 +42,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait, type JobLogLine, type LoopDecision } from './records.ts'
+import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait, waitAnsweredBy, type JobLogLine, type LoopDecision } from './records.ts'
+import { LoopReport, type BatchReport, type ReportEpic, type ReportHandover, type ReportMerge, type ReportTab, type ReportTicket } from './report.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ExecFileRunner, type OrcaRun, type OrcaRunner } from './talk.ts'
@@ -277,6 +278,9 @@ export interface LoopHistory { actions(project: string): Promise<readonly JobLog
  * messages written since the batch was agreed (`news`, oldest first), or `problem` when part of it could not be read.
  */
 export interface RestoredBatch { batch?: readonly string[]; sessionId?: string; live?: StartedRun; news: string[]; problem?: string }
+
+/** The factory's record files in a project's `.factory/` that the runner reads, read only. */
+const FactoryFiles = { DECISIONS: 'loop-decisions.jsonl', HANDOVERS: 'handovers.jsonl' } as const
 
 /**
  * Runs bmad-loop for the batch the owner agreed. One runner serves one job: it keeps the newest batch of that job, the run it started and the
@@ -697,6 +701,112 @@ export class LoopRunner {
   get helperAtWork(): OpenHelper | undefined { return this.helper }
 
   /**
+   * The report on the newest batch this job agreed (story 8.12), built by `LoopReport` from: the `batch_agreed` line of the job log (`history`) and
+   * whether a `batch_stopped` line came after it; each epic's tickets (the `stories` row); the open run's `status --json`; the project's merges (the
+   * `merges` row); `.factory/loop-decisions.jsonl` and `.factory/handovers.jsonl`; and the tabs Orca has open (the `terminals` row). Every read is a
+   * read: no job log line. A source that cannot be read is named in the report and the rest is still given. With no batch agreed it says so.
+   */
+  report(history: LoopHistory): Promise<BatchReport> {
+    return this.serial(async () => {
+      const project = await this.project()
+      const lines = await history.actions(project)
+      const at = lines.findLastIndex(line => line.kind === 'batch_agreed')
+      if (at < 0) return { text: LoopReport.NO_BATCH, figures: { merged: 0, running: 0, left: 0, decisions: 0, needsOwner: 0 } }
+      const agreed = lines[at]!
+      const batch = agreed.summary.split(', ')
+      const stopped = lines.slice(at + 1).some(line => line.kind === 'batch_stopped')
+      const { LoopCommands } = await this.table.module()
+      const table = new LoopCommands()
+      const read = (name: string, values: Record<string, string> = {}) => this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill(name, values)), false)
+      const unread: string[] = []
+
+      const epics: ReportEpic[] = []
+      for (const epic of batch) {
+        const answer = await read('stories', { epic })
+        const tickets = answer.ok ? LoopRunner.json(answer.stdout)?.tickets : undefined
+        if (!Array.isArray(tickets)) {
+          unread.push(`the tickets of ${epic} (${answer.ok ? 'the ticket script gave no list' : LoopRunner.firstLine(answer.error)})`)
+          epics.push({ epic })
+          continue
+        }
+        epics.push({ epic, tickets: tickets.flatMap(ticket => LoopRunner.ticketOf(ticket)) })
+      }
+
+      const live = this.live !== undefined && batch.includes(this.live.epic) ? this.live : undefined
+      let status: Record<string, unknown> | undefined
+      if (live?.run !== undefined) {
+        const answer = await read('status', { run: live.run })
+        status = answer.ok ? LoopRunner.json(answer.stdout) : undefined
+        if (status === undefined) unread.push(`the status of run ${live.run} (${answer.ok ? 'not JSON' : LoopRunner.firstLine(answer.error)})`)
+      }
+
+      let merges: ReportMerge[] | undefined
+      const log = await read('merges')
+      if (log.ok) merges = log.stdout.split('\n').flatMap(line => LoopReport.mergeOf(line) ?? [])
+      else unread.push(`the project's merges (${LoopRunner.firstLine(log.error)})`)
+
+      let open: Set<string> | undefined
+      const listed = await read('terminals')
+      const terminals = listed.ok ? (LoopRunner.json(listed.stdout)?.result as { terminals?: unknown } | undefined)?.terminals : undefined
+      if (Array.isArray(terminals)) open = new Set(terminals.flatMap(each => typeof (each as { handle?: unknown } | null)?.handle === 'string' ? [(each as { handle: string }).handle] : []))
+      else unread.push(`Orca's open tabs (${listed.ok ? 'not a terminal list' : LoopRunner.firstLine(listed.error)})`)
+
+      const recorded = LoopRunner.recordLines(project, FactoryFiles.DECISIONS)
+      let decisions: LoopDecision[] | undefined
+      if (recorded === undefined) unread.push(`.factory/${FactoryFiles.DECISIONS} (not a plain file, too large or unreadable)`)
+      else {
+        // The lines this session of DSH kept stand in for any the file does not hold yet.
+        const byId = new Map<string, LoopDecision>()
+        for (const line of recorded) if (LoopRunner.isDecision(line)) byId.set(`${line.decision_id}\u0000${line.ts}`, line)
+        for (const line of this.decisionLines.values()) if (![...byId.values()].some(each => each.decision_id === line.decision_id)) byId.set(`${line.decision_id}\u0000${line.ts}`, line)
+        decisions = [...byId.values()].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+      }
+
+      const handed = LoopRunner.recordLines(project, FactoryFiles.HANDOVERS)
+      let handovers: ReportHandover[] | undefined
+      if (handed === undefined) unread.push(`.factory/${FactoryFiles.HANDOVERS} (not a plain file, too large or unreadable)`)
+      else {
+        handovers = handed.flatMap(line => typeof line.orca_id === 'string' && typeof line.ts === 'string'
+          ? [{ orcaId: line.orca_id, worktree: typeof line.worktree === 'string' ? line.worktree : '(worktree not named)', ts: line.ts, open: open?.has(line.orca_id) }]
+          : [])
+      }
+
+      const tabs: ReportTab[] = []
+      const tab = (handle: string | undefined, what: string) => { if (handle !== undefined && this.opened.has(handle)) tabs.push({ handle, what, open: open?.has(handle) }) }
+      if (live !== undefined) {
+        tab(live.handle, `the run of ${live.epic}`)
+        tab(live.attach, 'its build sessions (bmad-loop attach)')
+        for (const handle of live.tabs ?? []) tab(handle, 'a clearing command')
+      }
+      const helper = this.helper === undefined ? undefined : { number: this.helper.number, handle: this.helper.handle }
+
+      return LoopReport.build({
+        batch, agreedAt: agreed.ts, stopped, epics,
+        ...(live === undefined ? {} : { live: { ...(live.run === undefined ? {} : { run: live.run }), epic: live.epic, ...(status === undefined ? {} : { status }) } }),
+        ...(helper === undefined ? {} : { helper }),
+        ...(merges === undefined ? {} : { merges }),
+        ...(decisions === undefined ? {} : { decisions }),
+        ...(handovers === undefined ? {} : { handovers }),
+        tabs, unread,
+      })
+    })
+  }
+
+  /** One entry of `tickets.py status`'s list, as the report reads it; nothing for an entry without a ref. */
+  private static ticketOf(value: unknown): ReportTicket[] {
+    const ticket = value as Record<string, unknown> | null
+    if (typeof ticket?.ref !== 'string') return []
+    const text = (key: string) => typeof ticket[key] === 'string' ? ticket[key] as string : ''
+    return [{ ref: ticket.ref, title: text('title'), status: text('status'), state: text('state'), hitl: ticket.hitl === true }]
+  }
+  /** Whether a line of `loop-decisions.jsonl` has the fields the report reads. */
+  private static isDecision(line: Record<string, unknown>): line is Record<string, unknown> & LoopDecision {
+    return typeof line.decision_id === 'string' && typeof line.ts === 'string' && typeof line.epic === 'string' && typeof line.choice === 'string'
+      && typeof line.reason === 'string' && (line.by === 'owner' || line.by === 'super_agent') && Array.isArray(line.contradicts)
+      && (line.story === null || typeof line.story === 'string')
+  }
+
+  /**
    * Starts a helper for `task`, the super agent's plain words: writes them to `helper-<n>.md` in the operator folder of the open run
    * (`<epic folder>/operator-<run>/`, made if missing; `n` is one more than the highest helper number there) and opens the table's `helper`
    * row in a new Orca tab of the project, which records its `loop_command` and `session_start` lines. The task goes into the file only, never
@@ -951,19 +1061,26 @@ export class LoopRunner {
     if (typeof id !== 'string' || this.decided.get(id) !== live.run) return undefined
     const kept = this.decisionLines.get(id)
     if (kept !== undefined) return kept
-    const file = join(live.project, '.factory', 'loop-decisions.jsonl')
-    let found: LoopDecision | undefined
-    try {
-      const stat = lstatSync(file)
-      if (!stat.isFile() || stat.size > LoopRunner.DECISIONS_BYTES) return undefined
-      for (const text of readFileSync(file, 'utf8').split('\n')) {
-        if (!text.includes(id)) continue
-        const line = LoopRunner.json(text) as LoopDecision | undefined
-        if (line?.decision_id === id && line.run === live.run && typeof line.choice === 'string' && typeof line.reason === 'string') found = line
-      }
-    } catch { return undefined }
+    const found = LoopRunner.recordLines(live.project, FactoryFiles.DECISIONS)?.findLast(line => {
+      const each = line as Partial<LoopDecision>
+      return each.decision_id === id && each.run === live.run && typeof each.choice === 'string' && typeof each.reason === 'string'
+    }) as LoopDecision | undefined
     if (found !== undefined) this.decisionLines.set(id, found)
     return found
+  }
+
+  /**
+   * The lines of the project's `.factory/<file>` that read as JSON objects, oldest first, read only; `undefined` when the file is not a plain file, is
+   * larger than `DECISIONS_BYTES` or cannot be read. A missing file is no lines.
+   */
+  private static recordLines(project: string, file: string): Record<string, unknown>[] | undefined {
+    const path = join(project, '.factory', file)
+    try {
+      if (!existsSync(path)) return []
+      const stat = lstatSync(path)
+      if (!stat.isFile() || stat.size > LoopRunner.DECISIONS_BYTES) return undefined
+      return readFileSync(path, 'utf8').split('\n').map(text => LoopRunner.json(text)).filter((line): line is Record<string, unknown> => line !== undefined)
+    } catch { return undefined }
   }
 
   /** Why the wait `line` went to the owner, read from the first sentence of its reason; `undefined` for a line that is no wait. */
@@ -974,9 +1091,7 @@ export class LoopRunner {
 
   /** The wait the owner's answer `line` answers, found by the id its reason names; `undefined` for a line that is no owner's answer. */
   private waitOf(line: LoopDecision, live: StartedRun & { run: string }): LoopDecision | undefined {
-    if (line.by !== 'owner' || isOwnerWait(line)) return undefined
-    const id = /^The owner answered in the session \(wait (\S+)\): /.exec(line.reason)?.[1]
-    const wait = this.lineOf(id, live)
+    const wait = this.lineOf(waitAnsweredBy(line), live)
     return wait !== undefined && isOwnerWait(wait) ? wait : undefined
   }
 
@@ -1657,6 +1772,17 @@ export class LoopTools {
   static readonly CARRY_OUT = 'carry_out_decision'
   static readonly WAIT = 'wait_for_owner'
   static readonly ANSWER = 'answer_owner'
+  static readonly REPORT = 'report_batch'
+  /**
+   * The line that ends the answer of each tool that changes the run, and each loop watcher message (story 8.12): the owner hears of a start, a pause, a
+   * move on, a close and a decision without asking.
+   */
+  static readonly TELL_OWNER = 'If the owner is in this session, tell them what this changed in one line now, unasked.'
+  static readonly REPORT_DESCRIPTION = 'Report on the batch when the owner asks for a report or for progress: the factory reads bmad-loop\'s status,'
+    + ' each epic\'s tickets, the merges, the loop decisions, the handover sessions and Orca\'s open tabs, and gives the report in a fixed order:'
+    + ' the figures, what needs the owner (questions waiting for their answer, decisions that go against the plans with the follow-up each calls'
+    + ' for, stories marked for a person, handover sessions waiting for them), then what was built and merged, what is running, what is left,'
+    + ' and every decision in one line. Give it to the owner as your answer, in its order, adding nothing before what needs them. No file is kept.'
   static readonly AGREE_DESCRIPTION = 'Record the batch of epics the owner agreed, in the agreed order. Call it only after the owner said yes to that'
     + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page. An epic'
     + ' with no stories is refused: tell the owner it needs planning first, and agree the batch without it only if they say so.'
@@ -1830,17 +1956,20 @@ export class LoopTools {
   private readonly runner: LoopRunner
   private readonly isMain: (sessionId: string) => boolean
   private readonly isJudge: (sessionId: string) => boolean
-  constructor(runner: LoopRunner, isMain: (sessionId: string) => boolean, isJudge: (sessionId: string) => boolean) {
+  private readonly history: LoopHistory | undefined
+  /** `history` reads the job log back, for the report; without it `report_batch` refuses. */
+  constructor(runner: LoopRunner, isMain: (sessionId: string) => boolean, isJudge: (sessionId: string) => boolean, history?: LoopHistory) {
     this.runner = runner
     this.isMain = isMain
     this.isJudge = isJudge
+    this.history = history
   }
 
   install(ctx: Pick<Context, 'on'>): void {
     ctx.on('agent/created', async ({ agent }) => { this.attach(agent as unknown as ToolAgent); return undefined })
   }
 
-  /** Registers the twelve tools on `agent`, unless it is a judge or has no session. */
+  /** Registers the thirteen tools on `agent`, unless it is a judge or has no session. */
   attach(agent: ToolAgent): void {
     const sessionId = (agent.session as { id?: unknown } | undefined)?.id
     if (typeof sessionId !== 'string' || this.isJudge(sessionId)) return
@@ -1859,6 +1988,7 @@ export class LoopTools {
       [LoopTools.CARRY_OUT, LoopTools.CARRY_OUT_DESCRIPTION, LoopTools.CARRY_OUT_PARAMETERS, args => this.carryOut(sessionId, args)],
       [LoopTools.WAIT, LoopTools.WAIT_DESCRIPTION, LoopTools.WAIT_PARAMETERS, args => this.waitForOwner(sessionId, args)],
       [LoopTools.ANSWER, LoopTools.ANSWER_DESCRIPTION, LoopTools.ANSWER_PARAMETERS, args => this.answerOwner(sessionId, args)],
+      [LoopTools.REPORT, LoopTools.REPORT_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.report(sessionId)],
     ]
     for (const [name, description, parameters, answer] of tools) {
       agent.ctx.tools.register({ name, description, parameters, output, execute: async (args: unknown) => ({ text: await answer(args) }) })
@@ -1873,12 +2003,12 @@ export class LoopTools {
   /** What `start_loop` answers the session `sessionId`. It never throws. */
   async start(sessionId: string, args: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
-    return LoopTools.answer(async () => LoopTools.started(await this.runner.start(LoopTools.field(args, 'epic'))))
+    return LoopTools.answer(async () => LoopTools.news(LoopTools.started(await this.runner.start(LoopTools.field(args, 'epic')))))
   }
   /** What `finish_loop` answers the session `sessionId`. It never throws. */
   async finish(sessionId: string, args?: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
-    return LoopTools.answer(async () => LoopTools.finished(await this.runner.finish(LoopTools.field(args, 'owner_answer'))))
+    return LoopTools.answer(async () => LoopTools.news(LoopTools.finished(await this.runner.finish(LoopTools.field(args, 'owner_answer')))))
   }
   /** What `stop_batch` answers the session `sessionId`. It never throws. */
   async stop(sessionId: string): Promise<string> {
@@ -1925,9 +2055,9 @@ export class LoopTools {
       const goesOn = LoopRunner.whyOf(line) === 'hitl'
         ? 'bmad-loop picks no further story of this epic until the story is marked theirs after their answer'
         : 'the run goes on as far as bmad-loop lets it'
-      return `Recorded as ${line.decision_id}: ${what} waits for the owner; nothing was cleared, and ${goesOn}.`
+      return LoopTools.news(`Recorded as ${line.decision_id}: ${what} waits for the owner; nothing was cleared, and ${goesOn}.`
         + ` Tell the owner now, in this session, in plain words: ${line.choice.slice(LOOP_WAIT_PREFIX.length)}`
-        + ` When they answer here, record it with answer_owner, wait_id ${line.decision_id}.`
+        + ` When they answer here, record it with answer_owner, wait_id ${line.decision_id}.`)
     })
   }
   /** What `answer_owner` answers the session `sessionId`. It never throws. */
@@ -1935,8 +2065,16 @@ export class LoopTools {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
     return LoopTools.answer(async () => {
       const line = await this.runner.answerOwner(LoopTools.field(args, 'wait_id'), LoopTools.field(args, 'answer'))
-      return `The owner's answer is recorded as ${line.decision_id}${line.story === null ? '' : ` for story ${line.story}`}.`
-        + ` Carry it out with carry_out_decision under this id, then clear_blocker under it.`
+      return LoopTools.news(`The owner's answer is recorded as ${line.decision_id}${line.story === null ? '' : ` for story ${line.story}`}.`
+        + ` Carry it out with carry_out_decision under this id, then clear_blocker under it.`)
+    })
+  }
+  /** What `report_batch` answers the session `sessionId`: the report's text. It never throws. */
+  async report(sessionId: string): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      if (this.history === undefined) throw new LoopRefusal('The job log cannot be read here, so no report can be made')
+      return (await this.runner.report(this.history)).text
     })
   }
   /** What `read_run` answers the session `sessionId`. It never throws. */
@@ -1950,7 +2088,7 @@ export class LoopTools {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
     return LoopTools.answer(async () => {
       const line = await this.runner.decide(args)
-      return `Decision recorded as ${line.decision_id} for the run ${line.run} of ${line.epic}${line.story === null ? '' : `, story ${line.story}`}. Clear the blocker under this id.`
+      return LoopTools.news(`Decision recorded as ${line.decision_id} for the run ${line.run} of ${line.epic}${line.story === null ? '' : `, story ${line.story}`}. Clear the blocker under this id.`)
     })
   }
   /** What `clear_blocker` answers the session `sessionId`. It never throws. */
@@ -1959,10 +2097,10 @@ export class LoopTools {
     return LoopTools.answer(async () => {
       const done = await this.runner.clear(LoopTools.field(args, 'decision_id'), LoopTools.field(args, 'row'), LoopTools.field(args, 'story'))
       const where = done.handle === undefined ? '' : ` in Orca tab ${done.handle}`
-      if (done.failed !== undefined) return `\`${done.command}\` failed: ${done.failed}. The run is as it was (${done.status}); read it before you try anything else.`
-      return done.moved
+      if (done.failed !== undefined) return LoopTools.news(`\`${done.command}\` failed: ${done.failed}. The run is as it was (${done.status}); read it before you try anything else.`)
+      return LoopTools.news(done.moved
         ? `Ran \`${done.command}\`${where}. The run moves again: ${done.status}.`
-        : `Ran \`${done.command}\`${where}. The run has not moved in ${LoopRunner.MOVE_TRIES * LoopRunner.MOVE_WAIT_MS / 1000} seconds: ${done.status}. Read it again before you try anything else.`
+        : `Ran \`${done.command}\`${where}. The run has not moved in ${LoopRunner.MOVE_TRIES * LoopRunner.MOVE_WAIT_MS / 1000} seconds: ${done.status}. Read it again before you try anything else.`)
     })
   }
 
@@ -1987,6 +2125,8 @@ export class LoopTools {
       : ' No attach tab opened: the run\'s id did not show in `bmad-loop list` in time.'
     return `Started \`${run.command}\` in Orca tab ${run.handle} of ${run.project}.${attach}\nDry-run plan:\n${run.plan ?? '(none)'}`
   }
+  /** `text` with the line that asks the super agent to tell the owner unasked. */
+  static news(text: string): string { return `${text}\n${LoopTools.TELL_OWNER}` }
   private static field(args: unknown, name: string): unknown {
     return typeof args === 'object' && args !== null ? (args as Record<string, unknown>)[name] : undefined
   }

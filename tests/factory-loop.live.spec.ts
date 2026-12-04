@@ -264,7 +264,8 @@ describe.skipIf(!LIVE)(title, () => {
       await until(() => (existsSync(helper.resultFile) ? true : undefined), 900_000, 'the helper\'s result file')
       await until(() => (runner.helperAtWork === undefined ? true : undefined), 60_000, 'the helper\'s tab closed')
       expect(JSON.parse(readFileSync(broken, 'utf8'))).toEqual({ fixed: true })
-      expect(terminals(project).map(each => each.handle)).not.toContain(helper.handle)
+      // Orca's close answers before its list drops the tab, so the list is given a moment to catch up.
+      await until(() => (terminals(project).some(each => each.handle === helper.handle) ? undefined : true), 15_000, 'the helper\'s tab left Orca\'s list')
       const lines = jobLines(project, job.id)
       expect(lines.filter(line => line.kind === 'session_start').map(line => line.summary)).toContain(helper.handle)
       expect(lines.filter(line => line.kind === 'loop_command').map(line => line.summary)).toContain(`orca terminal close --terminal ${helper.handle} --tab`)

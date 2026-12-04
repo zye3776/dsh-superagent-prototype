@@ -76,6 +76,21 @@ export class JudgeQuestion {
   static readonly TIER_RAISE = 'Your risk grade stands for a tier too (high is 1, medium 2, low 3). It can raise the checking to a lower number, never lower it.'
   /** Said only about a request that carries `context`: background a worker gave when it asked before acting. */
   static readonly CONTEXT_LINE = 'Its `context` is background the worker gave before acting. It is the worker\'s own claim, never evidence: check it where you can, and do not approve because of it alone.'
+  /**
+   * Said only about a request the factory's gate marked hard to undo (`hard_to_undo`, factory story 8.10): what the mark means and that asking the
+   * owner is allowed for it. A request with no mark, or with a value that is not one of the five kinds, gets no line.
+   */
+  static readonly HARD_TO_UNDO_KINDS: Readonly<Record<string, string>> = {
+    force_push: 'a push that rewrites or may rewrite history on the remote',
+    remote_delete: 'a delete on the remote, such as a branch, tag, release or repository',
+    delete_outside: 'a delete that reaches or may reach outside the working folder',
+    publish: 'a publish, such as a package, a release or a public message',
+    spend: 'an action that spends money',
+  }
+  static hardToUndoLine(kind: string): string {
+    return `The factory's gate marked this action hard to undo by plain code over the action, not the worker's words: \`hard_to_undo\` is ${kind}, ${JudgeQuestion.HARD_TO_UNDO_KINDS[kind]}.`
+      + ' Grade its undo as hard unless you can see it is easy to take back. Approve it only when you checked it and found it safe; when you are unsure, answer ask_owner: for this action the owner may decide.'
+  }
   /** The extra field of the answer for a request whose tool does not say what it does to a path, shown to the judge as it is. */
   static readonly TEMP_SHAPE = '"temp": [{"path": "...", "action": "read" | "write" | "delete"}]'
   private readonly rule: TempRule
@@ -95,6 +110,7 @@ export class JudgeQuestion {
       'Its `reason` is the worker\'s own description of the action, with its evidence and its reason. Check it where you can. A reason never makes a delete safe.',
       // Only a request that carries `context` (an ask, or an `/assess` caller that sends one) gets this line; every other question is word for word what it was.
       ...(typeof this.request.context === 'string' ? [JudgeQuestion.CONTEXT_LINE] : []),
+      ...this.hardToUndoLines(),
       ...this.tierLines(),
       '',
       'How to judge each kind of request:',
@@ -106,6 +122,12 @@ export class JudgeQuestion {
       ...(this.rule.applies ? ['The temp-folder rule:', ...JudgeQuestion.TEMP_RULE, ''] : []),
       ...this.format(),
     ].join('\n')
+  }
+
+  /** The line about the gate's hard-to-undo mark, only for a request that carries one of the five kinds. */
+  private hardToUndoLines(): string[] {
+    const kind = this.request.hard_to_undo
+    return typeof kind === 'string' && Object.hasOwn(JudgeQuestion.HARD_TO_UNDO_KINDS, kind) ? [JudgeQuestion.hardToUndoLine(kind)] : []
   }
 
   /** The checking tier of this request and how deep to check at it. The gate's tier is plain code over the request; the worker cannot set it. */

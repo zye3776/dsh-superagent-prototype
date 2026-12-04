@@ -336,6 +336,8 @@ export class LoopRunner {
   /** The longest field of a decision, and the most options. */
   static readonly DECISION_CHARS = 4_000
   static readonly MAX_OPTIONS = 10
+  /** How much of a meeting's option is quoted where a decision line names it by its text. */
+  static readonly OPTION_CHARS = 200
   /** How often, and how far apart, `status --json` is read after a clearing command to see the run move again. */
   /** The refusal for acting under a wait's own id. */
   static readonly WAITS = 'That id is a wait for the owner\'s answer, which nothing acts on: when the owner answers in this session, record it with answer_owner and act under the answer\'s id'
@@ -441,7 +443,8 @@ export class LoopRunner {
   /**
    * Closes the run this job started once bmad-loop reports it finished: `bmad-loop cleanup`, then each of its tabs by handle, then the next epic of
    * the batch is started the way `start` starts one; after the last epic the batch ends. A run that ended without finishing (stopped, crashed, or
-   * never listed) is closed the same way but starts no next epic. A run that is still going is left as it is.
+   * never listed, or shown as `interrupted` by `bmad-loop list` because its engine died) is closed the same way but starts no next epic. A run that is
+   * still going is left as it is.
    * With `ownerAnswer`, the owner's answer (`answerOwner`) to the wait on a `hitl` story of this run, a run paused because only that story is left
    * is first stopped with the table's `stop` row and then closed as finished: the epic counts as done, the story is left to the owner, and the next
    * epic starts. Refused, with nothing run, for any other id or a run that is still building.
@@ -489,6 +492,8 @@ export class LoopRunner {
         } else if (!kinds.has('finished')) {
           if (kinds.has('stopped')) ended = 'stopped'
           else if (kinds.has('crashed')) ended = 'crashed'
+          // A run whose engine died still reads `in-progress` in its status and `interrupted` in `bmad-loop list`: it is over, as `look` tells it.
+          else if (status !== undefined && await this.interrupted(live.project, live.run, LoopCommands, table)) ended = 'crashed'
           else {
             const said = typeof status?.status === 'string' ? `its status is ${status.status}` : 'its status could not be read'
             throw new LoopRefusal(`The run ${live.run} of ${live.epic} has not finished (${said}), so nothing was closed`)
@@ -528,6 +533,13 @@ export class LoopRunner {
         return { ...done, nextRefused: error instanceof LoopRefusal ? error.message : 'the loop runner failed on the next epic' }
       }
     })
+  }
+
+  /** Whether `bmad-loop list` shows `run` as `interrupted` (its engine died). Not when the list cannot be read. */
+  private async interrupted(project: string, run: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable): Promise<boolean> {
+    const listed = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('list')))
+    const runs = listed.ok ? LoopRunner.runsOf(listed.stdout) : undefined
+    return runs?.find(each => each.run_id === run)?.status === 'interrupted'
   }
 
   /** Ends the agreed batch at the owner's word: one `batch_stopped` line, and no further epic starts. A live run is left running. */
@@ -593,6 +605,8 @@ export class LoopRunner {
    * messages since the batch was agreed (`news`). The run is the newest `run --epic` tab whose handle no later `close` closed; its id is the one its
    * attach tab was opened for, else the one live run `bmad-loop list` shows. When `list` cannot be read, the batch is kept and no run is taken.
    * Epics started before count as done, so `finish` moves on past them. Nothing is restored over a batch this job already agreed.
+   * A helper whose tab no later `close` closed is taken up again wherever its lines are in the log: also when the batch was stopped, or a newer one
+   * agreed, after it started.
    */
   restore(project: string, history: LoopHistory): Promise<RestoredBatch> {
     return this.serial(async () => {
@@ -602,23 +616,24 @@ export class LoopRunner {
       if (at < 0) return { news: [] }
       const agreed = lines[at]!
       const after = lines.slice(at + 1)
-      if (after.some(line => line.kind === 'batch_stopped')) return { news: [] }
       const { LoopCommands } = await this.table.module()
       const table = new LoopCommands()
       const textOf = (name: string, values: Record<string, string>): string | undefined => {
         try { return LoopCommands.shellText(table.fill(name, values).argv) } catch { return undefined }
       }
+      // The helper is looked for in the whole log, not only since the newest batch: a stopped or replaced batch leaves its helper at work.
+      const helperProblem = this.takeUp(project, LoopRunner.helperLeft(lines, textOf, this.now()))
+      if (after.some(line => line.kind === 'batch_stopped')) return { news: [], ...(helperProblem === undefined ? {} : { problem: helperProblem }) }
       const batch = agreed.summary.split(', ')
       const runTexts = new Map(batch.map(epic => [textOf('run', { epic }), epic] as const))
       if (runTexts.has(undefined) || runTexts.size !== batch.length) {
-        return { news: [], problem: 'The newest agreed batch in the job log could not be read, so no batch was restored' }
+        return { news: [], problem: `The newest agreed batch in the job log could not be read, so no batch was restored${helperProblem === undefined ? '' : `; ${helperProblem}`}` }
       }
       const started = new Set<string>()
       const news: string[] = []
       let open: StartedRun | undefined
       // The tab command whose `session_start` line, with the tab's handle, comes next.
       let tab: { epic: string; command: string } | { run: string } | { helper: HelperName } | { clearing: true } | undefined
-      let helper: (HelperName & { handle: string; startedAt: number }) | undefined
       // The loop decisions recorded since the open run's tab was opened: they were taken for that run.
       let decisions: string[] = []
       for (const line of after) {
@@ -628,8 +643,7 @@ export class LoopRunner {
           if ('clearing' in tab) {
             if (open !== undefined) (open.tabs ??= []).push(line.summary)
           } else if ('helper' in tab) {
-            const startedAt = Date.parse(line.ts)
-            helper = { ...tab.helper, handle: line.summary, startedAt: Number.isNaN(startedAt) ? this.now() : startedAt }
+            // The helper's tab: `helperLeft` reads it.
           } else if ('epic' in tab) {
             open = { epic: tab.epic, command: tab.command, handle: line.summary, project }
             decisions = []
@@ -647,7 +661,6 @@ export class LoopRunner {
         const named = LoopRunner.helperOf(line.summary)
         // A close that worked, or found the tab gone already, ends the tab.
         const closes = (handle: string) => [textOf('close', { handle }), `${textOf('close', { handle })} (already closed)`].includes(line.summary)
-        if (helper !== undefined && closes(helper.handle)) helper = undefined
         const run = open?.run
         if (open?.tabs !== undefined) open.tabs = open.tabs.filter(handle => !closes(handle))
         if (run !== undefined && LoopRunner.clearingTexts(run, line.summary).some(([name, values]) => textOf(name, values) === line.summary)) tab = { clearing: true }
@@ -676,17 +689,7 @@ export class LoopRunner {
       this.live = open
       for (const handle of [open?.handle, open?.attach, ...(open?.tabs ?? [])]) if (handle !== undefined) this.opened.set(handle, open!)
       if (open?.run !== undefined) for (const id of decisions) this.decided.set(id, open.run)
-      if (helper !== undefined) {
-        // The helper still at work when DSH stopped: a second one stays refused, and the watcher still closes its tab.
-        try {
-          const files = LoopRunner.helperFiles(project, helper)
-          this.helper = { ...files, kind: LoopRunner.kindOf(files.taskFile) }
-
-          this.opened.set(helper.handle, this.helper)
-        } catch (error) {
-          problem = `${problem === undefined ? '' : `${problem}; `}helper ${helper.number} (tab ${helper.handle}) was not taken up again: ${LoopRunner.messageOf(error)}`
-        }
-      }
+      if (helperProblem !== undefined) problem = `${problem === undefined ? '' : `${problem}; `}${helperProblem}`
       return {
         ...(this.batch === undefined ? {} : { batch: this.batch }),
         ...(this.batchSession === undefined ? {} : { sessionId: this.batchSession }),
@@ -695,6 +698,48 @@ export class LoopRunner {
         ...(problem === undefined ? {} : { problem }),
       }
     })
+  }
+
+  /**
+   * The helper the job log `lines` left at work: the newest `helper` row whose tab, named by the `session_start` line after it, no later `close`
+   * closed (one that worked, or found the tab gone already). `textOf` is the table's own text of a row; `now` stands in for a start time that cannot
+   * be read.
+   */
+  private static helperLeft(
+    lines: readonly JobLogLine[], textOf: (name: string, values: Record<string, string>) => string | undefined, now: number,
+  ): (HelperName & { handle: string; startedAt: number }) | undefined {
+    let helper: (HelperName & { handle: string; startedAt: number }) | undefined
+    // The helper row whose `session_start` line, with the tab's handle, comes next.
+    let named: HelperName | undefined
+    for (const line of lines) {
+      if (line.kind === 'session_start' && named !== undefined) {
+        const startedAt = Date.parse(line.ts)
+        helper = { ...named, handle: line.summary, startedAt: Number.isNaN(startedAt) ? now : startedAt }
+        named = undefined
+      }
+      if (line.kind !== 'loop_command') continue
+      const close = helper === undefined ? undefined : textOf('close', { handle: helper.handle })
+      if (close !== undefined && [close, `${close} (already closed)`].includes(line.summary)) helper = undefined
+      const row = LoopRunner.helperOf(line.summary)
+      named = row !== undefined && textOf('helper', { epic: row.epic, run: row.run, number: String(row.number) }) === line.summary ? row : undefined
+    }
+    return helper
+  }
+
+  /**
+   * Takes up `helper`, still at work when DSH stopped: a second one stays refused, and the watcher still closes its tab. Returns what went wrong
+   * when its files were not found, `undefined` otherwise.
+   */
+  private takeUp(project: string, helper: (HelperName & { handle: string; startedAt: number }) | undefined): string | undefined {
+    if (helper === undefined) return undefined
+    try {
+      const files = LoopRunner.helperFiles(project, helper)
+      this.helper = { ...files, kind: LoopRunner.kindOf(files.taskFile) }
+      this.opened.set(helper.handle, this.helper)
+      return undefined
+    } catch (error) {
+      return `helper ${helper.number} (tab ${helper.handle}) was not taken up again: ${LoopRunner.messageOf(error)}`
+    }
   }
 
   /** The helper at work, if any. */
@@ -962,12 +1007,12 @@ export class LoopRunner {
       const weighed = LoopRunner.optionsOf(own)
       const story = await this.storyOf(given.story)
       let reason = text('reason')
-      if (meeting !== undefined) reason += LoopRunner.againstTeam(meeting, given.option, given.against_team)
+      if (meeting !== undefined) reason += LoopRunner.againstTeam(meeting, given.option, given.against_team, weighed)
       const contradicts = LoopRunner.contradictsOf(given.contradicts)
       const line: LoopDecision = {
         ts: new Date(this.now()).toISOString(), project: live.project, decision_id: `loop-${this.newId()}`, run: live.run, epic: live.epic, story,
         blocker: text('blocker'), background: text('background'), options: weighed,
-        team: (meeting?.team ?? []).map(({ role, option, view }) => ({ role, view: LoopRunner.clip(`Leans to option ${option}: ${view}`, LoopRunner.DECISION_CHARS) })),
+        team: LoopRunner.viewsOf(meeting, weighed),
         choice: text('choice'), reason, by: 'super_agent', contradicts, critical: false,
       }
       return this.record(line, live)
@@ -999,7 +1044,7 @@ export class LoopRunner {
       const line: LoopDecision = {
         ts: new Date(this.now()).toISOString(), project: live.project, decision_id: `loop-${this.newId()}`, run: live.run, epic: live.epic, story,
         blocker: text('blocker'), background: text('background'), options: weighed,
-        team: (meeting?.team ?? []).map(({ role, option, view }) => ({ role, view: LoopRunner.clip(`Leans to option ${option}: ${view}`, LoopRunner.DECISION_CHARS) })),
+        team: LoopRunner.viewsOf(meeting, weighed),
         choice: LoopRunner.clip(`${LOOP_WAIT_PREFIX}${question}`, LoopRunner.DECISION_CHARS),
         reason: LoopRunner.clip(`${LoopRunner.OWNER_WHY[why as OwnerWhy]}${more}`, LoopRunner.DECISION_CHARS),
         by: 'owner', contradicts: [], critical: why === 'critical',
@@ -1039,6 +1084,20 @@ export class LoopRunner {
     this.decided.set(line.decision_id, live.run)
     this.decisionLines.set(line.decision_id, line)
     return line
+  }
+
+  /** The team's views of a meeting as a decision line keeps them: each starts with the option the member leans to (`leaningTo`). None without a meeting. */
+  private static viewsOf(meeting: TeamMeeting | undefined, stored: readonly string[]): LoopDecision['team'] {
+    return (meeting?.team ?? []).map(({ role, option, view }) => ({ role, view: LoopRunner.clip(`Leans to ${LoopRunner.leaningTo(meeting!, option, stored)}: ${view}`, LoopRunner.DECISION_CHARS) }))
+  }
+
+  /**
+   * How a decision line names the meeting's option `option`: `option <number>` when the line's own `stored` options hold the same text under that
+   * number. When the super agent gave options of its own, the number would point at another option or at none, so the option's text is named too.
+   */
+  private static leaningTo(meeting: TeamMeeting, option: number, stored: readonly string[]): string {
+    const text = meeting.options[option - 1]!
+    return stored[option - 1] === text ? `option ${option}` : `the meeting's option ${option} ("${LoopRunner.clip(text, LoopRunner.OPTION_CHARS)}")`
   }
 
   /** The options as given: 1 to `MAX_OPTIONS` filled texts, trimmed. */
@@ -1125,7 +1184,11 @@ export class LoopRunner {
           throw new LoopRefusal(`No resolution.json for story ${command.values.story} in the run's resolve folder (${marker}): carry the decision out first with carry_out_decision, then re-arm`)
         }
         // bmad-loop leaves the marker in place after a re-arm, so a story that pauses again still has its last one: it must be newer than this decision.
-        if (decided !== undefined && lstatSync(marker).mtimeMs < Date.parse(decided.ts)) {
+        // A decision whose line cannot be read back (after a restart, from a decisions file that is unreadable, too large or lacks it) cannot be compared.
+        if (decided === undefined) {
+          throw new LoopRefusal(`Decision ${decisionId} could not be read back from .factory/${FactoryFiles.DECISIONS}, so the resolution.json for story ${command.values.story} cannot be checked to be newer than it: nothing was re-armed`)
+        }
+        if (lstatSync(marker).mtimeMs < Date.parse(decided.ts)) {
           throw new LoopRefusal(`The resolution.json for story ${command.values.story} is older than decision ${decisionId}: an earlier pause left it. Carry this decision out first with carry_out_decision, then re-arm`)
         }
       }
@@ -1314,17 +1377,21 @@ export class LoopRunner {
   /**
    * The sections of a meeting result by what they are (`question`, `options`, `decision`, or a role of the team), each the text under its heading. A
    * heading is one of them when its words name it: `options`, or a role's words or its persona's name (`Product Owner (Sofia)`). The first heading
-   * for each counts; any other heading, and a later one for the same, stays in the text of the section it is in.
+   * for each counts; any other heading, and a later one for the same, stays in the text of the section it is in. So does a sub-heading of a member's
+   * view (a `###` under the member's `##`), whatever it names: another role in it is the member's words, not that role's section.
    */
   private static sectionsOf(text: string): Map<string, string> {
     const sections = new Map<string, string[]>()
     let current: string[] | undefined
+    // How many `#` opened the member's view the lines are in; 0 in any other section.
+    let memberDepth = 0
     for (const line of text.split('\n')) {
-      const heading = /^#{2,3}[ \t]+(.+?)[ \t]*$/.exec(line)
-      const key = heading === null ? undefined : LoopRunner.sectionKey(heading[1]!)
-      if (key !== undefined && !sections.has(key)) {
+      const heading = /^(#{2,3})[ \t]+(.+?)[ \t]*$/.exec(line)
+      const key = heading === null ? undefined : LoopRunner.sectionKey(heading[2]!)
+      if (key !== undefined && !sections.has(key) && !(memberDepth > 0 && heading![1]!.length > memberDepth)) {
         current = []
         sections.set(key, current)
+        memberDepth = LoopRunner.TEAM.some(({ role }) => role === key) ? heading![1]!.length : 0
       } else current?.push(line)
     }
     return new Map([...sections].map(([key, lines]) => [key, lines.join('\n').trim()]))
@@ -1342,9 +1409,9 @@ export class LoopRunner {
   /**
    * What the reason gains when the choice goes against the meeting's majority (`MAJORITY` members or more leaning to one option): the super agent's
    * `against` words, refused when missing. Nothing when the choice is that option, or the team had no majority. `option` is the meeting's option the
-   * choice is, 0 for a way none of them named.
+   * choice is, 0 for a way none of them named. `stored` are the options the decision line keeps, which say how the majority's option is named.
    */
-  private static againstTeam(meeting: TeamMeeting, option: unknown, against: unknown): string {
+  private static againstTeam(meeting: TeamMeeting, option: unknown, against: unknown, stored: readonly string[]): string {
     if (typeof option !== 'number' || !Number.isInteger(option) || option < 0 || option > meeting.options.length) {
       throw new LoopRefusal(`With a meeting, option says which of its ${meeting.options.length} options your choice is (0 for a way none of them named)`)
     }
@@ -1356,7 +1423,7 @@ export class LoopRunner {
       throw new LoopRefusal(`${count} of ${meeting.team.length} members lean to option ${majority} and your choice is not it: say why in against_team`)
     }
     if (against.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`against_team is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
-    return `\nAgainst the team's majority (option ${majority}, ${count} of ${meeting.team.length}): ${against.trim()}`
+    return `\nAgainst the team's majority (${LoopRunner.leaningTo(meeting, majority, stored)}, ${count} of ${meeting.team.length}): ${against.trim()}`
   }
 
   /** The lines a choice goes against, as the super agent named them; none when left out. */

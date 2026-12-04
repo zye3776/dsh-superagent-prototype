@@ -24,7 +24,7 @@ import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { basename, isAbsolute, resolve } from 'node:path'
 import {
-  FactoryRecordsModule, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineVersion, type JobLogLine, type ProjectJobs, type RecordedJob, type RecordsSource, type ReviewLine, type StepAsked, type StepDetail,
+  FactoryRecordsModule, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineVersion, type JobLogLine, type LoopDecision, type ProjectJobs, type RecordedJob, type RecordsSource, type ReviewLine, type StepAsked, type StepDetail,
   type StepOutcome, type StepWhy, type TimelineStep, type TrendReport,
 } from './records.ts'
 import { TextDiff, type DiffLine } from './diff.ts'
@@ -228,8 +228,27 @@ export class ReviewPage {
   static readonly HEADINGS: Record<JobLogLine['kind'], string> = {
     job_start: 'Job started', job_stop: 'Job stopped', permission_answer: 'Permission answered', fork_answer: 'Fork answered',
     message_in: 'Message received', message_out: 'Message sent', session_start: 'Session started', session_steer: 'Session steered',
-    batch_agreed: 'Batch agreed', batch_stopped: 'Batch stopped', loop_command: 'Loop command',
+    batch_agreed: 'Batch agreed', batch_stopped: 'Batch stopped', loop_command: 'Loop command', loop_decision: 'Loop decision',
   }
+  /** What the detail of a `batch_agreed` step says above its epics, which it lists in the agreed order. */
+  static readonly EPICS_IN_ORDER = 'The epics, in the agreed order:'
+  /** A loop decision's parts, in the order the step detail shows them, after its marks. */
+  static readonly LOOP_PARTS = {
+    blocker: 'Blocker', background: 'Background', options: 'Options weighed', team: 'The team\'s views', choice: 'Choice', reason: 'Reason', by: 'Taken by',
+  } as const
+  /** What the team part of a loop decision says when the decision team did not meet. */
+  static readonly NO_TEAM = 'The team did not meet: a mechanical blocker.'
+  /** The decision team's roles, in words. */
+  static readonly ROLES: Record<LoopDecision['team'][number]['role'], string> = {
+    architect: 'Architect', product_owner: 'Product owner', developer: 'Developer', product_manager: 'Product manager',
+  }
+  /** Who took a loop decision, in words. */
+  static readonly DECIDERS: Record<LoopDecision['by'], string> = { super_agent: 'The super agent', owner: 'The owner' }
+  /** The mark on a loop decision that the owner took or waits for: the run left it to them. */
+  static readonly WAITS_ON_OWNER = 'Waits on the owner'
+  static readonly CRITICAL = 'judged critical'
+  /** The mark on a loop decision whose choice goes against planning lines, naming each. */
+  static contradicts(lines: readonly string[]): string { return `Goes against planning: ${lines.join('; ')}` }
   /**
    * A DSH colour token, followed by the colour shown where the token is not defined. This page is a document of its own: DSH's client, whose script
    * carries the tokens' values, does not run in it, so today the second colour is the one seen. It is the approved mockups' colour, `light` in a
@@ -375,6 +394,13 @@ export class ReviewPage {
     `.val.none { color: ${ReviewPage.INK3}; }`,
     '.val p { margin: 0 0 4px; }',
     '.facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; }',
+    // Lists inside a part (a batch's epics, a loop decision's options and views) are plain lists, not timeline rows.
+    '.detail .val ol, .detail .val ul { margin: 0 0 4px; padding-left: 20px; }',
+    '.detail .val ol { list-style: decimal; }',
+    '.detail .val ul { list-style: disc; }',
+    '.detail .val li { position: static; margin: 0 0 2px; padding: 0; border: 0; }',
+    // A loop decision's marks: words in the warning colour with a bar before them, never colour alone.
+    `.mark { margin: 0 0 6px; padding: 4px 8px; border-left: 3px solid ${ReviewPage.WARN}; border-radius: 0 6px 6px 0; font-weight: 600; background: ${ReviewPage.WELL}; }`,
     '.detail > .comment { flex: 1 0 auto; display: flex; flex-direction: column; min-height: 120px; margin-top: 12px; }',
     `label { font-size: 11px; color: ${ReviewPage.INK3}; }`,
     `textarea { flex: 1; width: 100%; min-height: 72px; margin-top: 4px; padding: 8px; border: 1px solid ${ReviewPage.LINE2}; border-radius: 8px; font: inherit; color: inherit; background: ${ReviewPage.BG}; resize: none; }`,
@@ -1137,14 +1163,55 @@ ${jobs.join('\n')}`
     const part = (label: string, value: string | undefined) =>
       `<div class="lbl">${label}</div>${value === undefined ? `<div class="val none">${ReviewPage.NOT_RECORDED}</div>` : `<div class="val">${value}</div>`}`
     const { asked, why, looked_at: read, next, cost } = detail
-    return `<h2>Step detail · ${ReviewPage.time(step.ts)} · ${ReviewPage.escape(heading)}</h2>
-${part(ReviewPage.PARTS.asked, asked === null ? undefined : ReviewPage.askedHtml(asked))}
+    const top = `<h2>Step detail · ${ReviewPage.time(step.ts)} · ${ReviewPage.escape(heading)}</h2>`
+    const costHtml = cost === null ? undefined : `${cost.tokens.toLocaleString('en-US')} tokens · ${cost.seconds.toFixed(1)} s`
+    // A module built before the loop part was added gives no `loop` at all.
+    const loop = detail.loop ?? null
+    if (!step.automatic && loop !== null) return `${top}\n${ReviewPage.loopHtml(loop, part)}\n${part(ReviewPage.PARTS.cost, costHtml)}`
+    const askedHtml = asked === null ? undefined
+      : !step.automatic && step.line.kind === 'batch_agreed' && asked.kind === 'step' ? ReviewPage.epicsHtml(asked.text) : ReviewPage.askedHtml(asked)
+    return `${top}
+${part(ReviewPage.PARTS.asked, askedHtml)}
 ${part(ReviewPage.PARTS.why, why === null ? undefined : ReviewPage.whyHtml(why))}
 ${part(ReviewPage.PARTS.looked_at, read === null ? undefined : read.length === 0 ? '<p>Nothing was read.</p>'
     : read.map(each => `<p><code>${ReviewPage.escape(each.path)}</code> · ${each.used ? 'used' : 'not used'}</p>`).join(''))}
 <div class="facts"><div>${part(ReviewPage.PARTS.next, next === null ? undefined : `<p>${ReviewPage.escape(ReviewPage.OUTCOMES[next.outcome] ?? next.outcome)}</p>${
     next.detail === '' ? '' : `<p><code>${ReviewPage.escape(next.detail)}</code></p>`}`)}</div>
-<div>${part(ReviewPage.PARTS.cost, cost === null ? undefined : `${cost.tokens.toLocaleString('en-US')} tokens · ${cost.seconds.toFixed(1)} s`)}</div></div>`
+<div>${part(ReviewPage.PARTS.cost, costHtml)}</div></div>`
+  }
+
+  /** A batch's epics, from its line's summary (the slugs joined with a comma, in the agreed order), as a numbered list. */
+  private static epicsHtml(summary: string): string {
+    const epics = summary.split(',').map(epic => epic.trim()).filter(epic => epic !== '')
+    if (epics.length === 0) return `<p>${ReviewPage.escape(summary)}</p>`
+    return `<p>${ReviewPage.EPICS_IN_ORDER}</p><ol>${epics.map(epic => `<li>${ReviewPage.escape(epic)}</li>`).join('')}</ol>`
+  }
+
+  /**
+   * A loop decision's own parts, read from its line in `loop-decisions.jsonl`: first its marks (it goes against planning lines, it waits on the owner),
+   * then where it happened, the blocker, the background, the options, each team member's view, the choice, the reason and who took it.
+   */
+  private static loopHtml(loop: LoopDecision, part: (label: string, value: string | undefined) => string): string {
+    const marks = [
+      loop.contradicts.length === 0 ? '' : `<p class="mark" data-mark="contradicts">${ReviewPage.escape(ReviewPage.contradicts(loop.contradicts))}</p>`,
+      loop.by === 'owner' ? `<p class="mark" data-mark="owner">${ReviewPage.WAITS_ON_OWNER}</p>` : '',
+    ].join('')
+    const where = `<p class="meta">Run ${ReviewPage.escape(loop.run)} · ${ReviewPage.escape(loop.epic)}${loop.story === null ? '' : ` · story ${ReviewPage.escape(loop.story)}`}</p>`
+    const list = (items: readonly string[]) => `<ul>${items.map(item => `<li>${item}</li>`).join('')}</ul>`
+    const team = loop.team.length === 0 ? `<p>${ReviewPage.NO_TEAM}</p>`
+      : list(loop.team.map(member => `<strong>${ReviewPage.ROLES[member.role] ?? ReviewPage.escape(member.role)}:</strong> ${ReviewPage.escape(member.view)}`))
+    const by = `${ReviewPage.DECIDERS[loop.by] ?? ReviewPage.escape(loop.by)}${loop.critical ? ` · ${ReviewPage.CRITICAL}` : ''}`
+    const { LOOP_PARTS } = ReviewPage
+    return [
+      `${marks}${where}`,
+      part(LOOP_PARTS.blocker, `<p>${ReviewPage.escape(loop.blocker)}</p>`),
+      part(LOOP_PARTS.background, `<p>${ReviewPage.escape(loop.background)}</p>`),
+      part(LOOP_PARTS.options, list(loop.options.map(option => ReviewPage.escape(option)))),
+      part(LOOP_PARTS.team, team),
+      part(LOOP_PARTS.choice, `<p>${ReviewPage.escape(loop.choice)}</p>`),
+      part(LOOP_PARTS.reason, `<p>${ReviewPage.escape(loop.reason)}</p>`),
+      part(LOOP_PARTS.by, `<p>${by}</p>`),
+    ].join('\n')
   }
 
   private static askedHtml(asked: StepAsked): string {

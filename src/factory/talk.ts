@@ -24,7 +24,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkd
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
-  FactoryRecordsModule, RecordsRefusal, type AutomaticAnswer, type GuidelineRead, type JobLogLine, type RecordedJob, type RecordsSource, type StepDetail, type StepOutcome, type StepSource,
+  FactoryRecordsModule, RecordsRefusal, type AutomaticAnswer, type GuidelineRead, type JobLogLine, type LoopDecision, type RecordedJob, type RecordsSource, type StepDetail, type StepOutcome, type StepSource,
   type StepWhy, type TimelineStep,
 } from './records.ts'
 
@@ -43,6 +43,13 @@ export interface StepWords {
   readonly PARTS: Readonly<{ asked: string; why: string; looked_at: string; next: string; cost: string }>
   readonly NOT_RECORDED: string
   readonly CHECKED: string
+  readonly LOOP_PARTS: Readonly<{ blocker: string; background: string; options: string; team: string; choice: string; reason: string; by: string }>
+  readonly NO_TEAM: string
+  readonly ROLES: Readonly<Record<LoopDecision['team'][number]['role'], string>>
+  readonly DECIDERS: Readonly<Record<LoopDecision['by'], string>>
+  readonly WAITS_ON_OWNER: string
+  readonly CRITICAL: string
+  contradicts(lines: readonly string[]): string
 }
 
 /** What `talk.json` holds: the talk's project and job, the title line its opening message starts with, and when it was (last) started. */
@@ -127,11 +134,16 @@ export class TalkTexts {
     return step.automatic ? `${step.answer.tool_name} · ${this.words.AUTOMATIC[step.answer.answer]}` : this.words.HEADINGS[step.line.kind] ?? step.line.kind
   }
 
-  /** A step's five parts as lines, each under the page's label; a part no record holds reads "Not recorded". */
+  /**
+   * A step's parts as lines, each under the page's label; a part no record holds reads "Not recorded". A loop decision's lines are its own parts, as the
+   * page shows them, its marks first, then its cost.
+   */
   private detail(detail: StepDetail): string[] {
     const { PARTS, NOT_RECORDED } = this.words
     const part = (label: string, value: string | undefined) => `- ${label}: ${value ?? NOT_RECORDED}`
     const { asked, why, looked_at: read, next, cost } = detail
+    const loop = detail.loop ?? null
+    if (loop !== null) return [...this.loopLines(loop), part(PARTS.cost, cost === null ? undefined : `${cost.tokens} tokens · ${cost.seconds.toFixed(1)} s`)]
     return [
       part(PARTS.asked, asked === null ? undefined : asked.kind === 'message' ? `${asked.from} to ${asked.to}: ${asked.text}` : asked.kind === 'step' ? asked.text
         : `${asked.tool_name} · ${TalkTexts.inputText(asked.tool_input)} · ${asked.reason === '' ? 'the worker gave no reason' : `reason given by the worker: ${asked.reason}`}`),
@@ -141,6 +153,27 @@ export class TalkTexts {
       part(PARTS.looked_at, read === null ? undefined : read.length === 0 ? 'nothing was read' : read.map(each => `${each.path} (${each.used ? 'used' : 'not used'})`).join(', ')),
       part(PARTS.next, next === null ? undefined : `${this.words.OUTCOMES[next.outcome] ?? next.outcome}${next.detail === '' ? '' : ` · ${next.detail}`}`),
       part(PARTS.cost, cost === null ? undefined : `${cost.tokens} tokens · ${cost.seconds.toFixed(1)} s`),
+    ]
+  }
+
+  /** A loop decision as lines: its marks, where it happened, then each part under the page's label. */
+  private loopLines(loop: LoopDecision): string[] {
+    const { LOOP_PARTS, ROLES, DECIDERS } = this.words
+    const marks = [
+      ...(loop.contradicts.length === 0 ? [] : [`- **${this.words.contradicts(loop.contradicts)}**`]),
+      ...(loop.by === 'owner' ? [`- **${this.words.WAITS_ON_OWNER}**`] : []),
+    ]
+    return [
+      ...marks,
+      `- Run ${loop.run} · ${loop.epic}${loop.story === null ? '' : ` · story ${loop.story}`}`,
+      `- ${LOOP_PARTS.blocker}: ${loop.blocker}`,
+      `- ${LOOP_PARTS.background}: ${loop.background}`,
+      `- ${LOOP_PARTS.options}:`, ...loop.options.map(option => `  - ${option}`),
+      loop.team.length === 0 ? `- ${LOOP_PARTS.team}: ${this.words.NO_TEAM}` : `- ${LOOP_PARTS.team}:`,
+      ...loop.team.map(member => `  - ${ROLES[member.role] ?? member.role}: ${member.view}`),
+      `- ${LOOP_PARTS.choice}: ${loop.choice}`,
+      `- ${LOOP_PARTS.reason}: ${loop.reason}`,
+      `- ${LOOP_PARTS.by}: ${DECIDERS[loop.by] ?? loop.by}${loop.critical ? ` · ${this.words.CRITICAL}` : ''}`,
     ]
   }
 

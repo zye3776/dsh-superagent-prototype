@@ -16,10 +16,10 @@ import { pathToFileURL } from 'node:url'
 
 /** What a job log line can say happened. The factory's `lib/jobLog` holds the list (`JobLogSchema.KINDS`); this type follows it. */
 export type JobLogKind = 'job_start' | 'job_stop' | 'permission_answer' | 'fork_answer' | 'message_in' | 'message_out' | 'session_start' | 'session_steer'
-  | 'batch_agreed' | 'batch_stopped' | 'loop_command'
+  | 'batch_agreed' | 'batch_stopped' | 'loop_command' | 'loop_decision'
 /**
  * One line of `actions.jsonl`, the job log, in the shape the factory's `lib/jobLog` checks. Which optional fields a line may or must have depends on its kind:
- * `ref` on the two answer kinds, `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`, and `dsh_session_id`
+ * `ref` on the two answer kinds and on `loop_decision` (the decision's id in `loop-decisions.jsonl`), `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`, and `dsh_session_id`
  * on `batch_agreed` (the main session the batch was agreed in).
  */
 export interface JobLogLine {
@@ -69,11 +69,23 @@ export type StepWhy =
 /** What happened after a request, read from the worker's transcript: it ran and succeeded or failed, was refused, the owner said no, or it cannot be told yet. */
 export interface StepOutcome { outcome: 'ran_ok' | 'ran_failed' | 'refused' | 'owner_no' | 'unknown'; tool_use_id: string | null; detail: string }
 /**
+ * One loop blocker the super agent, or the owner, decided while bmad-loop ran: a line of `loop-decisions.jsonl`. `story` is null for a blocker of the whole
+ * run; `team` is empty when the decision team did not meet; `contradicts` names the planning lines the choice goes against, empty when none. The shape is
+ * the factory's (`lib/jobLog`, `LoopDecisionLine`); this type follows it.
+ */
+export interface LoopDecision {
+  ts: string; project: string; decision_id: string; run: string; epic: string; story: string | null; blocker: string; background: string; options: string[]
+  team: { role: 'architect' | 'product_owner' | 'developer' | 'product_manager'; view: string }[]; choice: string; reason: string; by: 'super_agent' | 'owner'
+  contradicts: string[]; critical: boolean
+}
+/**
  * One step's detail as the factory's `StepDetailReader` gives it, read through the step's pointers from the records that hold each part. A part is `null`
- * when no record holds it for this step. The shape is the factory's (`lib/jobLog`, `StepDetail`); this type follows it.
+ * when no record holds it for this step. `loop` is set only on a `loop_decision` step whose decision was found; it is left out by a factory module built
+ * before the loop part existed, which reads the same as `null`. The shape is the factory's (`lib/jobLog`, `StepDetail`); this type follows it.
  */
 export interface StepDetail {
   asked: StepAsked | null; looked_at: { path: string; used: boolean }[] | null; why: StepWhy | null; next: StepOutcome | null; cost: { tokens: number; seconds: number } | null
+  loop?: LoopDecision | null
 }
 
 /**

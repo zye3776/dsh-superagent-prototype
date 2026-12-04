@@ -75,7 +75,7 @@ class MemoryJob implements LoopJob {
 describe.skipIf(!LIVE)(title, () => {
   const runners: LoopRunner[] = []
   afterAll(async () => {
-    for (const runner of runners) for (const run of runner.running) for (const handle of [run.handle, run.attach]) if (handle !== undefined) await runner.close(handle).catch(() => {})
+    for (const runner of runners) for (const run of runner.running) for (const handle of [run.handle, run.attach, ...(run.tabs ?? [])]) if (handle !== undefined) await runner.close(handle).catch(() => {})
   })
 
   it.skipIf(SET_UP)('in the testbed without .bmad-loop/, a start is refused naming it, and no tab opens', async () => {
@@ -176,6 +176,8 @@ describe.skipIf(!LIVE)(title, () => {
     expect(closeAttach).toBeGreaterThan(-1)
     expect(secondRun).toBeGreaterThan(closeAttach)
     expect((await finish()).batchDone).toBe(true)
+    // One decision for each run's end-of-epic pause, both recorded (no hand resume).
+    expect(jobLines(project, job.id).filter(line => line.kind === 'loop_decision').length).toBeGreaterThanOrEqual(EPICS.length)
     await job.stop()
   }, 3_600_000)
 

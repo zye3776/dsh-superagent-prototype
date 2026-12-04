@@ -183,8 +183,10 @@ class World implements OrcaRunner {
       }
       const stop = /^stop (\S+)$/.exec(rest)
       if (stop !== null) {
-        this.paused.delete(stop[1]!)
-        this.finish(stop[1]!, 'stopped')
+        // As bmad-loop does: a paused run stays listed as paused and its status says stopped (`runs._classify` checks paused first).
+        const pause = this.paused.get(stop[1]!)
+        if (pause !== undefined) this.paused.set(stop[1]!, { ...pause, stopped: true })
+        else this.finish(stop[1]!, 'stopped')
         return { ok: true, stdout: `run ${stop[1]} stopped` }
       }
       const diagnose = /^diagnose (\S+) --json$/.exec(rest)
@@ -349,8 +351,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
   })
 
   // Only the factory's real readiness check reads the render rule; the stand-in does not (story 8.14).
-  it('refuses to start, naming the settings file and the rule, when the render step is not allowed (real files)', async () => {
-    if (FACTORY === '' || !jobLogFile.startsWith(FACTORY)) return
+  it.skipIf(FACTORY === '' || !jobLogFile.startsWith(FACTORY))('refuses to start, naming the settings file and the rule, when the render step is not allowed (real files)', async () => {
     rmSync(join(project, '.claude'), { recursive: true, force: true })
     await runner.agree(['epic-one'])
     const refusal = await runner.start('epic-one').then(() => 'started', (error: Error) => error.message)

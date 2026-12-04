@@ -228,7 +228,7 @@ export class ReviewPage {
   static readonly HEADINGS: Record<JobLogLine['kind'], string> = {
     job_start: 'Job started', job_stop: 'Job stopped', permission_answer: 'Permission answered', fork_answer: 'Fork answered',
     message_in: 'Message received', message_out: 'Message sent', session_start: 'Session started', session_steer: 'Session steered',
-    batch_agreed: 'Batch agreed', loop_command: 'Loop command',
+    batch_agreed: 'Batch agreed', batch_stopped: 'Batch stopped', loop_command: 'Loop command',
   }
   /**
    * A DSH colour token, followed by the colour shown where the token is not defined. This page is a document of its own: DSH's client, whose script

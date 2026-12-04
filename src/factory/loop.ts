@@ -1,19 +1,27 @@
 /**
- * The loop runner: how the super agent starts bmad-loop for a batch of epics the owner agreed (the factory's architecture AD-12).
- * The super agent's model never writes a command. In its main session it has two tools, `agree_batch` and `start_loop`, and names only epics with
- * them. The runner fills a row of the factory's fixed command table (`lib/dist/loopCommands.js`, loaded beside the job log's built file) with that
- * name, runs it from this plugin's own code, never through a shell of its own, and writes each step to the job log through the job's one recorder
- * (`FactoryJob`): the batch (`batch_agreed`), each command it ran (`loop_command`) and each Orca tab it opened (`session_start`, with the tab's handle).
+ * The loop runner: how the super agent runs bmad-loop for a batch of epics the owner agreed (the factory's architecture AD-12).
+ * The super agent's model never writes a command. In its main session it has four tools, `agree_batch`, `start_loop`, `finish_loop` and
+ * `stop_batch`, and names only epics with them. The runner fills rows of the factory's fixed command table (`lib/dist/loopCommands.js`, loaded beside
+ * the job log's built file) with those names, runs them from this plugin's own code, never through a shell of its own, and writes each step to the
+ * job log through the job's one recorder (`FactoryJob`): the batch (`batch_agreed`, `batch_stopped`), each command it ran (`loop_command`) and each
+ * Orca tab it opened (`session_start`, with the tab's handle).
+ * - A batch holds only epics that have stories (`tickets.py status <epic>` in the project); an epic without any needs planning first.
  * - A run starts only for an epic on the newest batch the owner agreed in this job, in the job's home project: the listed project DSH was started in.
  *   The model never names a project or a path.
- * - A run opens in a new Orca tab of that project, so the owner sees it and can type into it. The runner closes only tabs it opened, by their handle.
- * - So far the table has the `run` row and the tab `close` row. Checks before a run, a watcher, blockers and the report are later stories.
+ * - A run starts only in a ready project (the factory's `lib/dist/loopReady.js` reads its files; Orca must know it; `bmad-loop validate` must pass)
+ *   and only while no other run is live there (`bmad-loop list`). The runner changes no setting: a refusal names what the owner sets up.
+ * - Before the run, the dry-run plan is read and shown in the session. The run opens in a new Orca tab of the project, and a second tab,
+ *   `bmad-loop attach <run>`, shows its build sessions; the owner sees both and can type into them. The runner closes only tabs it opened, by handle.
+ * - When the run has finished (`bmad-loop status`, classified by the factory's `lib/dist/loopWatch.js`), `finish` runs `bmad-loop cleanup`, closes
+ *   the run's tabs and starts the next epic of the batch. The watcher that calls it unasked is a later story; until then the super agent calls it.
+ * - The owner's "stop" ends the batch: one `batch_stopped` line, and no further epic starts. A run that is live goes on; it is not stopped here.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import { isAbsolute } from 'node:path'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { ExecFileRunner, type OrcaRunner } from './talk.ts'
+import { ExecFileRunner, type OrcaRun, type OrcaRunner } from './talk.ts'
 
 /** A request the runner refuses: nothing was run, or the step that failed is named. The text is the runner's own words, safe to show the model. */
 export class LoopRefusal extends Error {
@@ -34,13 +42,29 @@ export interface LoopCommandTable {
 interface LoopCommandsModule {
   LoopCommands: (new () => LoopCommandTable) & { titleOf(command: FilledLoopCommand): string; shellText(argv: readonly string[]): string }
 }
+/** What this package uses of the factory's readiness check (`LoopReadiness` in `lib/loopReady.script.ts`). */
+interface LoopReadyModule { LoopReadiness: new (root: string) => { problems(): string[] } }
+/** The snapshot of a run the factory's pause classification reads (`LoopSnapshot` in `lib/loopWatch.script.ts`). */
+interface LoopSnapshot {
+  status: Record<string, unknown> | null
+  awaitingOperator: number
+  pendingDecisions: number
+  attentionStamp: string
+  markers: { resolution: boolean; ownerNeeded: boolean }
+}
+/** What this package uses of the factory's pause classification (`LoopWatch` in `lib/loopWatch.script.ts`). */
+interface LoopWatchModule { LoopWatch: new () => { pauses(snapshot: LoopSnapshot): { kind: string; text: string }[] } }
 
-/** The factory's command table, loaded once from its built file. Without a loadable file every request is refused. */
+/** The factory's built files the runner uses, each loaded once. Without a loadable file every request that needs it is refused. */
 export class LoopTable {
-  /** The built file's name, beside the job log's built file (`lib/dist/jobLog.js`). */
+  /** The built table's name, beside the job log's built file (`lib/dist/jobLog.js`). */
   static readonly FILE = 'loopCommands.js'
+  /** The built readiness check, beside the table. */
+  static readonly READY_FILE = 'loopReady.js'
+  /** The built pause classification, beside the table. */
+  static readonly WATCH_FILE = 'loopWatch.js'
   readonly modulePath: string | undefined
-  private loaded: Promise<LoopCommandsModule> | undefined
+  private readonly loaded = new Map<string, Promise<unknown>>()
   constructor(modulePath: string | undefined) { this.modulePath = modulePath }
 
   /** The table beside `recordsModule`, the configured job log file; none when that is not configured. */
@@ -50,16 +74,35 @@ export class LoopTable {
   }
 
   /** The table, and the two helpers of its class. Rejects with `LoopRefusal` when the file is missing or does not export `LoopCommands`. */
-  async module(): Promise<LoopCommandsModule> {
-    if (this.modulePath === undefined) throw new LoopRefusal('The factory\'s command table is not configured (recordsModule is not set), so no loop command runs')
-    this.loaded ??= import(pathToFileURL(this.modulePath).href).then((module: Partial<LoopCommandsModule>) => {
+  module(): Promise<LoopCommandsModule> {
+    return this.load(LoopTable.FILE, 'command table', (module: Partial<LoopCommandsModule>) => {
       const Class = module.LoopCommands
-      if (typeof Class !== 'function' || typeof Class.titleOf !== 'function' || typeof Class.shellText !== 'function') throw new Error('no LoopCommands')
-      return module as LoopCommandsModule
+      return typeof Class === 'function' && typeof Class.titleOf === 'function' && typeof Class.shellText === 'function'
     })
-    try { return await this.loaded } catch {
-      this.loaded = undefined
-      throw new LoopRefusal('The factory\'s command table could not be loaded, so no loop command runs')
+  }
+  /** The readiness check of a project's files. */
+  readiness(): Promise<LoopReadyModule> {
+    return this.load(LoopTable.READY_FILE, 'readiness check', (module: Partial<LoopReadyModule>) => typeof module.LoopReadiness === 'function')
+  }
+  /** The classification of a run's state into kinds of pause. */
+  watch(): Promise<LoopWatchModule> {
+    return this.load(LoopTable.WATCH_FILE, 'pause classification', (module: Partial<LoopWatchModule>) => typeof module.LoopWatch === 'function')
+  }
+
+  private async load<T>(file: string, what: string, fits: (module: Partial<T>) => boolean): Promise<T> {
+    if (this.modulePath === undefined) throw new LoopRefusal(`The factory's ${what} is not configured (recordsModule is not set), so no loop command runs`)
+    const path = this.modulePath.replace(/[^/]+$/, file)
+    let loading = this.loaded.get(file) as Promise<T> | undefined
+    if (loading === undefined) {
+      loading = import(pathToFileURL(path).href).then((module: Partial<T>) => {
+        if (!fits(module)) throw new Error(`no ${what}`)
+        return module as T
+      })
+      this.loaded.set(file, loading)
+    }
+    try { return await loading } catch {
+      this.loaded.delete(file)
+      throw new LoopRefusal(`The factory's ${what} could not be loaded, so no loop command runs`)
     }
   }
 }
@@ -68,12 +111,44 @@ export class LoopTable {
 export interface LoopJob {
   homeProject(): Promise<string | undefined>
   batchAgreed(project: string, epics: readonly string[]): Promise<void>
+  batchStopped(project: string, summary: string): Promise<void>
   loopCommand(project: string, command: string, ms?: number): Promise<void>
   sessionStarted(project: string, handle: string): Promise<void>
 }
 
-/** A run the runner started: the epic, the command as it was run and the Orca tab it runs in. */
-export interface StartedRun { epic: string; command: string; handle: string; project: string }
+/**
+ * A run the runner started: the epic, the command as it was run and the Orca tab it runs in; the bmad-loop run id and the attach tab once the
+ * runner learned the id; and the dry-run plan it showed before the start.
+ */
+export interface StartedRun {
+  epic: string
+  command: string
+  handle: string
+  project: string
+  run?: string
+  attach?: string
+  plan?: string
+}
+
+/** What `finish` did: the run it closed and the tabs, whether the clean-up ran, and the next epic's run or why it did not start. */
+export interface FinishedRun {
+  epic: string
+  run: string
+  closed: string[]
+  /** A tab that would not close, or the clean-up's failure, in the runner's words. */
+  problems: string[]
+  next?: StartedRun
+  nextRefused?: string
+  /** True when no epic of the batch is left to start; the batch then ends. */
+  batchDone: boolean
+  /** True when the owner had stopped the batch, so no next epic was looked for. */
+  batchStopped: boolean
+  /**
+   * Set when the run ended without finishing: bmad-loop reports it `stopped` or `crashed`, or it never showed in `bmad-loop list` (bmad-loop
+   * ended at once). Its tabs are closed all the same, and no next epic starts.
+   */
+  ended?: 'stopped' | 'crashed' | 'never-listed'
+}
 
 export interface LoopRunnerOptions {
   job: LoopJob
@@ -82,22 +157,46 @@ export interface LoopRunnerOptions {
   orca: string | undefined
   runner?: OrcaRunner
   now?: () => number
+  /** Waits `ms`; tests give one that does not. */
+  sleep?: (ms: number) => Promise<void>
 }
 
+/** One entry of `bmad-loop list --json`. */
+interface ListedRun { run_id: string; status: string }
+
 /**
- * Starts bmad-loop runs for the batch the owner agreed. One runner serves one job: it keeps the newest batch of that job and the handles of the tabs
- * it opened, in memory.
+ * Runs bmad-loop for the batch the owner agreed. One runner serves one job: it keeps the newest batch of that job, the run it started and the
+ * handles of the tabs it opened, in memory.
  */
 export class LoopRunner {
   static readonly MAX_EPICS = 20
   static readonly ORCA_MS = 60_000
+  /** The time limit of a one-shot command: `validate` and the dry run read the whole ticket tree. */
+  static readonly COMMAND_MS = 180_000
+  /** How often, and how far apart, `bmad-loop list` is read for the id of a run just started. */
+  static readonly RUN_ID_TRIES = 10
+  static readonly RUN_ID_WAIT_MS = 3_000
+  /** How much of the dry-run plan is shown in the session. */
+  static readonly PLAN_CHARS = 4_000
+  /**
+   * The `bmad-loop list` statuses of a run whose engine is no longer running (bmad-loop's `runs._classify`): finished, stopped, crashed, and
+   * interrupted (its engine died). `running`, `paused` and `unknown` count as live.
+   */
+  static readonly OVER = ['finished', 'stopped', 'crashed', 'interrupted']
   private readonly job: LoopJob
   private readonly table: LoopTable
   private readonly orca: string | undefined
   private readonly runner: OrcaRunner
   private readonly now: () => number
+  private readonly sleep: (ms: number) => Promise<void>
   private batch: readonly string[] | undefined
-  /** The run tabs this runner opened and has not closed, by handle. */
+  /** The run this job started and has not finished. */
+  private live: StartedRun | undefined
+  /** The epics of the current batch whose run this job finished. */
+  private readonly finished = new Set<string>()
+  /** The run ids `bmad-loop list` showed before the live run started, so its id can still be learned later. */
+  private knownBefore: ReadonlySet<string> = new Set()
+  /** The tabs this runner opened and has not closed: handle → the run they belong to. */
   private readonly opened = new Map<string, StartedRun>()
   /** One request at a time, so two calls cannot both pass a check before either is recorded. */
   private chain: Promise<unknown> = Promise.resolve()
@@ -108,14 +207,18 @@ export class LoopRunner {
     this.orca = options.orca
     this.runner = options.runner ?? new ExecFileRunner()
     this.now = options.now ?? Date.now
+    this.sleep = options.sleep ?? (ms => new Promise(done => setTimeout(done, ms)))
   }
 
-  /** The newest agreed batch, in its order; `undefined` before the owner agreed one. */
+  /** The newest agreed batch, in its order; `undefined` before the owner agreed one or after they stopped it. */
   get agreed(): readonly string[] | undefined { return this.batch }
-  /** The runs started and not closed. */
-  get running(): StartedRun[] { return [...this.opened.values()] }
+  /** The run started and not finished, as a list of none or one. */
+  get running(): StartedRun[] { return this.live === undefined ? [] : [this.live] }
 
-  /** Records `epics` as the batch the owner agreed, in their order, replacing any earlier batch. Each must be a plain epic name, once. */
+  /**
+   * Records `epics` as the batch the owner agreed, in their order, replacing any earlier batch. Each must be a plain epic name, once, and have
+   * stories in the project; an epic without any is named as needing planning first, and nothing is recorded.
+   */
   agree(epics: unknown): Promise<readonly string[]> {
     return this.serial(async () => {
       if (!Array.isArray(epics) || epics.length === 0 || epics.length > LoopRunner.MAX_EPICS) {
@@ -127,59 +230,222 @@ export class LoopRunner {
       for (const epic of epics) LoopRunner.refused(() => table.fill('run', { epic }))
       if (new Set(epics).size !== epics.length) throw new LoopRefusal('An epic is named twice in the batch')
       const project = await this.project()
+      const unplanned: string[] = []
+      for (const epic of epics as string[]) {
+        const answer = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('stories', { epic })))
+        if (LoopRunner.ticketCount(answer) === 0) unplanned.push(epic)
+      }
+      if (unplanned.length > 0) {
+        throw new LoopRefusal(`${unplanned.join(', ')} ${unplanned.length === 1 ? 'has' : 'have'} no stories yet, so ${unplanned.length === 1 ? 'it needs' : 'they need'} planning first and cannot be in a batch; nothing was agreed`)
+      }
       const batch = Object.freeze([...epics as string[]])
       await this.job.batchAgreed(project, batch)
       this.batch = batch
+      this.finished.clear()
       return batch
     })
   }
 
   /**
-   * Starts `bmad-loop run --epic <epic>` in a new Orca tab of the job's project, for an epic on the agreed batch. Refuses an epic off the batch, any
-   * request before a batch, and an epic whose run this job already started and has not closed, so a repeated call opens no second tab. Checking for
-   * a live run in the project, and closing a finished one, are a later story's. The command is recorded whether or not Orca opened the tab.
+   * Starts `bmad-loop run --epic <epic>` for an epic on the agreed batch, in a new Orca tab of the job's project, once the project is ready and no
+   * run is live there. First the dry-run plan, which the answer carries; then the run's tab; then, once `bmad-loop list` shows the new run, its
+   * attach tab. The command is recorded whether or not Orca opened the tab.
    */
   start(epic: unknown): Promise<StartedRun> {
+    return this.serial(() => this.begin(epic))
+  }
+
+  /**
+   * Closes the run this job started once bmad-loop reports it finished: `bmad-loop cleanup`, then each of its tabs by handle, then the next epic of
+   * the batch is started the way `start` starts one; after the last epic the batch ends. A run that ended without finishing (stopped, crashed, or
+   * never listed) is closed the same way but starts no next epic. A run that is still going is left as it is.
+   */
+  finish(): Promise<FinishedRun> {
     return this.serial(async () => {
-      if (this.batch === undefined) throw new LoopRefusal('No batch is agreed in this job yet, so no run starts')
-      if (typeof epic !== 'string' || !this.batch.includes(epic)) throw new LoopRefusal(`That epic is not on the agreed batch (${this.batch.join(', ')}), so no run starts`)
-      const live = this.running.find(run => run.epic === epic)
-      if (live !== undefined) throw new LoopRefusal(`This job already started a run of ${epic} (Orca tab ${live.handle}), so no second one starts`)
+      const live = this.live
+      if (live === undefined) throw new LoopRefusal('No run of this job is open, so there is nothing to finish')
       const { LoopCommands } = await this.table.module()
       const table = new LoopCommands()
-      const run = LoopRunner.refused(() => table.fill('run', { epic }))
+      // A run whose id did not show within the start's wait may have shown since; one that still does not show never started its engine.
+      live.run ??= (await this.listed(live.project, LoopCommands, table)).find(each => !this.knownBefore.has(each.run_id))?.run_id
+      let ended: FinishedRun['ended']
+      if (live.run === undefined) ended = 'never-listed'
+      else {
+        const answer = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('status', { run: live.run })))
+        const status = answer.ok ? LoopRunner.json(answer.stdout) : undefined
+        const { LoopWatch } = await this.table.watch()
+        const snapshot: LoopSnapshot = { status: status ?? null, awaitingOperator: 0, pendingDecisions: 0, attentionStamp: '', markers: { resolution: false, ownerNeeded: false } }
+        const kinds = new Set(new LoopWatch().pauses(snapshot).map(pause => pause.kind))
+        if (!kinds.has('finished')) {
+          if (kinds.has('stopped')) ended = 'stopped'
+          else if (kinds.has('crashed')) ended = 'crashed'
+          else {
+            const said = typeof status?.status === 'string' ? `its status is ${status.status}` : 'its status could not be read'
+            throw new LoopRefusal(`The run ${live.run} of ${live.epic} has not finished (${said}), so nothing was closed`)
+          }
+        }
+      }
+      const problems: string[] = []
+      if (ended !== 'never-listed') {
+        const cleanup = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('cleanup')))
+        if (!cleanup.ok) problems.push(`bmad-loop cleanup failed: ${LoopRunner.firstLine(cleanup.error)}`)
+      }
+      const closed: string[] = []
+      for (const handle of [live.handle, live.attach].filter((each): each is string => each !== undefined)) {
+        try {
+          await this.closeTab(handle)
+          closed.push(handle)
+        } catch (error) {
+          problems.push(error instanceof LoopRefusal ? error.message : `Orca tab ${handle} could not be closed`)
+        }
+      }
+      this.live = undefined
+      const done: FinishedRun = { epic: live.epic, run: live.run ?? '(none)', closed, problems, batchDone: false, batchStopped: this.batch === undefined }
+      if (ended !== undefined) return { ...done, ended }
+      this.finished.add(live.epic)
+      if (this.batch === undefined) return done
+      const next = this.batch.find(epic => !this.finished.has(epic))
+      if (next === undefined) {
+        this.batch = undefined
+        return { ...done, batchDone: true }
+      }
+      try {
+        return { ...done, next: await this.begin(next) }
+      } catch (error) {
+        return { ...done, nextRefused: error instanceof LoopRefusal ? error.message : 'the loop runner failed on the next epic' }
+      }
+    })
+  }
+
+  /** Ends the agreed batch at the owner's word: one `batch_stopped` line, and no further epic starts. A live run is left running. */
+  stop(): Promise<{ stopped: readonly string[]; live?: StartedRun }> {
+    return this.serial(async () => {
+      const batch = this.batch
+      if (batch === undefined) throw new LoopRefusal('No batch is agreed in this job, so there is none to stop')
       const project = await this.project()
-      const argv = LoopRunner.refused(() => table.tabOpen(project, LoopCommands.titleOf(run), run.argv))
-      const command = LoopCommands.shellText(run.argv)
-      const orca = this.program()
-      const started = this.now()
-      const result = await this.runner.run(orca, argv.slice(1), LoopRunner.ORCA_MS)
-      const handle = result.ok ? LoopRunner.handleOf(result.stdout) : undefined
-      const failure = !result.ok ? LoopRunner.firstLine(result.error) : handle === undefined ? 'Orca gave no terminal handle' : undefined
-      await this.job.loopCommand(project, failure === undefined ? command : `${command} (not started: ${failure})`, this.now() - started)
-      if (failure !== undefined || handle === undefined) throw new LoopRefusal(`Orca could not open the run's tab: ${failure}`)
-      await this.job.sessionStarted(project, handle)
-      const opened: StartedRun = { epic, command, handle, project }
-      this.opened.set(handle, opened)
-      return opened
+      await this.job.batchStopped(project, `The owner stopped the batch ${batch.join(', ')}`)
+      this.batch = undefined
+      return this.live === undefined ? { stopped: batch } : { stopped: batch, live: this.live }
     })
   }
 
   /** Closes the tab `handle`, which this runner opened, with the table's `close` row. Refuses any other handle. */
   close(handle: unknown): Promise<void> {
-    return this.serial(async () => {
-      const run = typeof handle === 'string' ? this.opened.get(handle) : undefined
-      if (run === undefined) throw new LoopRefusal('That tab was not opened by this job\'s loop runner, so it is not closed')
-      const { LoopCommands } = await this.table.module()
-      const close = LoopRunner.refused(() => new LoopCommands().fill('close', { handle }))
-      const orca = this.program()
-      const started = this.now()
-      const result = await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
-      const command = LoopCommands.shellText(close.argv)
-      await this.job.loopCommand(run.project, result.ok ? command : `${command} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
-      if (!result.ok) throw new LoopRefusal(`Orca could not close the tab: ${LoopRunner.firstLine(result.error)}`)
-      this.opened.delete(run.handle)
-    })
+    return this.serial(() => this.closeTab(handle))
+  }
+
+  private async begin(epic: unknown): Promise<StartedRun> {
+    if (this.batch === undefined) throw new LoopRefusal('No batch is agreed in this job yet, so no run starts')
+    if (typeof epic !== 'string' || !this.batch.includes(epic)) throw new LoopRefusal(`That epic is not on the agreed batch (${this.batch.join(', ')}), so no run starts`)
+    const live = this.live
+    if (live !== undefined && live.epic === epic) throw new LoopRefusal(`This job already started a run of ${epic} (Orca tab ${live.handle}), so no second one starts`)
+    if (live !== undefined) {
+      throw new LoopRefusal(`The run of ${live.epic} (Orca tab ${live.handle}) is still open in this project: one run at a time, so ${epic} starts once that run has finished`)
+    }
+    const { LoopCommands } = await this.table.module()
+    const table = new LoopCommands()
+    const run = LoopRunner.refused(() => table.fill('run', { epic }))
+    const project = await this.project()
+    await this.ready(project, LoopCommands, table)
+    const before = await this.listed(project, LoopCommands, table)
+    const busy = before.find(each => !LoopRunner.OVER.includes(each.status))
+    if (busy !== undefined) throw new LoopRefusal(`The run ${busy.run_id} is ${busy.status} in ${project}: one run at a time, so ${epic} does not start`)
+    const dry = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('dry-run', { epic })))
+    if (!dry.ok) throw new LoopRefusal(`The dry run of ${epic} failed, so no run starts: ${LoopRunner.clip(dry.error, 600)}`)
+    const plan = LoopRunner.clip(dry.stdout, LoopRunner.PLAN_CHARS)
+    const handle = await this.openTab(project, LoopCommands, table, run)
+    const started: StartedRun = { epic, command: LoopCommands.shellText(run.argv), handle, project, plan }
+    this.live = started
+    this.opened.set(handle, started)
+    this.knownBefore = new Set(before.map(each => each.run_id))
+    const id = await this.newRun(project, LoopCommands, table, this.knownBefore)
+    if (id === undefined) return started
+    started.run = id
+    try {
+      const attach = LoopRunner.refused(() => table.fill('attach', { run: id }))
+      started.attach = await this.openTab(project, LoopCommands, table, attach)
+      this.opened.set(started.attach, started)
+    } catch {
+      // The run goes on without its attach tab; the answer says it has none.
+    }
+    return started
+  }
+
+  /** Refuses with every problem the project shows: Orca does not know it, its files are not ready, or `bmad-loop validate` fails. */
+  private async ready(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable): Promise<void> {
+    const problems: string[] = []
+    if (this.orca === undefined) problems.push('Orca\'s command-line tool was not found, so no tab can open')
+    else {
+      const repos = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('repos')))
+      if (!repos.ok) problems.push(`Orca could not list its repositories: ${LoopRunner.firstLine(repos.error)}`)
+      else if (!LoopRunner.orcaKnows(repos.stdout, project)) problems.push(`Orca does not know ${project}: the owner adds it to Orca`)
+    }
+    const { LoopReadiness } = await this.table.readiness()
+    problems.push(...new LoopReadiness(project).problems())
+    if (LoopRunner.isFolder(join(project, '.bmad-loop'))) {
+      const validate = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('validate')))
+      if (!validate.ok) problems.push(`bmad-loop validate failed: ${LoopRunner.clip(validate.error, 600)}`)
+    }
+    if (problems.length > 0) throw new LoopRefusal(`${project} is not ready for a loop run, so nothing started:\n- ${problems.join('\n- ')}`)
+  }
+
+  /** The runs `bmad-loop list --json` shows in `project`. Refuses when it cannot be read: a live run could not be ruled out. */
+  private async listed(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable): Promise<ListedRun[]> {
+    const answer = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('list')))
+    const runs = answer.ok ? LoopRunner.runsOf(answer.stdout) : undefined
+    if (runs === undefined) throw new LoopRefusal(`bmad-loop list could not be read in ${project}, so a live run there cannot be ruled out and nothing starts`)
+    return runs
+  }
+
+  /** The id of the run that appeared since `known`, read from `bmad-loop list` a few times; `undefined` when none appeared. */
+  private async newRun(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable, known: ReadonlySet<string>): Promise<string | undefined> {
+    for (let attempt = 0; attempt < LoopRunner.RUN_ID_TRIES; attempt++) {
+      await this.sleep(LoopRunner.RUN_ID_WAIT_MS)
+      const answer = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('list')))
+      const fresh = (answer.ok ? LoopRunner.runsOf(answer.stdout) : undefined)?.find(each => !known.has(each.run_id))
+      if (fresh !== undefined) return fresh.run_id
+    }
+    return undefined
+  }
+
+  /** Opens the filled tab row `command` in a new Orca tab of `project` and records it; the tab's handle. */
+  private async openTab(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable, command: FilledLoopCommand): Promise<string> {
+    const argv = LoopRunner.refused(() => table.tabOpen(project, LoopCommands.titleOf(command), command.argv))
+    const text = LoopCommands.shellText(command.argv)
+    const orca = this.program()
+    const started = this.now()
+    const result = await this.runner.run(orca, argv.slice(1), LoopRunner.ORCA_MS)
+    const handle = result.ok ? LoopRunner.handleOf(result.stdout) : undefined
+    const failure = !result.ok ? LoopRunner.firstLine(result.error) : handle === undefined ? 'Orca gave no terminal handle' : undefined
+    await this.job.loopCommand(project, failure === undefined ? text : `${text} (not started: ${failure})`, this.now() - started)
+    if (failure !== undefined || handle === undefined) throw new LoopRefusal(`Orca could not open the tab for \`${text}\`: ${failure}`)
+    await this.job.sessionStarted(project, handle)
+    return handle
+  }
+
+  private async closeTab(handle: unknown): Promise<void> {
+    const run = typeof handle === 'string' ? this.opened.get(handle) : undefined
+    if (run === undefined) throw new LoopRefusal('That tab was not opened by this job\'s loop runner, so it is not closed')
+    const { LoopCommands } = await this.table.module()
+    const close = LoopRunner.refused(() => new LoopCommands().fill('close', { handle }))
+    const orca = this.program()
+    const started = this.now()
+    const result = await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
+    const command = LoopCommands.shellText(close.argv)
+    await this.job.loopCommand(run.project, result.ok ? command : `${command} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
+    if (!result.ok) throw new LoopRefusal(`Orca could not close the tab ${handle as string}: ${LoopRunner.firstLine(result.error)}`)
+    this.opened.delete(handle as string)
+  }
+
+  /** Runs a filled one-shot row as a subprocess in `project`, with the output captured, and records it. `orca` is the program Orca was found at. */
+  private async oneShot(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], command: FilledLoopCommand): Promise<OrcaRun> {
+    const [name, ...args] = command.argv
+    const program = name === 'orca' ? this.program() : name!
+    const text = LoopCommands.shellText(command.argv)
+    const started = this.now()
+    const result = await this.runner.run(program, args, LoopRunner.COMMAND_MS, { cwd: project })
+    await this.job.loopCommand(project, result.ok ? text : `${text} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
+    return result
   }
 
   private async project(): Promise<string> {
@@ -204,12 +470,47 @@ export class LoopRunner {
   }
   /** The handle in the answer of `orca terminal create --json`: `{ result: { terminal: { handle } } }`. */
   static handleOf(answer: string): string | undefined {
+    const handle = (LoopRunner.json(answer)?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle
+    return typeof handle === 'string' && /^term_[A-Za-z0-9-]{1,100}$/.test(handle) ? handle : undefined
+  }
+  /** The runs in the answer of `bmad-loop list --json`: `{ runs: [{ run_id, status }] }`; `undefined` when it is not that shape. */
+  static runsOf(answer: string): ListedRun[] | undefined {
+    const runs = LoopRunner.json(answer)?.runs
+    if (!Array.isArray(runs)) return undefined
+    const listed: ListedRun[] = []
+    for (const run of runs as { run_id?: unknown; status?: unknown }[]) {
+      if (typeof run?.run_id !== 'string' || typeof run.status !== 'string') return undefined
+      listed.push({ run_id: run.run_id, status: run.status })
+    }
+    return listed
+  }
+  /** How many tickets the answer of `tickets.py status <epic>` lists; 0 when it failed or is not that shape. */
+  static ticketCount(answer: OrcaRun): number {
+    const tickets = answer.ok ? LoopRunner.json(answer.stdout)?.tickets : undefined
+    return Array.isArray(tickets) ? tickets.length : 0
+  }
+  /** Whether the answer of `orca repo list --json` (`{ result: { repos: [{ path }] } }`) holds `project`, folder links resolved. */
+  static orcaKnows(answer: string, project: string): boolean {
+    const repos = (LoopRunner.json(answer)?.result as { repos?: unknown } | undefined)?.repos
+    if (!Array.isArray(repos)) return false
+    const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
+    return repos.some(repo => typeof (repo as { path?: unknown } | null)?.path === 'string' && real((repo as { path: string }).path) === real(project))
+  }
+  private static json(text: string): Record<string, unknown> | undefined {
     try {
-      const handle = (JSON.parse(answer) as { result?: { terminal?: { handle?: unknown } } } | null)?.result?.terminal?.handle
-      return typeof handle === 'string' && /^term_[A-Za-z0-9-]{1,100}$/.test(handle) ? handle : undefined
+      const value: unknown = JSON.parse(text)
+      return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
     } catch { return undefined }
   }
+  private static isFolder(path: string): boolean {
+    try { return existsSync(path) && statSync(path).isDirectory() } catch { return false }
+  }
   private static firstLine(text: string): string { return text.split(/\r?\n/)[0]!.trim().slice(0, 200) }
+  /** `text` trimmed to at most `n` characters. */
+  private static clip(text: string, n: number): string {
+    const trimmed = text.trim()
+    return trimmed.length > n ? `${trimmed.slice(0, n)}…` : trimmed
+  }
 }
 
 /** The parts of a DSH agent the tools use. */
@@ -220,17 +521,26 @@ interface ToolAgent {
 }
 
 /**
- * The super agent's two loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
- * judge, a subagent or another session the owner opened cannot agree a batch or start a run.
+ * The super agent's four loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
+ * judge, a subagent or another session the owner opened cannot agree a batch, start, finish or stop a run.
  */
 export class LoopTools {
   static readonly AGREE = 'agree_batch'
   static readonly START = 'start_loop'
+  static readonly FINISH = 'finish_loop'
+  static readonly STOP = 'stop_batch'
   static readonly AGREE_DESCRIPTION = 'Record the batch of epics the owner agreed, in the agreed order. Call it only after the owner said yes to that'
-    + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page.'
-  static readonly START_DESCRIPTION = 'Start bmad-loop for one epic of the agreed batch: it opens `bmad-loop run --epic <epic>` in a new Orca tab of'
-    + ' this job\'s project. Name only the epic; the command is filled by the factory\'s fixed table. An epic off the batch is refused. Start the'
-    + ' epics one at a time, in the agreed order, each once its previous run has finished.'
+    + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page. An epic'
+    + ' with no stories is refused: tell the owner it needs planning first, and agree the batch without it only if they say so.'
+  static readonly START_DESCRIPTION = 'Start bmad-loop for one epic of the agreed batch: the factory checks that the project is ready (Orca knows it,'
+    + ' bmad-loop is set up, the sandbox is off, permission prompts stay on, `bmad-loop validate` passes) and that no run is live there, shows the'
+    + ' dry-run plan, then opens `bmad-loop run --epic <epic>` and `bmad-loop attach <run>` in new Orca tabs of this job\'s project. Name only the'
+    + ' epic; the commands come from the factory\'s fixed table. Start the first epic of the batch; finish_loop starts the next ones. Show the owner'
+    + ' the plan, and tell them plainly what a refusal says is missing: change no setting yourself.'
+  static readonly FINISH_DESCRIPTION = 'Close the run this job started once bmad-loop reports it finished: it runs `bmad-loop cleanup`, closes the'
+    + ' run\'s Orca tabs and starts the next epic of the batch with the same checks as start_loop. A run that has not finished is left alone.'
+  static readonly STOP_DESCRIPTION = 'End the agreed batch when the owner says stop: no further epic of it starts. A run that is live goes on; tell'
+    + ' the owner it is still running.'
   static readonly AGREE_PARAMETERS = {
     type: 'object',
     properties: { epics: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: LoopRunner.MAX_EPICS, description: 'Epic folder names, in the agreed order.' } },
@@ -243,7 +553,14 @@ export class LoopTools {
     required: ['epic'],
     additionalProperties: false,
   } as const
+  static readonly NO_PARAMETERS = { type: 'object', properties: {}, additionalProperties: false } as const
   static readonly NOT_MAIN = 'Refused: only the super agent\'s main session runs the build loop.'
+  /** What `finish_loop` adds for a run that ended without finishing. */
+  static readonly ENDED: Readonly<Record<NonNullable<FinishedRun['ended']>, string>> = {
+    stopped: 'bmad-loop reports the run stopped, so no next epic started: tell the owner, and start the next one with start_loop when that is right.',
+    crashed: 'bmad-loop reports the run crashed, so no next epic started: tell the owner what its tab and `bmad-loop status` showed.',
+    'never-listed': 'The run never showed in `bmad-loop list`: bmad-loop ended at once, so no next epic started. Tell the owner what its tab showed.',
+  }
 
   private readonly runner: LoopRunner
   private readonly isMain: (sessionId: string) => boolean
@@ -258,16 +575,21 @@ export class LoopTools {
     ctx.on('agent/created', async ({ agent }) => { this.attach(agent as unknown as ToolAgent); return undefined })
   }
 
-  /** Registers both tools on `agent`, unless it is a judge or has no session. */
+  /** Registers the four tools on `agent`, unless it is a judge or has no session. */
   attach(agent: ToolAgent): void {
     const sessionId = (agent.session as { id?: unknown } | undefined)?.id
     if (typeof sessionId !== 'string' || this.isJudge(sessionId)) return
     const render = (_args: unknown, value: { text: string }) => [{ type: 'text' as const, text: value.text }]
     const output = { schema: { type: 'object', additionalProperties: true }, render }
-    agent.ctx.tools.register({ name: LoopTools.AGREE, description: LoopTools.AGREE_DESCRIPTION, parameters: LoopTools.AGREE_PARAMETERS, output,
-      execute: async (args: unknown) => ({ text: await this.agree(sessionId, args) }) })
-    agent.ctx.tools.register({ name: LoopTools.START, description: LoopTools.START_DESCRIPTION, parameters: LoopTools.START_PARAMETERS, output,
-      execute: async (args: unknown) => ({ text: await this.start(sessionId, args) }) })
+    const tools: [string, string, unknown, (args: unknown) => Promise<string>][] = [
+      [LoopTools.AGREE, LoopTools.AGREE_DESCRIPTION, LoopTools.AGREE_PARAMETERS, args => this.agree(sessionId, args)],
+      [LoopTools.START, LoopTools.START_DESCRIPTION, LoopTools.START_PARAMETERS, args => this.start(sessionId, args)],
+      [LoopTools.FINISH, LoopTools.FINISH_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.finish(sessionId)],
+      [LoopTools.STOP, LoopTools.STOP_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.stop(sessionId)],
+    ]
+    for (const [name, description, parameters, answer] of tools) {
+      agent.ctx.tools.register({ name, description, parameters, output, execute: async (args: unknown) => ({ text: await answer(args) }) })
+    }
   }
 
   /** What `agree_batch` answers the session `sessionId`. It never throws. */
@@ -278,12 +600,42 @@ export class LoopTools {
   /** What `start_loop` answers the session `sessionId`. It never throws. */
   async start(sessionId: string, args: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => LoopTools.started(await this.runner.start(LoopTools.field(args, 'epic'))))
+  }
+  /** What `finish_loop` answers the session `sessionId`. It never throws. */
+  async finish(sessionId: string): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
     return LoopTools.answer(async () => {
-      const run = await this.runner.start(LoopTools.field(args, 'epic'))
-      return `Started \`${run.command}\` in Orca tab ${run.handle} of ${run.project}.`
+      const done = await this.runner.finish()
+      const how = done.ended === undefined ? 'finished' : `ended without finishing (${done.ended})`
+      const cleanup = done.ended === 'never-listed' ? '' : 'bmad-loop cleanup ran and '
+      const lines = [`The run ${done.run} of ${done.epic} ${how}: ${cleanup}Orca tab(s) ${done.closed.join(', ') || '(none)'} closed.`]
+      for (const problem of done.problems) lines.push(`Problem: ${problem}`)
+      if (done.ended !== undefined) lines.push(LoopTools.ENDED[done.ended])
+      else if (done.next !== undefined) lines.push(`Next epic: ${LoopTools.started(done.next)}`)
+      else if (done.nextRefused !== undefined) lines.push(`The next epic did not start. Refused: ${done.nextRefused}`)
+      else if (done.batchStopped) lines.push('The owner stopped the batch, so no further epic starts.')
+      else if (done.batchDone) lines.push('That was the last epic: the batch is done.')
+      return lines.join('\n')
+    })
+  }
+  /** What `stop_batch` answers the session `sessionId`. It never throws. */
+  async stop(sessionId: string): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const { stopped, live } = await this.runner.stop()
+      const still = live === undefined ? ' No run is open.' : ` The run of ${live.epic} (Orca tab ${live.handle}) is still running; it was not stopped.`
+      return `Batch stopped: no further epic of ${stopped.join(', ')} starts.${still}`
     })
   }
 
+  /** The answer for a run that started: its command, its tabs and the dry-run plan shown before it. */
+  private static started(run: StartedRun): string {
+    const attach = run.attach !== undefined
+      ? ` Its build sessions show in Orca tab ${run.attach} (\`bmad-loop attach ${run.run}\`).`
+      : ' No attach tab opened: the run\'s id did not show in `bmad-loop list` in time.'
+    return `Started \`${run.command}\` in Orca tab ${run.handle} of ${run.project}.${attach}\nDry-run plan:\n${run.plan ?? '(none)'}`
+  }
   private static field(args: unknown, name: string): unknown {
     return typeof args === 'object' && args !== null ? (args as Record<string, unknown>)[name] : undefined
   }

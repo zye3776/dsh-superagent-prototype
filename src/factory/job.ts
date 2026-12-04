@@ -2,7 +2,7 @@
  * The job of one run of the factory plugin: from when DSH starts the plugin until it stops it. `FactoryJob` holds the job's `job_id` and is the one
  * caller of `JobRecorder` in the plugin. The plugin's own code calls it at each place the super agent acts: the `/assess` route after a decision
  * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), the loop runner for an agreed batch, each command it runs and each tab
- * it opens (`batchAgreed`, `loopCommand`, `sessionStarted`, `loop.ts`), and the plugin's cleanup (`stop`). The calls for a steered session and a
+ * it opens (`batchAgreed`, `batchStopped`, `loopCommand`, `sessionStarted`, `loop.ts`), and the plugin's cleanup (`stop`). The calls for a steered session and a
  * technical fork's answer are ready for the stories that will make them.
  * This file imports only Node's own modules and `records.ts`, and uses only TypeScript that Node can strip (no constructor parameter properties),
  * so a test can run it in a process of its own with plain Node straight from source.
@@ -78,6 +78,10 @@ export class FactoryJob {
   /** The batch the owner agreed for `project`: the epic slugs in their agreed order, which are the line's summary. */
   batchAgreed(project: string, epics: readonly string[]): Promise<void> {
     return this.step({ kind: 'batch_agreed', project, summary: epics.join(', ') })
+  }
+  /** The owner ended the batch of `project`: no further epic of it starts. `summary` says which batch. */
+  batchStopped(project: string, summary: string): Promise<void> {
+    return this.step({ kind: 'batch_stopped', project, summary })
   }
   /** A command the loop runner ran in `project`, as it was run; `ms` is how long it took. */
   loopCommand(project: string, command: string, ms?: number): Promise<void> {

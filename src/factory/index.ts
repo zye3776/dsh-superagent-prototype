@@ -92,7 +92,7 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) })
   const watch = new MainSessionWatch(job)
   watch.install(ctx)
-  // The loop runner (AD-12): the main session's agree_batch and start_loop tools, with the factory's command table beside the job log's built file.
+  // The loop runner (AD-12): the main session's agree_batch, start_loop, finish_loop and stop_batch tools, with the factory's built files beside the job log's.
   const loop = new LoopRunner({ job, table: LoopTable.beside(config.recordsModule), orca: OrcaLauncher.find(config.review?.orca) })
   new LoopTools(loop, id => id === watch.mainSession, id => id.startsWith(JudgeSessions.PREFIX)).install(ctx)
   ctx.effect(() => () => job.stop(), 'factory: job stop')
@@ -138,7 +138,7 @@ export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'
 export { FactoryJob, type JobAnswer, type JobGuideline } from './job.ts'
-export { LoopRefusal, LoopRunner, LoopTable, LoopTools, type FilledLoopCommand, type LoopCommandTable, type LoopJob, type LoopRunnerOptions, type StartedRun } from './loop.ts'
+export { LoopRefusal, LoopRunner, LoopTable, LoopTools, type FilledLoopCommand, type FinishedRun, type LoopCommandTable, type LoopJob, type LoopRunnerOptions, type StartedRun } from './loop.ts'
 export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
 export { DshSessionShelf, FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type SessionShelf, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
 export {

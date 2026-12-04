@@ -51,7 +51,8 @@ describe('the report', () => {
 
   it('says none for an empty section, and no run open', () => {
     const text = LoopReport.build(sources()).text
-    expect(text.split('\n').slice(0, 2)).toEqual(['Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC.', 'Built and merged: 0 · Running: 0 · Left: 0 · Decisions: 0 · Needs you: 0'])
+    // The report starts with the figures line; the line that names the batch comes under it.
+    expect(text.split('\n').slice(0, 2)).toEqual(['Built and merged: 0 · Running: 0 · Left: 0 · Decisions: 0 · Needs you: 0', 'Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC.'])
     for (const name of ['Needs you:', 'Built and merged:', 'Left:', 'Decisions:']) expect(section(text, name)).toEqual(['- none'])
     expect(section(text, 'Running:')).toEqual(['- No run is open.'])
   })
@@ -90,7 +91,9 @@ describe('the report', () => {
 
   it('names each source it could not read right under the figures', () => {
     const lines = LoopReport.build(sources({ unread: ['the tickets of epic-one (no list)'], epics: [{ epic: 'epic-one' }] })).text.split('\n')
-    expect(lines[2]).toBe('Could not read: the tickets of epic-one (no list); the figures leave it out.')
+    expect(lines[0]).toBe('Built and merged: 0 · Running: 0 · Left: 0 · Decisions: 0 · Needs you: 0')
+    expect(lines[1]).toBe('Could not read: the tickets of epic-one (no list); the figures leave it out.')
+    expect(lines[2]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC.')
   })
 
   it('keeps a long choice to one line', () => {

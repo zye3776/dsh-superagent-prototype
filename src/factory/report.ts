@@ -131,9 +131,10 @@ export class LoopReport {
 
     const figures: ReportFigures = { merged: merged.size, running, left: left.length, decisions: decisions.length, needsOwner: needsOwner.length }
     const text = [
-      `Report on the batch ${sources.batch.join(', ')}, agreed ${LoopReport.when(sources.agreedAt)} UTC${sources.stopped ? ' (the owner stopped it since)' : ''}; every time is UTC.`,
+      // The figures line comes first (story 8.12); what could not be read stays right under it, then which batch this is.
       `Built and merged: ${figures.merged} · Running: ${figures.running} · Left: ${figures.left} · Decisions: ${figures.decisions} · Needs you: ${figures.needsOwner}`,
       ...sources.unread.map(each => `Could not read: ${each}; the figures leave it out.`),
+      `Report on the batch ${sources.batch.join(', ')}, agreed ${LoopReport.when(sources.agreedAt)} UTC${sources.stopped ? ' (the owner stopped it since)' : ''}; every time is UTC.`,
       '', 'Needs you:', ...LoopReport.orNone(needsOwner),
       '', 'Built and merged:', ...LoopReport.orNone([...merged.values()].map(merge => {
         const named = title(merge.epic, merge.story)

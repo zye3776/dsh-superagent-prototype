@@ -388,6 +388,19 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     expect(world.calls).toHaveLength(before)
   })
 
+  it('closes a run whose engine died (in-progress in its status, interrupted in the list) as crashed, and starts no next epic (review F2)', async () => {
+    await runner.agree(['epic-one', 'epic-two'])
+    const first = await runner.start('epic-one')
+    world.finish(first.run!, 'interrupted')
+    const done = await runner.finish()
+    expect(done).toMatchObject({ epic: 'epic-one', run: first.run, ended: 'crashed', closed: ['term_tab-1', 'term_tab-2'], problems: [] })
+    expect(done.next).toBeUndefined()
+    expect(job.commands).toContain('bmad-loop cleanup')
+    expect(runner.running).toEqual([])
+    // The project is free again: the epic can be started anew.
+    expect((await runner.start('epic-one')).epic).toBe('epic-one')
+  })
+
   it('runs a batch of two one after the other: the first run\'s tabs close before the second run\'s tab opens', async () => {
     await runner.agree(['epic-one', 'epic-two'])
     const first = await runner.start('epic-one')
@@ -1001,6 +1014,25 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         expect((await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 0, options: ['Split the story'], against_team: 'A smaller story is safer.' })).options).toEqual(['Split the story'])
       })
 
+      it('names a meeting\'s option by its text where the options given with the meeting hold another under its number (review F6)', async () => {
+        await met(result([1, 1, 2, 1]))
+        const first = 'Add the heading: follows the PRD, goes beyond the spec.'
+        const second = 'Leave it out: follows the spec, breaks PRD FR-2.'
+        // Own options in another order, with one of their own: the meeting's option 1 is stored as the second, and its option 2 is not stored.
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 2, options: ['Split the story', first], against_team: 'The spec is what was agreed.' })
+        expect(line.options).toEqual(['Split the story', first])
+        expect(line.team.map(each => each.view)).toEqual([
+          `Leans to the meeting's option 1 ("${first}"): The architect view, checked against the files.`,
+          `Leans to the meeting's option 1 ("${first}"): The product_owner view, checked against the files.`,
+          `Leans to the meeting's option 2 ("${second}"): The developer view, checked against the files.`,
+          `Leans to the meeting's option 1 ("${first}"): The product_manager view, checked against the files.`,
+        ])
+        expect(line.reason).toBe(`${TEAM_DECISION.reason}\nAgainst the team's majority (the meeting's option 1 ("${first}"), 3 of 4): The spec is what was agreed.`)
+        // An option stored under the meeting's own number keeps its plain number, in a wait for the owner too.
+        const wait = await runner.waitForOwner({ why: 'critical', question: 'Add the heading?', blocker: 'spec gap', background: 'The spec is silent.', meeting: 1, options: [first, 'Drop the story'] })
+        expect(wait.team.map(each => each.view.split(':')[0])).toEqual(['Leans to option 1', 'Leans to option 1', 'Leans to the meeting\'s option 2 ("Leave it out', 'Leans to option 1'])
+      })
+
       it('reads a meeting result the way a model writes it: headings by title or persona, bold or same-line leanings, sub-headings and long options', () => {
         const text = [
           '### Options:', '**1.** Add the heading', '   because the PRD asks for one', '   1. a note under it, not an option', '- Option 2: Leave it out', '',
@@ -1018,6 +1050,25 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           { role: 'developer', option: 2, view: 'Smaller change.' },
           { role: 'product_manager', option: 1, view: 'users expect a heading.' },
         ])
+      })
+
+      it('keeps a sub-heading of one member\'s view that names another role in that view, and still finds that role\'s own section (review F8)', () => {
+        const text = [
+          '## Options', '1. Add the heading', '2. Leave it out', '',
+          '## Architect', 'Leans to: 1', 'The PRD rules.', '### What the developer will say', 'That it is more work.', '### Decision drivers', 'FR-2.', '',
+          '## Product Owner', 'Leans to: 2', 'The spec is what was agreed.', '',
+          '## Developer', 'Leans to: 2', 'Smaller change.', '',
+          '## Product Manager (John)', 'Leans to: 1', 'Users expect a heading.', '### Sofia is right on one point', 'The spec was agreed.',
+        ].join('\n')
+        expect(LoopRunner.meetingOf(text, 1).team).toEqual([
+          { role: 'architect', option: 1, view: 'The PRD rules.\n### What the developer will say\nThat it is more work.\n### Decision drivers\nFR-2.' },
+          { role: 'product_owner', option: 2, view: 'The spec is what was agreed.' },
+          { role: 'developer', option: 2, view: 'Smaller change.' },
+          { role: 'product_manager', option: 1, view: 'Users expect a heading.\n### Sofia is right on one point\nThe spec was agreed.' },
+        ])
+        // Members under `###` headings, below a `##` that is none of them, are still each a section.
+        const nested = ['## Options', '1. A', '', '## Views', ...LoopRunner.TEAM.flatMap(({ role }) => [`### ${role}`, 'Leans to: 1', `The ${role} view.`])].join('\n')
+        expect(LoopRunner.meetingOf(nested, 1).team.map(each => each.view)).toEqual(LoopRunner.TEAM.map(({ role }) => `The ${role} view.`))
       })
 
       it.each([
@@ -1165,6 +1216,29 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         // The carry-out writes a new one: then the story is re-armed.
         writeFileSync(marker, JSON.stringify({ story_key: '1.2', decision: 'Add the heading.' }))
         expect((await runner.clear(line.decision_id, 'resolve-resume', '1.2')).command).toBe(`bmad-loop resolve ${run} --story 1.2 --no-interactive --resume`)
+      })
+
+      it('refuses to re-arm under a decision whose line cannot be read back after a restart, so the marker is never taken unchecked (review F7)', async () => {
+        const { run } = await met(result([1, 1, 1, 1]))
+        const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
+        const marker = LoopRunner.resolutionFile(project, run, '1.2')
+        mkdirSync(join(marker, '..'), { recursive: true })
+        writeFileSync(marker, JSON.stringify({ story_key: '1.2', decision: 'Add the heading.' }))
+        const file = join(project, '.factory', 'loop-decisions.jsonl')
+        // Not a plain file, so it cannot be read; and a file larger than is read is not read either.
+        mkdirSync(file, { recursive: true })
+        const fresh = make()
+        await fresh.restore(project, { actions: async () => job.lines as never })
+        const calls = world.calls.length
+        const said = `Decision ${line.decision_id} could not be read back from .factory/loop-decisions.jsonl, so the resolution.json for story 1.2 cannot be checked to be newer than it: nothing was re-armed`
+        await expect(fresh.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow(said)
+        rmSync(file, { recursive: true })
+        writeFileSync(file, `${JSON.stringify(line)}\n${' '.repeat(LoopRunner.DECISIONS_BYTES)}`)
+        await expect(fresh.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow(said)
+        expect(world.calls.length).toBe(calls)
+        // Once the line can be read, the marker is checked against it and the story is re-armed.
+        writeFileSync(file, `${JSON.stringify(line)}\n`)
+        expect((await fresh.clear(line.decision_id, 'resolve-resume', '1.2')).command).toBe(`bmad-loop resolve ${run} --story 1.2 --no-interactive --resume`)
       })
 
       it('offers the model the fields and rows of a judgement call in its tool schemas', () => {
@@ -1459,8 +1533,8 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       // Every read is a read: the report adds no job log line.
       expect(job.lines.length).toBe(logged)
       const lines = report.text.split('\n')
-      expect(lines[0]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC.')
-      expect(lines[1]).toBe('Built and merged: 2 · Running: 1 · Left: 1 · Decisions: 3 · Needs you: 2')
+      expect(lines[0]).toBe('Built and merged: 2 · Running: 1 · Left: 1 · Decisions: 3 · Needs you: 2')
+      expect(lines[1]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC.')
       const section = (name: string) => { const from = lines.indexOf(name); const to = lines.indexOf('', from); return lines.slice(from + 1, to < 0 ? undefined : to) }
       expect(lines.indexOf('Needs you:')).toBe(3)
       expect(section('Needs you:')).toEqual([
@@ -1503,7 +1577,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         decisions: recorded.length,
         needsOwner: recorded.filter(line => line.contradicts.length > 0).length + tickets.filter(ticket => ticket.hitl && !merged.includes(ticket.ref)).length,
       })
-      expect(report.text.split('\n')[1]).toBe(`Built and merged: ${report.figures.merged} · Running: ${report.figures.running} · Left: ${report.figures.left} · Decisions: ${report.figures.decisions} · Needs you: ${report.figures.needsOwner}`)
+      expect(report.text.split('\n')[0]).toBe(`Built and merged: ${report.figures.merged} · Running: ${report.figures.running} · Left: ${report.figures.left} · Decisions: ${report.figures.decisions} · Needs you: ${report.figures.needsOwner}`)
     })
 
     it('lists a question still waiting and a handover session at the top, and an answered question only among the decisions', async () => {
@@ -1543,7 +1617,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(text).toContain('Could not read: Orca\'s open tabs (Orca is not running); the figures leave it out.')
       expect(text).toContain('- Orca tab term_tab-1, the run of epic-one: whether it is open could not be read.')
       // Without the merges nothing counts as merged: 1.1 (done), 1.2 (awaiting the operator) and 1.4 are the run's; 1.3 is left.
-      expect(text.split('\n')[1]).toBe('Built and merged: 0 · Running: 3 · Left: 1 · Decisions: 3 · Needs you: 2')
+      expect(text.split('\n')[0]).toBe('Built and merged: 0 · Running: 3 · Left: 1 · Decisions: 3 · Needs you: 2')
       // A record that is no plain file, and a ticket script that fails, are named too.
       rmSync(join(project, '.factory', 'loop-decisions.jsonl'))
       mkdirSync(join(project, '.factory', 'loop-decisions.jsonl'))
@@ -1552,7 +1626,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       const worse = (await runner.report(history())).text
       expect(worse).toContain('Could not read: .factory/loop-decisions.jsonl (not a plain file, too large or unreadable); the figures leave it out.')
       expect(worse).toMatch(/Could not read: the tickets of epic-one \(.*not a folder: epic-one.*\); the figures leave it out\./)
-      expect(worse.split('\n')[1]).toBe('Built and merged: 0 · Running: 3 · Left: 0 · Decisions: 0 · Needs you: 0')
+      expect(worse.split('\n')[0]).toBe('Built and merged: 0 · Running: 3 · Left: 0 · Decisions: 0 · Needs you: 0')
       expect(text).toContain('  - 1.1 First story: done\n  - 1.2 Second story: awaiting-operator\n  - 1.4 Fourth story: dev-running')
     })
 
@@ -1566,7 +1640,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       await runner.agree(['epic-one'])
       await runner.stop()
       const stopped = (await runner.report(history())).text
-      expect(stopped.split('\n')[0]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC (the owner stopped it since); every time is UTC.')
+      expect(stopped.split('\n')[1]).toBe('Report on the batch epic-one, agreed 2026-12-04 01:00 UTC (the owner stopped it since); every time is UTC.')
       expect(stopped).toContain('- No run is open; the owner stopped the batch.')
     })
 
@@ -1574,7 +1648,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       await sample()
       const tools = new LoopTools(runner, id => id === 'main-1', () => false, history())
       expect(await tools.report('other')).toBe(LoopTools.NOT_MAIN)
-      expect(await tools.report('main-1')).toMatch(/^Report on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC\.\nBuilt and merged: 2 · /)
+      expect(await tools.report('main-1')).toMatch(/^Built and merged: 2 · .*\nReport on the batch epic-one, agreed 2026-12-04 01:00 UTC; every time is UTC\.\n/)
       expect(await new LoopTools(runner, () => true, () => false).report('main-1')).toBe('Refused: The job log cannot be read here, so no report can be made')
     })
   })

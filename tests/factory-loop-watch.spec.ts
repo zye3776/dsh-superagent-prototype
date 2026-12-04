@@ -687,6 +687,43 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       expect(delivery.told.at(-1)!.text).toContain('helper 1 finished')
     })
 
+    it('after a restart, still knows the helper at work when the batch was stopped since, and its result still closes its tab (review F5)', async () => {
+      const before = boot()
+      await started(before.runner)
+      const helper = await before.runner.startHelper(TASK)
+      await before.runner.stop()
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.agreed).toBeUndefined()
+      expect(after.runner.running).toEqual([])
+      expect(after.runner.helperAtWork).toMatchObject({ number: 1, handle: helper.handle, taskFile: helper.taskFile, resultFile: helper.resultFile })
+      writeFileSync(helper.resultFile, 'done')
+      after.watcher.start()
+      await poll()
+      expect(after.job.commands.at(-1)).toBe(`orca terminal close --terminal ${helper.handle} --tab`)
+      expect(after.runner.helperAtWork).toBeUndefined()
+    })
+
+    it('after a restart, still knows the helper at work when a newer batch was agreed since, and takes that batch up too (review F5)', async () => {
+      const before = boot()
+      await started(before.runner)
+      const helper = await before.runner.startHelper(TASK)
+      await before.runner.stop()
+      await before.runner.agree(['epic-two'])
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.agreed).toEqual(['epic-two'])
+      expect(after.runner.helperAtWork).toMatchObject({ number: 1, handle: helper.handle })
+      // The agreed batch is not held back: only a second helper is, until the first one's tab is closed.
+      await expect(after.runner.startHelper('another')).rejects.toThrow('Helper 1 is still at work')
+      writeFileSync(helper.resultFile, 'done')
+      await after.runner.helperLook()
+      expect(after.job.commands.at(-1)).toBe(`orca terminal close --terminal ${helper.handle} --tab`)
+      expect(after.runner.helperAtWork).toBeUndefined()
+    })
+
     it('after a restart, knows a team meeting at work as a meeting, and tells its end with the next step (story 8.8)', async () => {
       const before = boot()
       await started(before.runner)

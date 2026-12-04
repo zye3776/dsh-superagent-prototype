@@ -606,7 +606,7 @@ export class LoopRunner {
    * attach tab was opened for, else the one live run `bmad-loop list` shows. When `list` cannot be read, the batch is kept and no run is taken.
    * Epics started before count as done, so `finish` moves on past them. Nothing is restored over a batch this job already agreed.
    * A helper whose tab no later `close` closed is taken up again wherever its lines are in the log: also when the batch was stopped, or a newer one
-   * agreed, after it started.
+   * agreed, after it started. One that cannot be taken up again has its tab closed, so the log gets its close line and no later restart finds it.
    */
   restore(project: string, history: LoopHistory): Promise<RestoredBatch> {
     return this.serial(async () => {
@@ -622,7 +622,7 @@ export class LoopRunner {
         try { return LoopCommands.shellText(table.fill(name, values).argv) } catch { return undefined }
       }
       // The helper is looked for in the whole log, not only since the newest batch: a stopped or replaced batch leaves its helper at work.
-      const helperProblem = this.takeUp(project, LoopRunner.helperLeft(lines, textOf, this.now()))
+      const helperProblem = await this.takeUp(project, LoopCommands, LoopRunner.helperLeft(lines, textOf, this.now()))
       if (after.some(line => line.kind === 'batch_stopped')) return { news: [], ...(helperProblem === undefined ? {} : { problem: helperProblem }) }
       const batch = agreed.summary.split(', ')
       const runTexts = new Map(batch.map(epic => [textOf('run', { epic }), epic] as const))
@@ -728,9 +728,12 @@ export class LoopRunner {
 
   /**
    * Takes up `helper`, still at work when DSH stopped: a second one stays refused, and the watcher still closes its tab. Returns what went wrong
-   * when its files were not found, `undefined` otherwise.
+   * when its files were not found, `undefined` otherwise. Its tab is then closed by its handle, so the job log gets the close line and the next
+   * restart does not find the helper again; a close that fails leaves it to the next restart.
    */
-  private takeUp(project: string, helper: (HelperName & { handle: string; startedAt: number }) | undefined): string | undefined {
+  private async takeUp(
+    project: string, LoopCommands: LoopCommandsModule['LoopCommands'], helper: (HelperName & { handle: string; startedAt: number }) | undefined,
+  ): Promise<string | undefined> {
     if (helper === undefined) return undefined
     try {
       const files = LoopRunner.helperFiles(project, helper)
@@ -738,7 +741,13 @@ export class LoopRunner {
       this.opened.set(helper.handle, this.helper)
       return undefined
     } catch (error) {
-      return `helper ${helper.number} (tab ${helper.handle}) was not taken up again: ${LoopRunner.messageOf(error)}`
+      const problem = `helper ${helper.number} (tab ${helper.handle}) was not taken up again: ${LoopRunner.messageOf(error)}`
+      try {
+        await this.closeHandle(project, LoopCommands, helper.handle)
+        return `${problem}; its tab was closed`
+      } catch (failure) {
+        return `${problem}; ${LoopRunner.messageOf(failure)}`
+      }
     }
   }
 
@@ -1565,6 +1574,13 @@ export class LoopRunner {
     const run = typeof handle === 'string' ? this.opened.get(handle) : undefined
     if (run === undefined) throw new LoopRefusal('That tab was not opened by this job\'s loop runner, so it is not closed')
     const { LoopCommands } = await this.table.module()
+    await this.closeHandle(run.project, LoopCommands, handle as string)
+    this.opened.delete(handle as string)
+    if (this.helper?.handle === handle) this.helper = undefined
+  }
+
+  /** Closes the tab `handle` with the fixed `close` row and records it in the job log of `project`. Refused when Orca could not close it. */
+  private async closeHandle(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], handle: string): Promise<void> {
     const close = LoopRunner.refused(() => new LoopCommands().fill('close', { handle }))
     const orca = this.program()
     const started = this.now()
@@ -1573,10 +1589,8 @@ export class LoopRunner {
     // A tab the owner closed by hand is gone already: Orca answers `terminal_handle_stale`, and the tab counts as closed.
     const gone = !result.ok && LoopRunner.firstLine(result.error) === LoopRunner.STALE
     const said = result.ok ? command : gone ? `${command} (already closed)` : `${command} (failed: ${LoopRunner.firstLine(result.error)})`
-    await this.job.loopCommand(run.project, said, this.now() - started)
-    if (!result.ok && !gone) throw new LoopRefusal(`Orca could not close the tab ${handle as string}: ${LoopRunner.firstLine(result.error)}`)
-    this.opened.delete(handle as string)
-    if (this.helper?.handle === handle) this.helper = undefined
+    await this.job.loopCommand(project, said, this.now() - started)
+    if (!result.ok && !gone) throw new LoopRefusal(`Orca could not close the tab ${handle}: ${LoopRunner.firstLine(result.error)}`)
   }
 
   /**

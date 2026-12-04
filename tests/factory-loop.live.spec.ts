@@ -163,7 +163,7 @@ describe.skipIf(!LIVE)(title, () => {
     const project = realpathSync(TESTBED)
     const policy = join(project, '.bmad-loop', 'policy.toml')
     const original = readFileSync(policy, 'utf8')
-    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    const planted = original.replace(/(\[environment\]\n(?:[^\n[][^\n]*\n|\n)*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
     expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
     const table = LoopTable.beside(recordsModule())
     // The watcher looks every 2 seconds here, not every loop.poll_seconds of the owner's settings.
@@ -227,7 +227,7 @@ describe.skipIf(!LIVE)(title, () => {
     const policy = join(project, '.bmad-loop', 'policy.toml')
     const original = readFileSync(policy, 'utf8')
     // The run pauses on a failing environment probe, so it stays open and quiet while the helper works.
-    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    const planted = original.replace(/(\[environment\]\n(?:[^\n[][^\n]*\n|\n)*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
     expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
     const broken = join(project, 'helper-check.json')
     const table = LoopTable.beside(recordsModule())
@@ -283,7 +283,7 @@ describe.skipIf(!LIVE)(title, () => {
     const project = realpathSync(TESTBED)
     const policy = join(project, '.bmad-loop', 'policy.toml')
     const original = readFileSync(policy, 'utf8')
-    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    const planted = original.replace(/(\[environment\]\n(?:[^\n[][^\n]*\n|\n)*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
     expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
     const records = new FactoryRecordsModule(recordsModule())
     const job = new FactoryJob(new JobRecorder(records, [project]), project, () => {}, undefined, undefined, new LoopDecisionWriter(records))
@@ -329,7 +329,7 @@ describe.skipIf(!LIVE)(title, () => {
     const project = realpathSync(TESTBED)
     const policy = join(project, '.bmad-loop', 'policy.toml')
     const original = readFileSync(policy, 'utf8')
-    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    const planted = original.replace(/(\[environment\]\n(?:[^\n[][^\n]*\n|\n)*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
     expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
     const memlog = join(LoopRunner.epicFolder(project, EPICS[0]!), '.memlog.md')
     const memlogBefore = existsSync(memlog) ? readFileSync(memlog, 'utf8') : undefined

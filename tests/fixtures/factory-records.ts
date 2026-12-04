@@ -17,7 +17,7 @@ export const REDACTED = '[redacted-secret]'
 export const FAKE_RECORDS = `import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 const clean = text => text.replaceAll(${JSON.stringify(PLANTED)}, ${JSON.stringify(REDACTED)})
-const KINDS = ['job_start', 'job_stop', 'permission_answer', 'fork_answer', 'message_in', 'message_out', 'session_start', 'session_steer']
+const KINDS = ['job_start', 'job_stop', 'permission_answer', 'fork_answer', 'message_in', 'message_out', 'session_start', 'session_steer', 'batch_agreed', 'loop_command']
 const ACTION_FIELDS = ['ts', 'project', 'job_id', 'step_id', 'kind', 'summary', 'ref', 'tokens', 'ms', 'from', 'to', 'dsh_session_id', 'guideline_version']
 const REVIEW_FIELDS = ['ts', 'project', 'job_id', 'step_id', 'comment']
 const ordered = (line, fields) => {

@@ -16,9 +16,10 @@ import { pathToFileURL } from 'node:url'
 
 /** What a job log line can say happened. The factory's `lib/jobLog` holds the list (`JobLogSchema.KINDS`); this type follows it. */
 export type JobLogKind = 'job_start' | 'job_stop' | 'permission_answer' | 'fork_answer' | 'message_in' | 'message_out' | 'session_start' | 'session_steer'
+  | 'batch_agreed' | 'loop_command'
 /**
  * One line of `actions.jsonl`, the job log, in the shape the factory's `lib/jobLog` checks. Which optional fields a line may or must have depends on its kind:
- * `ref` on the two answer kinds and `session_start`, `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`.
+ * `ref` on the two answer kinds, `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`.
  */
 export interface JobLogLine {
   ts: string; project: string; job_id: string; step_id: string; kind: JobLogKind; summary: string

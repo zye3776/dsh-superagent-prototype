@@ -979,7 +979,12 @@ it('is wired into the plugin for Accept and the guideline: with review.saveBranc
   const { ctx } = pluginContext(registered, dsh)
   Object.assign(ctx, threads.ctx)
   const listeners: Record<string, (payload: { agent: unknown }) => Promise<unknown>> = {}
-  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => { listeners[name] = listener; return () => {} } })
+  // Every listener of an event runs, in the order they were added, as in DSH.
+  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => {
+    const before = listeners[name]
+    listeners[name] = async payload => { if (before !== undefined) await before(payload); return listener(payload) }
+    return () => {}
+  } })
   const root0 = TalkFolder.ROOT
   Object.assign(TalkFolder, { ROOT: talkRoot() })
   try { plugin.apply(ctx as never, plugin.Config({ projects: [project], tokenFile: tokenPath(), recordsModule: records, guardModule, review: { orca, glab, saveBranch: TRIAL } })) } finally { Object.assign(TalkFolder, { ROOT: root0 }) }
@@ -1062,7 +1067,12 @@ it('is wired into the plugin with review.saveBranch unset: the guideline is read
   const { ctx } = pluginContext(registered, dsh)
   Object.assign(ctx, threads.ctx)
   const listeners: Record<string, (payload: { agent: unknown }) => Promise<unknown>> = {}
-  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => { listeners[name] = listener; return () => {} } })
+  // Every listener of an event runs, in the order they were added, as in DSH.
+  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => {
+    const before = listeners[name]
+    listeners[name] = async payload => { if (before !== undefined) await before(payload); return listener(payload) }
+    return () => {}
+  } })
   const root0 = TalkFolder.ROOT
   Object.assign(TalkFolder, { ROOT: talkRoot() })
   try { plugin.apply(ctx as never, plugin.Config({ projects: [project], tokenFile: tokenPath(), recordsModule: records, guardModule, review: { orca, glab } })) } finally { Object.assign(TalkFolder, { ROOT: root0 }) }

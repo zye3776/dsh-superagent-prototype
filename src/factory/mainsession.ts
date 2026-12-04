@@ -31,6 +31,9 @@ export class MainSessionWatch {
   private readonly replies = new Map<number, string>()
   constructor(private readonly job: MainSessionJob) {}
 
+  /** The main session's id, once the owner has written in it; `undefined` before. */
+  get mainSession(): string | undefined { return this.main }
+
   install(ctx: Pick<Context, 'on'>): void {
     ctx.on('session/event', (session, event) => { this.observe(session, event) })
   }

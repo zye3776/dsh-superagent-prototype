@@ -31,6 +31,7 @@ import { GuidelineSection } from './guideline.ts'
 import { FactoryJob } from './job.ts'
 import { FactoryGuardModule, JudgeSessions } from './judge.ts'
 import { MainSessionWatch } from './mainsession.ts'
+import { LoopRunner, LoopTable, LoopTools } from './loop.ts'
 import { JobRecorder } from './records.ts'
 import { ReviewPage, ReviewRoute } from './review.ts'
 import { FactoryRepoSave, GlabProgram, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from './save.ts'
@@ -89,7 +90,11 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   const guideline = new GuidelineSection(records, warn)
   guideline.install(ctx)
   const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) })
-  new MainSessionWatch(job).install(ctx)
+  const watch = new MainSessionWatch(job)
+  watch.install(ctx)
+  // The loop runner (AD-12): the main session's agree_batch and start_loop tools, with the factory's command table beside the job log's built file.
+  const loop = new LoopRunner({ job, table: LoopTable.beside(config.recordsModule), orca: OrcaLauncher.find(config.review?.orca) })
+  new LoopTools(loop, id => id === watch.mainSession, id => id.startsWith(JudgeSessions.PREFIX)).install(ctx)
   ctx.effect(() => () => job.stop(), 'factory: job stop')
   const judges = new JudgeSessions(ctx, new FactoryGuardModule(config.guardModule))
   const tokens = new SharedTokenFile(config.tokenFile ?? SharedTokenFile.DEFAULT_PATH)
@@ -133,6 +138,7 @@ export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'
 export { FactoryJob, type JobAnswer, type JobGuideline } from './job.ts'
+export { LoopRefusal, LoopRunner, LoopTable, LoopTools, type FilledLoopCommand, type LoopCommandTable, type LoopJob, type LoopRunnerOptions, type StartedRun } from './loop.ts'
 export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
 export { DshSessionShelf, FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type SessionShelf, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
 export {

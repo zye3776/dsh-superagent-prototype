@@ -1,8 +1,9 @@
 /**
  * The job of one run of the factory plugin: from when DSH starts the plugin until it stops it. `FactoryJob` holds the job's `job_id` and is the one
  * caller of `JobRecorder` in the plugin. The plugin's own code calls it at each place the super agent acts: the `/assess` route after a decision
- * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), and the plugin's cleanup (`stop`). The calls for a started or
- * steered session and a technical fork's answer are ready for the stories that will make them.
+ * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), the loop runner for an agreed batch, each command it runs and each tab
+ * it opens (`batchAgreed`, `loopCommand`, `sessionStarted`, `loop.ts`), and the plugin's cleanup (`stop`). The calls for a steered session and a
+ * technical fork's answer are ready for the stories that will make them.
  * This file imports only Node's own modules and `records.ts`, and uses only TypeScript that Node can strip (no constructor parameter properties),
  * so a test can run it in a process of its own with plain Node straight from source.
  */
@@ -70,9 +71,25 @@ export class FactoryJob {
   messageOut(to: string, text: string): Promise<void> {
     return this.message(text, { kind: 'message_out', from: FactoryJob.SUPER_AGENT, to })
   }
-  /** A session the super agent started in `project`; `ref` is its `orca_id` in `starts.jsonl`. */
-  sessionStarted(project: string, orcaId: string, summary: string): Promise<void> {
-    return this.step({ kind: 'session_start', project, summary, ref: orcaId })
+  /** A tab or session the super agent started in `project`: `handle` is the Orca handle it got, which is the line's summary (AD-5). */
+  sessionStarted(project: string, handle: string): Promise<void> {
+    return this.step({ kind: 'session_start', project, summary: handle })
+  }
+  /** The batch the owner agreed for `project`: the epic slugs in their agreed order, which are the line's summary. */
+  batchAgreed(project: string, epics: readonly string[]): Promise<void> {
+    return this.step({ kind: 'batch_agreed', project, summary: epics.join(', ') })
+  }
+  /** A command the loop runner ran in `project`, as it was run; `ms` is how long it took. */
+  loopCommand(project: string, command: string, ms?: number): Promise<void> {
+    return this.step({ kind: 'loop_command', project, summary: command, ms })
+  }
+  /**
+   * The project the job's own lines go to, the listed project DSH was started in, once `job_start` is written; `undefined` when there is none. It
+   * starts the job when it has not started yet.
+   */
+  async homeProject(): Promise<string | undefined> {
+    await this.enqueue(async () => {})
+    return this.home
   }
   /** A message the super agent sent to steer a running session in `project`. */
   sessionSteered(project: string, summary: string): Promise<void> {

@@ -130,16 +130,26 @@ it('writes no message line for a message without text', async () => {
   expect(read().map(line => line.kind)).toEqual(['job_start'])
 })
 
-it('accepts the kinds later stories will call: a session started, a session steered and a technical fork answered', async () => {
+it('records the loop runner\'s kinds and the ones later stories will call, each in the project it concerns', async () => {
   const running = job()
-  await running.sessionStarted(other, 'orca-1', 'Started a worker for story 3.4.')
+  await running.batchAgreed(other, ['epic-a', 'epic-b'])
+  await running.loopCommand(other, 'bmad-loop run --epic epic-a', 410)
+  await running.sessionStarted(other, 'term_1a-2b')
   await running.sessionSteered(other, 'Asked the worker to commit its work.')
   await running.forkAnswered(other, 'decision-2', 'Chose to keep one recorder.')
   const lines = read(other)
-  expect(lines.map(line => line.kind)).toEqual(['session_start', 'session_steer', 'fork_answer'])
-  expect(lines[0]).toMatchObject({ ref: 'orca-1', summary: 'Started a worker for story 3.4.', job_id: 'job-1' })
-  expect(lines[1]).not.toHaveProperty('ref')
-  expect(lines[2]).toMatchObject({ ref: 'decision-2', summary: 'Chose to keep one recorder.' })
+  expect(lines.map(line => line.kind)).toEqual(['batch_agreed', 'loop_command', 'session_start', 'session_steer', 'fork_answer'])
+  expect(lines[0]).toMatchObject({ summary: 'epic-a, epic-b', job_id: 'job-1' })
+  expect(lines[1]).toMatchObject({ summary: 'bmad-loop run --epic epic-a', ms: 410 })
+  expect(lines[2]).toMatchObject({ summary: 'term_1a-2b', job_id: 'job-1' })
+  for (const line of lines.slice(0, 4)) expect(line).not.toHaveProperty('ref')
+  expect(lines[4]).toMatchObject({ ref: 'decision-2', summary: 'Chose to keep one recorder.' })
+})
+
+it('tells its home project once job_start is written, and none without one', async () => {
+  const running = job()
+  expect(await running.homeProject()).toBe(project)
+  expect(read().map(line => line.kind)).toEqual(['job_start'])
 })
 
 it('leaves no job_stop when the process is killed, and the reader still returns the job, ending at its last line', async () => {

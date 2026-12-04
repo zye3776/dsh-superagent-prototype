@@ -246,12 +246,13 @@ describe.skipIf(!LIVE)(title, () => {
     let run: string | undefined
     let operator: string | undefined
     writeFileSync(policy, planted)
-    writeFileSync(broken, '{"fixed": true,}\n')
     try {
       await runner.agree([EPICS[0]], 'main-live')
       const started = await runner.start(EPICS[0])
       run = started.run
       expect(run, 'the run id showed in bmad-loop list').toBeDefined()
+      // Written after the start: a start is refused while the project has an uncommitted file.
+      writeFileSync(broken, '{"fixed": true,}\n')
       const helper = await runner.startHelper(
         `The file helper-check.json in the project folder ${project} does not parse as JSON: it has a trailing comma. `
         + 'Remove that comma so the file is valid JSON, and change nothing else.',

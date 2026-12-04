@@ -79,6 +79,16 @@ export interface LoopDecision {
   contradicts: string[]; critical: boolean
 }
 /**
+ * How a loop decision line that waits for the owner starts its `choice` (story 8.9): the super agent wrote the question down for the owner and decided
+ * nothing. The owner's answer is a later line of its own, `by` the owner too, whose `choice` is their answer. The line's shape has no field that tells a
+ * wait from an answer, so this prefix does, for the loop runner, the review page and the review talk alike.
+ */
+export const LOOP_WAIT_PREFIX = 'Waits for the owner: '
+/** Whether `line` is a wait for the owner's answer, not a decision anybody took. */
+export function isOwnerWait(line: Pick<LoopDecision, 'by' | 'choice'>): boolean {
+  return line.by === 'owner' && line.choice.startsWith(LOOP_WAIT_PREFIX)
+}
+/**
  * One step's detail as the factory's `StepDetailReader` gives it, read through the step's pointers from the records that hold each part. A part is `null`
  * when no record holds it for this step. `loop` is set only on a `loop_decision` step whose decision was found; it is left out by a factory module built
  * before the loop part existed, which reads the same as `null`. The shape is the factory's (`lib/jobLog`, `StepDetail`); this type follows it.

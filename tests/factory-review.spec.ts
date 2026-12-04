@@ -1348,11 +1348,15 @@ it('says the team did not meet for a mechanical blocker, and marks a decision th
   const mechanical = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, team: [], story: null } })
   expect(partsOf(mechanical)[3]).toEqual(['The team\'s views', ReviewPage.NO_TEAM])
   expect(mechanical.querySelector('aside.detail .meta')!.textContent).toBe('Run 20261126-080000-a1b2 · epic-loop-sample')
-  const owner = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, by: 'owner', critical: true, contradicts: ['architecture AD-3: one database', 'prd R4'] } })
+  const owner = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, by: 'owner', choice: 'Waits for the owner: may the story keep its second database?', critical: true, contradicts: ['architecture AD-3: one database', 'prd R4'] } })
   expect([...owner.querySelectorAll('aside.detail .mark')].map(mark => [mark.getAttribute('data-mark'), mark.textContent])).toEqual([
     ['contradicts', 'Goes against planning: architecture AD-3: one database; prd R4'], ['owner', 'Waits on the owner'],
   ])
   expect(partsOf(owner).find(([label]) => label === 'Taken by')).toEqual(['Taken by', 'The owner · judged critical'])
+  // The owner's answer (story 8.9) is theirs too, but waits on nobody: no owner mark.
+  const answered = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, by: 'owner', choice: 'Keep it, for this story only.', critical: true } })
+  expect([...answered.querySelectorAll('aside.detail .mark')]).toEqual([])
+  expect(partsOf(answered).find(([label]) => label === 'Taken by')).toEqual(['Taken by', 'The owner · judged critical'])
 })
 
 it('shows a loop decision whose record was not found with the usual parts, and puts every text of a found one on the page as text', () => {

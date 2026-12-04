@@ -31,12 +31,18 @@
  *   file into the decision's `team`, and the PRD, architecture or earlier-decision lines the choice goes against into `contradicts`; `carryOut`
  *   starts a second helper with the recorded decision (edit the spec by the bmad-loop-resolve skill's rules, write `resolution.json`, append the
  *   gist to the epic's memlog, change no planning document); `clear` then re-arms the story with `resolve-resume`, only once the marker is there.
+ * - What still comes to the owner (story 8.9; architecture AD-12, "Clearing a blocker", step 3): an action on the never-decide list, a story marked
+ *   `hitl`, and a question the super agent judges critical. `waitForOwner` writes the wait as a loop decision line `by` the owner whose choice is the
+ *   question behind `LOOP_WAIT_PREFIX`, and clears nothing, so only that story waits while bmad-loop goes on with what it allows. `answerOwner`
+ *   records the owner's answer from the dsh session as a line of its own, which `carryOut` and `clear` then act under like any decision; a wait
+ *   itself is never acted under. For a `hitl` story the carry-out marks the story the owner's, and `finish` with the answer stops and closes a run
+ *   that only the owner's story still holds, then starts the batch's next epic. What the owner does in a run's own tab is left alone.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { RecordsRefusal, type JobLogLine, type LoopDecision } from './records.ts'
+import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait, type JobLogLine, type LoopDecision } from './records.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ExecFileRunner, type OrcaRun, type OrcaRunner } from './talk.ts'
@@ -179,7 +185,12 @@ export interface FinishedRun {
    * ended at once). Its tabs are closed all the same, and no next epic starts.
    */
   ended?: 'stopped' | 'crashed' | 'never-listed'
+  /** Set when the run was stopped and closed at the owner's answer on a `hitl` story: the story left to the owner. The epic counts as done. */
+  ownerStory?: string
 }
+
+/** Why a question goes to the owner (story 8.9): a story marked `hitl`, an action on the never-decide list, or a question judged critical. */
+export type OwnerWhy = 'hitl' | 'never-decide' | 'critical'
 
 export interface LoopRunnerOptions {
   job: LoopJob
@@ -322,6 +333,18 @@ export class LoopRunner {
   static readonly DECISION_CHARS = 4_000
   static readonly MAX_OPTIONS = 10
   /** How often, and how far apart, `status --json` is read after a clearing command to see the run move again. */
+  /** The refusal for acting under a wait's own id. */
+  static readonly WAITS = 'That id is a wait for the owner\'s answer, which nothing acts on: when the owner answers in this session, record it with answer_owner and act under the answer\'s id'
+  /** The first sentence of a wait's reason, for each reason it goes to the owner; `whyOf` reads it back from a line, after a restart too. */
+  static readonly OWNER_WHY: Readonly<Record<OwnerWhy, string>> = {
+    hitl: 'The story is marked for a person (hitl): bmad-loop never builds it, so it is the owner\'s.',
+    'never-decide': 'It asks for an action on the never-decide list (secrets and credentials, cloud sign-ins, agent permission settings), which only the owner takes.',
+    critical: 'The super agent judged the question critical, so the owner answers it.',
+  }
+  /** The option a wait records when the super agent gave none. */
+  static readonly OWNER_OPTION = 'The owner answers'
+  /** The largest `loop-decisions.jsonl` that `lineOf` reads back after a restart. */
+  static readonly DECISIONS_BYTES = 20_000_000
   static readonly MOVE_TRIES = 12
   static readonly MOVE_WAIT_MS = 5_000
   private readonly job: LoopJob
@@ -415,11 +438,24 @@ export class LoopRunner {
    * Closes the run this job started once bmad-loop reports it finished: `bmad-loop cleanup`, then each of its tabs by handle, then the next epic of
    * the batch is started the way `start` starts one; after the last epic the batch ends. A run that ended without finishing (stopped, crashed, or
    * never listed) is closed the same way but starts no next epic. A run that is still going is left as it is.
+   * With `ownerAnswer`, the owner's answer (`answerOwner`) to the wait on a `hitl` story of this run, a run paused because only that story is left
+   * is first stopped with the table's `stop` row and then closed as finished: the epic counts as done, the story is left to the owner, and the next
+   * epic starts. Refused, with nothing run, for any other id or a run that is still building.
    */
-  finish(): Promise<FinishedRun> {
+  finish(ownerAnswer?: unknown): Promise<FinishedRun> {
     return this.serial(async () => {
       const live = this.live
       if (live === undefined) throw new LoopRefusal('No run of this job is open, so there is nothing to finish')
+      let ownerStory: string | undefined
+      if (ownerAnswer !== undefined && ownerAnswer !== null) {
+        const answer = live.run === undefined ? undefined : this.lineOf(ownerAnswer, live as StartedRun & { run: string })
+        if (answer !== undefined && isOwnerWait(answer)) throw new LoopRefusal(LoopRunner.WAITS)
+        const wait = answer === undefined ? undefined : this.waitOf(answer, live as StartedRun & { run: string })
+        if (answer === undefined || wait === undefined || LoopRunner.whyOf(wait) !== 'hitl' || answer.story === null) {
+          throw new LoopRefusal('owner_answer must be the id answer_owner gave the owner\'s answer on a hitl story of the open run, so nothing was closed')
+        }
+        ownerStory = answer.story
+      }
       const { LoopCommands } = await this.table.module()
       const table = new LoopCommands()
       // A run whose id did not show within the start's wait may have shown since; one that still does not show never started its engine.
@@ -432,7 +468,21 @@ export class LoopRunner {
         const { LoopWatch } = await this.table.watch()
         const snapshot: LoopSnapshot = { status: status ?? null, awaitingOperator: 0, pendingDecisions: 0, attentionStamp: '', markers: { resolution: false, ownerNeeded: false } }
         const kinds = new Set(new LoopWatch().pauses(snapshot).map(pause => pause.kind))
-        if (!kinds.has('finished')) {
+        if (ownerStory !== undefined && !kinds.has('finished')) {
+          // Only the owner's story holds the run: bmad-loop has nothing left it may build, so the run is stopped and closed as done.
+          if (status?.status !== 'paused' || kinds.has('crashed')) {
+            const said = typeof status?.status === 'string' ? `its status is ${status.status}` : 'its status could not be read'
+            throw new LoopRefusal(`The run ${live.run} of ${live.epic} is not paused (${said}): close it for the owner only once it pauses with nothing left but their story`)
+          }
+          // bmad-loop pauses at ticket-tree, on the first ticket in its way, once only tickets the run did not start are left: only then is the
+          // owner's story all that holds the run.
+          if (status.paused_stage !== 'ticket-tree' || status.paused_story_key !== ownerStory) {
+            const show = (value: unknown) => typeof value === 'string' && value !== '' ? value : '-'
+            throw new LoopRefusal(`The run ${live.run} of ${live.epic} is not paused with only story ${ownerStory} left (paused at ${show(status.paused_stage)}, story ${show(status.paused_story_key)}): nothing was closed`)
+          }
+          const stop = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('stop', { run: live.run })))
+          if (!stop.ok) throw new LoopRefusal(`bmad-loop stop failed, so nothing was closed: ${LoopRunner.firstLine(stop.error)}`)
+        } else if (!kinds.has('finished')) {
           if (kinds.has('stopped')) ended = 'stopped'
           else if (kinds.has('crashed')) ended = 'crashed'
           else {
@@ -456,7 +506,10 @@ export class LoopRunner {
         }
       }
       this.live = undefined
-      const done: FinishedRun = { epic: live.epic, run: live.run ?? '(none)', closed, problems, batchDone: false, batchStopped: this.batch === undefined }
+      const done: FinishedRun = {
+        epic: live.epic, run: live.run ?? '(none)', closed, problems, batchDone: false, batchStopped: this.batch === undefined,
+        ...(ownerStory === undefined ? {} : { ownerStory }),
+      }
       if (ended !== undefined) return { ...done, ended }
       this.finished.add(live.epic)
       if (this.batch === undefined) return done
@@ -684,14 +737,17 @@ export class LoopRunner {
   carryOut(decisionId: unknown, task: unknown): Promise<OpenHelper> {
     return this.serial(async () => {
       const live = this.openRun()
-      const line = typeof decisionId === 'string' ? this.decisionLines.get(decisionId) : undefined
-      if (line === undefined || line.run !== live.run) {
-        throw new LoopRefusal('No decision with that id was recorded for the open run in this session: record it with decide_blocker, then carry it out under its id')
+      const line = this.lineOf(decisionId, live)
+      if (line === undefined) {
+        throw new LoopRefusal('No decision with that id was recorded for the open run: record it with decide_blocker, then carry it out under its id')
       }
+      if (isOwnerWait(line)) throw new LoopRefusal(LoopRunner.WAITS)
       const words = LoopRunner.taskOf(task)
       const epicFolder = LoopRunner.epicFolder(live.project, live.epic)
       const marker = line.story === null ? undefined : LoopRunner.resolutionFile(live.project, live.run, line.story)
-      return this.openHelper('carry-out', name => LoopRunner.carryOutText(name, { line, task: words, epicFolder, marker }))
+      const wait = this.waitOf(line, live)
+      const ownersStory = line.story !== null && wait !== undefined && LoopRunner.whyOf(wait) === 'hitl'
+      return this.openHelper('carry-out', name => LoopRunner.carryOutText(name, { line, task: words, epicFolder, marker, ownersStory }))
     })
   }
 
@@ -793,14 +849,7 @@ export class LoopRunner {
       const options = given.options
       // With a meeting and no options given, the options it listed are the ones weighed.
       const own = meeting !== undefined && (options === undefined || options === null) ? meeting.options : options
-      if (!Array.isArray(own) || own.length === 0 || own.length > LoopRunner.MAX_OPTIONS) {
-        throw new LoopRefusal(`A decision needs options: the ways forward you weighed, 1 to ${LoopRunner.MAX_OPTIONS}`)
-      }
-      const weighed = own.map((option, index) => {
-        if (typeof option !== 'string' || option.trim() === '') throw new LoopRefusal(`Option ${index + 1} is empty`)
-        if (option.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`Option ${index + 1} is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
-        return option.trim()
-      })
+      const weighed = LoopRunner.optionsOf(own)
       const story = await this.storyOf(given.story)
       let reason = text('reason')
       if (meeting !== undefined) reason += LoopRunner.againstTeam(meeting, given.option, given.against_team)
@@ -811,14 +860,124 @@ export class LoopRunner {
         team: (meeting?.team ?? []).map(({ role, option, view }) => ({ role, view: LoopRunner.clip(`Leans to option ${option}: ${view}`, LoopRunner.DECISION_CHARS) })),
         choice: text('choice'), reason, by: 'super_agent', contradicts, critical: false,
       }
-      try { await this.job.loopDecided(line) } catch (error) {
-        const said = error instanceof RecordsRefusal ? error.message : 'the line could not be appended'
-        throw new LoopRefusal(`The decision was not recorded, so nothing may act on it: ${said}`)
-      }
-      this.decided.set(line.decision_id, live.run)
-      this.decisionLines.set(line.decision_id, line)
-      return line
+      return this.record(line, live)
     })
+  }
+
+  /**
+   * Writes down a question of the open run that is the owner's, not the super agent's: one loop decision line `by` the owner, whose choice is the
+   * question behind `LOOP_WAIT_PREFIX` and whose reason starts with why it is theirs (`OWNER_WHY`); `critical` only for a question judged critical.
+   * `fields` are `why`, `question`, `blocker`, `background`, and optionally `options`, `story`, `reason` (more words on why) and, for a critical
+   * question the team met on, `meeting`, whose four views go into `team`. Nothing is cleared: only this story waits, and bmad-loop goes on with what
+   * it allows. Refused, with nothing written, like `decide`.
+   */
+  waitForOwner(fields: unknown): Promise<LoopDecision> {
+    return this.serial(async () => {
+      const live = this.openRun()
+      const given = LoopRunner.fieldsOf(fields)
+      const why = given.why
+      if (typeof why !== 'string' || !Object.hasOwn(LoopRunner.OWNER_WHY, why)) {
+        throw new LoopRefusal(`A wait for the owner needs why: one of ${Object.keys(LoopRunner.OWNER_WHY).join(', ')}`)
+      }
+      const text = (name: string): string => LoopRunner.filled(given, name, `A wait for the owner needs ${name}, in plain words`, LoopRunner.DECISION_CHARS, `The wait's ${name}`)
+      const question = text('question')
+      const meeting = given.meeting === undefined || given.meeting === null ? undefined : this.meetingFor(live, given.meeting)
+      const options = given.options === undefined || given.options === null ? meeting?.options ?? [LoopRunner.OWNER_OPTION] : given.options
+      const weighed = LoopRunner.optionsOf(options)
+      const story = await this.storyOf(given.story)
+      const more = typeof given.reason === 'string' && given.reason.trim() !== '' ? ` ${given.reason.trim()}` : ''
+      const line: LoopDecision = {
+        ts: new Date(this.now()).toISOString(), project: live.project, decision_id: `loop-${this.newId()}`, run: live.run, epic: live.epic, story,
+        blocker: text('blocker'), background: text('background'), options: weighed,
+        team: (meeting?.team ?? []).map(({ role, option, view }) => ({ role, view: LoopRunner.clip(`Leans to option ${option}: ${view}`, LoopRunner.DECISION_CHARS) })),
+        choice: LoopRunner.clip(`${LOOP_WAIT_PREFIX}${question}`, LoopRunner.DECISION_CHARS),
+        reason: LoopRunner.clip(`${LoopRunner.OWNER_WHY[why as OwnerWhy]}${more}`, LoopRunner.DECISION_CHARS),
+        by: 'owner', contradicts: [], critical: why === 'critical',
+      }
+      return this.record(line, live)
+    })
+  }
+
+  /**
+   * Records the owner's answer, given in the dsh session, to the wait `waitId` of the open run: a line of its own, `by` the owner, with the wait's
+   * run, epic, story, blocker, background, options, team and `critical`; its choice is the answer and its reason names the wait. The answer is then
+   * a decision like any other: `carryOut` and `clear` act under its id. Refused, with nothing written, for an id that is no wait of the open run
+   * or an empty answer.
+   */
+  answerOwner(waitId: unknown, answer: unknown): Promise<LoopDecision> {
+    return this.serial(async () => {
+      const live = this.openRun()
+      const wait = this.lineOf(waitId, live)
+      if (wait === undefined || !isOwnerWait(wait)) {
+        throw new LoopRefusal('No wait for the owner with that id was recorded for the open run: record the question first with wait_for_owner, then the answer under its id')
+      }
+      const words = LoopRunner.filled({ answer }, 'answer', 'The owner\'s answer is needed, in their words', LoopRunner.DECISION_CHARS, 'The owner\'s answer')
+      const line: LoopDecision = {
+        ...wait, ts: new Date(this.now()).toISOString(), decision_id: `loop-${this.newId()}`, choice: words,
+        reason: LoopRunner.clip(`The owner answered in the session (wait ${wait.decision_id}): ${words}`, LoopRunner.DECISION_CHARS),
+      }
+      return this.record(line, live)
+    })
+  }
+
+  /** Writes `line` through the job (its line in `loop-decisions.jsonl`, then the `loop_decision` job log line) and keeps it for `clear` and `carryOut`. */
+  private async record(line: LoopDecision, live: StartedRun & { run: string }): Promise<LoopDecision> {
+    try { await this.job.loopDecided(line) } catch (error) {
+      const said = error instanceof RecordsRefusal ? error.message : 'the line could not be appended'
+      throw new LoopRefusal(`The decision was not recorded, so nothing may act on it: ${said}`)
+    }
+    this.decided.set(line.decision_id, live.run)
+    this.decisionLines.set(line.decision_id, line)
+    return line
+  }
+
+  /** The options as given: 1 to `MAX_OPTIONS` filled texts, trimmed. */
+  private static optionsOf(options: unknown): string[] {
+    if (!Array.isArray(options) || options.length === 0 || options.length > LoopRunner.MAX_OPTIONS) {
+      throw new LoopRefusal(`A decision needs options: the ways forward you weighed, 1 to ${LoopRunner.MAX_OPTIONS}`)
+    }
+    return options.map((option, index) => {
+      if (typeof option !== 'string' || option.trim() === '') throw new LoopRefusal(`Option ${index + 1} is empty`)
+      if (option.length > LoopRunner.DECISION_CHARS) throw new LoopRefusal(`Option ${index + 1} is longer than ${LoopRunner.DECISION_CHARS} characters: say it shorter`)
+      return option.trim()
+    })
+  }
+
+  /**
+   * The line of decision `id`, when it was recorded for the open run (`decided`, which `restore` refills after a restart): the one kept in this session
+   * of DSH, or else the last line with that id in the project's `.factory/loop-decisions.jsonl`, read only. `undefined` when there is none.
+   */
+  private lineOf(id: unknown, live: StartedRun & { run: string }): LoopDecision | undefined {
+    if (typeof id !== 'string' || this.decided.get(id) !== live.run) return undefined
+    const kept = this.decisionLines.get(id)
+    if (kept !== undefined) return kept
+    const file = join(live.project, '.factory', 'loop-decisions.jsonl')
+    let found: LoopDecision | undefined
+    try {
+      const stat = lstatSync(file)
+      if (!stat.isFile() || stat.size > LoopRunner.DECISIONS_BYTES) return undefined
+      for (const text of readFileSync(file, 'utf8').split('\n')) {
+        if (!text.includes(id)) continue
+        const line = LoopRunner.json(text) as LoopDecision | undefined
+        if (line?.decision_id === id && line.run === live.run && typeof line.choice === 'string' && typeof line.reason === 'string') found = line
+      }
+    } catch { return undefined }
+    if (found !== undefined) this.decisionLines.set(id, found)
+    return found
+  }
+
+  /** Why the wait `line` went to the owner, read from the first sentence of its reason; `undefined` for a line that is no wait. */
+  static whyOf(line: Pick<LoopDecision, 'by' | 'choice' | 'reason'>): OwnerWhy | undefined {
+    if (!isOwnerWait(line)) return undefined
+    return (Object.keys(LoopRunner.OWNER_WHY) as OwnerWhy[]).find(why => line.reason.startsWith(LoopRunner.OWNER_WHY[why]))
+  }
+
+  /** The wait the owner's answer `line` answers, found by the id its reason names; `undefined` for a line that is no owner's answer. */
+  private waitOf(line: LoopDecision, live: StartedRun & { run: string }): LoopDecision | undefined {
+    if (line.by !== 'owner' || isOwnerWait(line)) return undefined
+    const id = /^The owner answered in the session \(wait (\S+)\): /.exec(line.reason)?.[1]
+    const wait = this.lineOf(id, live)
+    return wait !== undefined && isOwnerWait(wait) ? wait : undefined
   }
 
   /**
@@ -833,6 +992,8 @@ export class LoopRunner {
       if (typeof decisionId !== 'string' || this.decided.get(decisionId) !== live.run) {
         throw new LoopRefusal('No decision with that id was recorded for the open run: record it first with decide_blocker, then clear under its id')
       }
+      const decided = this.lineOf(decisionId, live)
+      if (decided !== undefined && isOwnerWait(decided)) throw new LoopRefusal(LoopRunner.WAITS)
       if (typeof row !== 'string' || !LoopRunner.CLEARING.includes(row)) throw new LoopRefusal(`clear_blocker runs only ${LoopRunner.CLEARING.join(', ')}`)
       const needsStory = LoopRunner.STORY_ROWS.includes(row)
       if (needsStory && (typeof story !== 'string' || story === '')) throw new LoopRefusal(`${row} needs the story it is for`)
@@ -849,7 +1010,6 @@ export class LoopRunner {
           throw new LoopRefusal(`No resolution.json for story ${command.values.story} in the run's resolve folder (${marker}): carry the decision out first with carry_out_decision, then re-arm`)
         }
         // bmad-loop leaves the marker in place after a re-arm, so a story that pauses again still has its last one: it must be newer than this decision.
-        const decided = this.decisionLines.get(decisionId)
         if (decided !== undefined && lstatSync(marker).mtimeMs < Date.parse(decided.ts)) {
           throw new LoopRefusal(`The resolution.json for story ${command.values.story} is older than decision ${decisionId}: an earlier pause left it. Carry this decision out first with carry_out_decision, then re-arm`)
         }
@@ -1358,22 +1518,28 @@ export class LoopRunner {
   }
 
   /** The task file of a carry-out helper: the recorded decision, the super agent's words, and the fixed rules of carrying it out. */
-  private static carryOutText(name: HelperName, given: { line: LoopDecision; task: string; epicFolder: string; marker: string | undefined }): string {
+  private static carryOutText(name: HelperName, given: { line: LoopDecision; task: string; epicFolder: string; marker: string | undefined; ownersStory?: boolean }): string {
     const { line } = given
-    const gist = `(super agent, run ${line.run}, decision ${line.decision_id}) <the choice and its reason, in one line>`
+    const owner = line.by === 'owner'
+    const gist = `(${owner ? 'owner' : 'super agent'}, run ${line.run}, decision ${line.decision_id}) <the choice and its reason, in one line>`
     const rules = [
+      ...(given.ownersStory === true ? [
+        `Mark story ${line.story} the owner's: \`uv run --no-cache _bmad/method/scripts/tickets.py mark ${name.epic} ${line.story} in-progress --assignee owner\`, then commit the plan file it names, and nothing else, with a message that says the story is left to the owner. bmad-loop then skips the story and builds what does not wait on it. Build nothing of the story yourself.`,
+      ] : []),
       `If the decision changes the story's spec, edit it where the re-drive will read it, by the rules of the \`bmad-loop-resolve\` skill (its SKILL.md: \`spec_reaches_the_redrive\`, \`redrive_base_ref\`, the special cases). The decision above is the answer that skill waits for from a person: do not ask anyone, and do not decide again. The run's state is in .bmad-loop/runs/${line.run}/.`,
       ...(given.marker === undefined ? [] : [
         `If the story is re-armed after this decision (an escalated story: a spec gap or contradiction, a blocked plan, attempts used up), write bmad-loop's resolution marker ${given.marker} (make its folder if missing; replace a marker already there, which an earlier pause left) in the shape that skill gives: \`story_key\` "${line.story}", \`decision\` the choice in one or two sentences, and \`spec_file\` when you edited one. For any other pause (a checkpoint, a ticket, a story gate) write no marker.`,
       ]),
       `Append the gist to the epic's memlog: \`uv run _bmad/scripts/memlog.py append --workspace ${given.epicFolder} --type decision --text "${gist}"\`.`,
-      'Change no planning document: no PRD, architecture, brief, UX, initiative, epic or ticket file. Run no `bmad-loop` command other than one the task above names (such as `bmad-loop sweep --only <DW-id>` or `bmad-loop decisions`), and never `resolve`, `resume`, `run` or `stop`: the super agent re-arms or resumes the run afterwards. Commit only where the skill\'s rules for the spec edit say so.',
+      'Change no planning document: no PRD, architecture, brief, UX, initiative, epic or ticket file. Run no `bmad-loop` command other than one the task above names (such as `bmad-loop sweep --only <DW-id>` or `bmad-loop decisions`), and never `resolve`, `resume`, `run` or `stop`: the super agent re-arms or resumes the run afterwards. Commit only where the skill\'s rules for the spec edit, or the marking rule above when there is one, say so.',
       `Write what you did, file by file, to helper-${name.number}-result.md in this folder, then stop. Start no other session.`,
     ]
     return [
       `${LoopRunner.CARRY_OUT_TITLE} ${line.decision_id} (helper ${name.number}) for ${name.epic}, bmad-loop run ${name.run}`,
       '',
-      'The super agent decided a judgement call that paused this run, after hearing the decision team. Carry its decision out.',
+      owner
+        ? 'A question that paused this run was the owner\'s, and the owner answered it in the super agent\'s session. Carry their answer out.'
+        : 'The super agent decided a judgement call that paused this run, after hearing the decision team. Carry its decision out.',
       '',
       `## The decision (line ${line.decision_id} of .factory/loop-decisions.jsonl)`,
       '',
@@ -1489,6 +1655,8 @@ export class LoopTools {
   static readonly CLEAR = 'clear_blocker'
   static readonly CALL_TEAM = 'call_team'
   static readonly CARRY_OUT = 'carry_out_decision'
+  static readonly WAIT = 'wait_for_owner'
+  static readonly ANSWER = 'answer_owner'
   static readonly AGREE_DESCRIPTION = 'Record the batch of epics the owner agreed, in the agreed order. Call it only after the owner said yes to that'
     + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page. An epic'
     + ' with no stories is refused: tell the owner it needs planning first, and agree the batch without it only if they say so.'
@@ -1500,7 +1668,9 @@ export class LoopTools {
   static readonly FINISH_DESCRIPTION = 'Close the run this job started once bmad-loop reports it finished: it runs `bmad-loop cleanup`, closes the'
     + ' run\'s Orca tabs and starts the next epic of the batch with the same checks as start_loop. A run that has not finished is left alone.'
     + ' The factory watches the run and does this by itself when the run finishes; call it for a run that stopped or crashed, once you have'
-    + ' looked at it.'
+    + ' looked at it. When a story marked hitl was left to the owner (its carry-out marked it theirs) and the run then pauses because only that'
+    + ' story is left, give owner_answer, the id answer_owner gave: the factory stops the run with `bmad-loop stop`, closes it as done and starts'
+    + ' the next epic.'
   static readonly STOP_DESCRIPTION = 'End the agreed batch when the owner says stop: no further epic of it starts. A run that is live goes on; tell'
     + ' the owner it is still running.'
   static readonly HELPER_DESCRIPTION = 'Start a helper for hands-on work you cannot do yourself, such as fixing a file a blocker names or running'
@@ -1537,6 +1707,47 @@ export class LoopTools {
     + ' prompts on, gets the decision as recorded and your task, edits the story\'s spec where bmad-loop\'s re-drive reads it, writes bmad-loop\'s'
     + ' resolution.json for the story, and appends the gist to the epic\'s memlog. It changes no planning document. Say in the task exactly what'
     + ' must change and where. Its result comes to you as a message; then re-arm the story with clear_blocker row resolve-resume. One helper at a time.'
+  static readonly WAIT_DESCRIPTION = 'Write down a question of the open run that is the owner\'s, not yours: why hitl (a story marked for a person),'
+    + ' never-decide (an action on the never-decide list: writing or sending secrets and credentials, cloud sign-ins, agent permission settings), or'
+    + ' critical (a judgement call you judge critical by your decision guideline, after the team met: give meeting). Give the question in plain words'
+    + ' the owner can answer without this session, the blocker, the background and the story. It is written to loop-decisions.jsonl by the owner,'
+    + ' shows on the review page, and clears nothing: the run goes on as far as bmad-loop lets it (past a hitl story it picks nothing until the'
+    + ' story is marked the owner\'s after their answer). Then tell the owner the'
+    + ' question in this session at once; when they answer here, record it with answer_owner. Nothing acts under the wait\'s own id.'
+  static readonly ANSWER_DESCRIPTION = 'Record the owner\'s answer, given in this session, to a question wait_for_owner wrote down: their words, as they'
+    + ' said them. It is written to loop-decisions.jsonl as the owner\'s decision, and the story goes on: carry it out with carry_out_decision under'
+    + ' the answer\'s id (for a hitl story the helper marks the story the owner\'s), then clear_blocker under it (resume for a hitl story,'
+    + ' resolve-resume or resolve-abandon for an escalated one, confirm once an owed action is done). What the owner did in a run\'s own tab is'
+    + ' theirs: leave it, and record no answer for it.'
+  static readonly WAIT_PARAMETERS = {
+    type: 'object',
+    properties: {
+      why: { type: 'string', enum: ['hitl', 'never-decide', 'critical'], description: 'Why the question is the owner\'s.' },
+      question: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The question for the owner, in plain words.' },
+      blocker: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'What paused the run, in one line.' },
+      background: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'What the question rests on: the pause, the ATTENTION text, what they point at.' },
+      options: { type: 'array', items: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS }, maxItems: LoopRunner.MAX_OPTIONS, description: 'The ways forward the owner can take; left out, the meeting\'s options, or none named.' },
+      story: { type: 'string', description: 'The story that waits; leave it out for a question of the whole run.' },
+      reason: { type: 'string', maxLength: LoopRunner.DECISION_CHARS, description: 'More words on why it is the owner\'s, when why alone does not say it.' },
+      meeting: { type: 'integer', minimum: 1, description: 'For a critical question the team met on: the helper number call_team gave.' },
+    },
+    required: ['why', 'question', 'blocker', 'background'],
+    additionalProperties: false,
+  } as const
+  static readonly ANSWER_PARAMETERS = {
+    type: 'object',
+    properties: {
+      wait_id: { type: 'string', description: 'The id wait_for_owner gave the question.' },
+      answer: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The owner\'s answer, in their words.' },
+    },
+    required: ['wait_id', 'answer'],
+    additionalProperties: false,
+  } as const
+  static readonly FINISH_PARAMETERS = {
+    type: 'object',
+    properties: { owner_answer: { type: 'string', description: 'Only to close a run that only a story left to the owner still holds: the id answer_owner gave.' } },
+    additionalProperties: false,
+  } as const
   static readonly CALL_TEAM_PARAMETERS = {
     type: 'object',
     properties: {
@@ -1629,7 +1840,7 @@ export class LoopTools {
     ctx.on('agent/created', async ({ agent }) => { this.attach(agent as unknown as ToolAgent); return undefined })
   }
 
-  /** Registers the ten tools on `agent`, unless it is a judge or has no session. */
+  /** Registers the twelve tools on `agent`, unless it is a judge or has no session. */
   attach(agent: ToolAgent): void {
     const sessionId = (agent.session as { id?: unknown } | undefined)?.id
     if (typeof sessionId !== 'string' || this.isJudge(sessionId)) return
@@ -1638,7 +1849,7 @@ export class LoopTools {
     const tools: [string, string, unknown, (args: unknown) => Promise<string>][] = [
       [LoopTools.AGREE, LoopTools.AGREE_DESCRIPTION, LoopTools.AGREE_PARAMETERS, args => this.agree(sessionId, args)],
       [LoopTools.START, LoopTools.START_DESCRIPTION, LoopTools.START_PARAMETERS, args => this.start(sessionId, args)],
-      [LoopTools.FINISH, LoopTools.FINISH_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.finish(sessionId)],
+      [LoopTools.FINISH, LoopTools.FINISH_DESCRIPTION, LoopTools.FINISH_PARAMETERS, args => this.finish(sessionId, args)],
       [LoopTools.STOP, LoopTools.STOP_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.stop(sessionId)],
       [LoopTools.HELPER, LoopTools.HELPER_DESCRIPTION, LoopTools.HELPER_PARAMETERS, args => this.helper(sessionId, args)],
       [LoopTools.READ, LoopTools.READ_DESCRIPTION, LoopTools.READ_PARAMETERS, args => this.read(sessionId, args)],
@@ -1646,6 +1857,8 @@ export class LoopTools {
       [LoopTools.CLEAR, LoopTools.CLEAR_DESCRIPTION, LoopTools.CLEAR_PARAMETERS, args => this.clear(sessionId, args)],
       [LoopTools.CALL_TEAM, LoopTools.CALL_TEAM_DESCRIPTION, LoopTools.CALL_TEAM_PARAMETERS, args => this.callTeam(sessionId, args)],
       [LoopTools.CARRY_OUT, LoopTools.CARRY_OUT_DESCRIPTION, LoopTools.CARRY_OUT_PARAMETERS, args => this.carryOut(sessionId, args)],
+      [LoopTools.WAIT, LoopTools.WAIT_DESCRIPTION, LoopTools.WAIT_PARAMETERS, args => this.waitForOwner(sessionId, args)],
+      [LoopTools.ANSWER, LoopTools.ANSWER_DESCRIPTION, LoopTools.ANSWER_PARAMETERS, args => this.answerOwner(sessionId, args)],
     ]
     for (const [name, description, parameters, answer] of tools) {
       agent.ctx.tools.register({ name, description, parameters, output, execute: async (args: unknown) => ({ text: await answer(args) }) })
@@ -1663,9 +1876,9 @@ export class LoopTools {
     return LoopTools.answer(async () => LoopTools.started(await this.runner.start(LoopTools.field(args, 'epic'))))
   }
   /** What `finish_loop` answers the session `sessionId`. It never throws. */
-  async finish(sessionId: string): Promise<string> {
+  async finish(sessionId: string, args?: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
-    return LoopTools.answer(async () => LoopTools.finished(await this.runner.finish()))
+    return LoopTools.answer(async () => LoopTools.finished(await this.runner.finish(LoopTools.field(args, 'owner_answer'))))
   }
   /** What `stop_batch` answers the session `sessionId`. It never throws. */
   async stop(sessionId: string): Promise<string> {
@@ -1703,6 +1916,29 @@ export class LoopTools {
     })
   }
 
+  /** What `wait_for_owner` answers the session `sessionId`. It never throws. */
+  async waitForOwner(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const line = await this.runner.waitForOwner(args)
+      const what = line.story === null ? 'The question' : `Story ${line.story}`
+      const goesOn = LoopRunner.whyOf(line) === 'hitl'
+        ? 'bmad-loop picks no further story of this epic until the story is marked theirs after their answer'
+        : 'the run goes on as far as bmad-loop lets it'
+      return `Recorded as ${line.decision_id}: ${what} waits for the owner; nothing was cleared, and ${goesOn}.`
+        + ` Tell the owner now, in this session, in plain words: ${line.choice.slice(LOOP_WAIT_PREFIX.length)}`
+        + ` When they answer here, record it with answer_owner, wait_id ${line.decision_id}.`
+    })
+  }
+  /** What `answer_owner` answers the session `sessionId`. It never throws. */
+  async answerOwner(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const line = await this.runner.answerOwner(LoopTools.field(args, 'wait_id'), LoopTools.field(args, 'answer'))
+      return `The owner's answer is recorded as ${line.decision_id}${line.story === null ? '' : ` for story ${line.story}`}.`
+        + ` Carry it out with carry_out_decision under this id, then clear_blocker under it.`
+    })
+  }
   /** What `read_run` answers the session `sessionId`. It never throws. */
 
   async read(sessionId: string, args: unknown): Promise<string> {
@@ -1736,6 +1972,7 @@ export class LoopTools {
     const cleanup = done.ended === 'never-listed' ? '' : 'bmad-loop cleanup ran and '
     const lines = [`The run ${done.run} of ${done.epic} ${how}: ${cleanup}Orca tab(s) ${done.closed.join(', ') || '(none)'} closed.`]
     for (const problem of done.problems) lines.push(`Problem: ${problem}`)
+    if (done.ownerStory !== undefined) lines.push(`Story ${done.ownerStory} is left to the owner: the run was stopped at their answer and closed as done.`)
     if (done.ended !== undefined) lines.push(LoopTools.ENDED[done.ended])
     else if (done.next !== undefined) lines.push(`Next epic: ${LoopTools.started(done.next)}`)
     else if (done.nextRefused !== undefined) lines.push(`The next epic did not start. Refused: ${done.nextRefused}`)

@@ -24,7 +24,7 @@ import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { basename, isAbsolute, resolve } from 'node:path'
 import {
-  FactoryRecordsModule, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineVersion, type JobLogLine, type LoopDecision, type ProjectJobs, type RecordedJob, type RecordsSource, type ReviewLine, type StepAsked, type StepDetail,
+  FactoryRecordsModule, RecordsRefusal, ReviewWriter, isOwnerWait, type AutomaticAnswer, type GuidelineRead, type GuidelineVersion, type JobLogLine, type LoopDecision, type ProjectJobs, type RecordedJob, type RecordsSource, type ReviewLine, type StepAsked, type StepDetail,
   type StepOutcome, type StepWhy, type TimelineStep, type TrendReport,
 } from './records.ts'
 import { TextDiff, type DiffLine } from './diff.ts'
@@ -1194,7 +1194,7 @@ ${part(ReviewPage.PARTS.looked_at, read === null ? undefined : read.length === 0
   private static loopHtml(loop: LoopDecision, part: (label: string, value: string | undefined) => string): string {
     const marks = [
       loop.contradicts.length === 0 ? '' : `<p class="mark" data-mark="contradicts">${ReviewPage.escape(ReviewPage.contradicts(loop.contradicts))}</p>`,
-      loop.by === 'owner' ? `<p class="mark" data-mark="owner">${ReviewPage.WAITS_ON_OWNER}</p>` : '',
+      isOwnerWait(loop) ? `<p class="mark" data-mark="owner">${ReviewPage.WAITS_ON_OWNER}</p>` : '',
     ].join('')
     const where = `<p class="meta">Run ${ReviewPage.escape(loop.run)} · ${ReviewPage.escape(loop.epic)}${loop.story === null ? '' : ` · story ${ReviewPage.escape(loop.story)}`}</p>`
     const list = (items: readonly string[]) => `<ul>${items.map(item => `<li>${item}</li>`).join('')}</ul>`

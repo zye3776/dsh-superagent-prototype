@@ -1,7 +1,7 @@
 /**
  * What the super agent is told to do about each kind of pause (story 8.7): the mechanical kinds of loop-operator's blocker table get their clearing
- * steps; the judgement kinds (story 8.8) get the team route and the row that clears them; a ticket marked for a person, and a kind the guide does not
- * know, say they are not cleared alone. With ZEES_FACTORY_DIR set, the pauses also come from the factory's real `lib/dist/loopWatch.js`.
+ * steps; the judgement kinds (story 8.8) get the team route and the row that clears them; what is the owner's (story 8.9: a ticket marked for a
+ * person, an owed action on the never-decide list, a question judged critical) goes to wait_for_owner; a kind the guide does not know is not cleared alone. With ZEES_FACTORY_DIR set, the pauses also come from the factory's real `lib/dist/loopWatch.js`.
  */
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -40,11 +40,29 @@ describe('the blocker guide', () => {
     expect(LoopBlockerGuide.acts(text)).toBe(true)
   })
 
-  it('keeps a ticket marked for a person with the owner, not with the team', () => {
+  it('keeps a ticket marked for a person with the owner, not with the team: a wait, their answer, the marking, and the close (story 8.9)', () => {
     expect(guide.forPause(paused('ticket-hitl'))).toBe(LoopBlockerGuide.HITL)
     expect(LoopBlockerGuide.HITL).not.toContain('call_team')
-    expect(LoopBlockerGuide.acts(LoopBlockerGuide.HITL)).toBe(false)
+    expect(LoopBlockerGuide.HITL).not.toContain('decide_blocker')
+    for (const part of ['wait_for_owner with why hitl', LoopBlockerGuide.OWNER, 'marks the story theirs', 'clear_blocker row resume', 'finish_loop with owner_answer']) {
+      expect(LoopBlockerGuide.HITL).toContain(part)
+    }
+    for (const part of ['in this session at once', 'answer_owner', 'carry_out_decision and clear_blocker under the answer', 'a run\'s own tab is theirs: leave it']) {
+      expect(LoopBlockerGuide.OWNER).toContain(part)
+    }
+    expect(LoopBlockerGuide.HITL).toContain('bmad-loop picks no further story until then.')
+    expect(LoopBlockerGuide.acts(LoopBlockerGuide.HITL)).toBe(true)
+    // The pause the hitl route ends in is told with the close, not only the team route (review 8-9-review-1 c1-1).
+    const tree = guide.forPause({ kind: 'paused', story: '1.3', text: 'paused stage=ticket-tree story=1.3 reason=only tickets this run did not start stand in the way: 1.3 (in-progress)' })!
+    expect(tree).toContain('only tickets this run did not start stand in its way, when those are stories left to the owner at their answer, is no judgement call: call no team, and finish_loop with owner_answer')
     expect(LoopBlockerGuide.acts(LoopBlockerGuide.NOT_MECHANICAL)).toBe(false)
+  })
+
+  it('sends a judgement call the super agent judges critical to the owner instead of deciding it (story 8.9)', () => {
+    expect(LoopBlockerGuide.TEAM).toContain('If by your decision guideline the question is critical, decide nothing: wait_for_owner with why critical and meeting set')
+    expect(LoopBlockerGuide.TEAM).toContain('only this story waits')
+    expect(LoopBlockerGuide.TEAM).toContain(LoopBlockerGuide.OWNER)
+    expect(LoopBlockerGuide.ORDER).toContain('A question that is the owner\'s goes to wait_for_owner instead of decide_blocker')
   })
 
   it('sends a spec gap through the team, the guideline, contradicts, the carry-out and resolve-resume', () => {
@@ -75,7 +93,8 @@ describe('the blocker guide', () => {
   })
 
   it('keeps the owner\'s categories with the owner and the accept-baseline check in its instructions', () => {
-    expect(LoopBlockerGuide.AWAITING).toContain('secret or credential, a cloud sign-in or an agent permission setting, it is the owner\'s')
+    expect(LoopBlockerGuide.AWAITING).toContain('secret or credential, a cloud sign-in or an agent permission setting, it is on the never-decide list and the owner\'s')
+    expect(LoopBlockerGuide.AWAITING).toContain('wait_for_owner with why never-decide and the story, and do none of it yourself. ' + LoopBlockerGuide.OWNER)
     expect(LoopBlockerGuide.CRASH).toContain('resume-accept-baseline only after a helper has read `git log <baseline>..HEAD`')
     expect(LoopBlockerGuide.ESCALATION).toContain('attempts.script.ts cleanup --run')
     // A crash can leave a stopped worker's attempts behind; an epic boundary is closed only after its retrospective is checked (blockers.md).

@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LoopRefusal, LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
-import { RecordsRefusal } from '../src/factory/records.ts'
+import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait } from '../src/factory/records.ts'
 import type { OrcaRun, OrcaRunner, RunOptions } from '../src/factory/talk.ts'
 
 const COMMANDS = `const ROWS = {
@@ -25,7 +25,7 @@ const COMMANDS = `const ROWS = {
   resume: ['bmad-loop', 'resume', '<run>'], 'resume-accept-baseline': ['bmad-loop', 'resume', '<run>', '--accept-baseline'],
   'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'],
   'resolve-resume': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--no-interactive', '--resume'],
-  'resolve-abandon': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--abandon'],
+  'resolve-abandon': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--abandon'], stop: ['bmad-loop', 'stop', '<run>'],
 }
 const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
@@ -169,6 +169,12 @@ class World implements OrcaRunner {
         // bmad-loop's status says in-progress for a run its list shows running or interrupted (a dead engine).
         const word = run === undefined ? 'unknown' : ['running', 'interrupted'].includes(run.status) ? 'in-progress' : run.status
         return json({ run_id: status[1], status: word, finished: run?.status === 'finished', stopped: run?.status === 'stopped', crashed: run?.status === 'crashed', ...this.paused.get(status[1]!) })
+      }
+      const stop = /^stop (\S+)$/.exec(rest)
+      if (stop !== null) {
+        this.paused.delete(stop[1]!)
+        this.finish(stop[1]!, 'stopped')
+        return { ok: true, stdout: `run ${stop[1]} stopped` }
       }
       const diagnose = /^diagnose (\S+) --json$/.exec(rest)
       if (diagnose !== null) return json({ run_id: diagnose[1], cause: 'the engine died on a full disk' })
@@ -855,10 +861,10 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(await tools.clear('main-1', { decision_id: 'nope', row: 'resume' })).toMatch(/^Refused: No decision with that id/)
     })
 
-    it('registers ten tools, the three of story 8.7 and the two of story 8.8 among them', () => {
+    it('registers twelve tools, the three of story 8.7, the two of story 8.8 and the two of story 8.9 among them', () => {
       const names: string[] = []
       new LoopTools(runner, () => true, () => false).attach({ id: 'a', session: { id: 'main-1' }, ctx: { tools: { register: (tool: { name: string }) => { names.push(tool.name) } } } } as never)
-      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision'])
+      expect(names).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision', 'wait_for_owner', 'answer_owner'])
     })
 
     describe('a judgement call (story 8.8)', () => {
@@ -1065,7 +1071,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
 
       it('refuses to carry out an unknown decision, an empty task, or while a helper is at work, writing nothing', async () => {
         await met(result([1, 1, 1, 1]))
-        await expect(runner.carryOut('loop-made-up', 'do it')).rejects.toThrow('No decision with that id was recorded for the open run in this session')
+        await expect(runner.carryOut('loop-made-up', 'do it')).rejects.toThrow('No decision with that id was recorded for the open run')
         const line = await runner.decide({ ...TEAM_DECISION, meeting: 1, option: 1 })
         await expect(runner.carryOut(line.decision_id, ' ')).rejects.toThrow('A helper needs a task')
         await runner.startHelper('something else')
@@ -1149,6 +1155,215 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         expect(await tools.carryOut('main-1', { decision_id: 'loop-id-1', task: 'Edit the spec.' })).toMatch(/^Helper 2 carries the decision out in Orca tab term_tab-4\. .*then re-arm with clear_blocker\.$/)
         expect(await tools.carryOut('main-1', { decision_id: 'nope', task: 'Edit the spec.' })).toMatch(/^Refused: No decision with that id/)
       })
+
+      describe('what still comes to the owner (story 8.9)', () => {
+        const HITL = { why: 'hitl', question: 'Story 1.3 is marked for a person: will you build it yourself?', blocker: 'paused at ticket-hitl: story 1.3', background: 'paused_reason: 1.3 is a hitl ticket; stories 1.1 and 1.2 are done.', story: '1.3' }
+        /** Epic-one's run paused at ticket-hitl on story 1.3, after 1.1 and 1.2 were built; its run id. */
+        const atHitl = async () => {
+          mkdirSync(epicFolder(), { recursive: true })
+          return paused('ticket-hitl', '1.3', [{ story_key: '1.1', phase: 'done' }, { story_key: '1.2', phase: 'done' }])
+        }
+
+        it('writes a hitl wait as a line by the owner with the question, clears nothing, and keeps the run paused', async () => {
+          const run = await atHitl()
+          const calls = world.calls.length
+          const wait = await runner.waitForOwner(HITL)
+          expect(wait).toMatchObject({
+            run, epic: 'epic-one', story: '1.3', by: 'owner', critical: false, team: [], contradicts: [], options: [LoopRunner.OWNER_OPTION],
+            choice: `${LOOP_WAIT_PREFIX}${HITL.question}`, reason: LoopRunner.OWNER_WHY.hitl, blocker: HITL.blocker, background: HITL.background,
+          })
+          expect(isOwnerWait(wait)).toBe(true)
+          expect(LoopRunner.whyOf(wait)).toBe('hitl')
+          expect(job.decisions).toEqual([wait])
+          expect(job.lines.at(-1)).toMatchObject({ kind: 'loop_decision', ref: wait.decision_id })
+          // Nothing ran: no clearing row, no read.
+          expect(world.calls.length).toBe(calls)
+          expect(world.paused.get(run)).toMatchObject({ paused_stage: 'ticket-hitl' })
+        })
+
+        it('marks only a critical question critical, with the meeting\'s four views, and a never-decide one not', async () => {
+          await met(result([1, 2, 1, 3]))
+          const critical = await runner.waitForOwner({ ...HITL, why: 'critical', story: '1.2', meeting: 1, question: 'May the page break PRD FR-2?' })
+          expect(critical).toMatchObject({ by: 'owner', critical: true, options: expect.arrayContaining([expect.stringMatching(/^Add the heading/)]) })
+          expect(critical.team.map(member => member.role)).toEqual(['architect', 'product_owner', 'developer', 'product_manager'])
+          expect(critical.reason.startsWith(LoopRunner.OWNER_WHY.critical)).toBe(true)
+          const owed = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.2', reason: 'It owes a cloud sign-in.', options: ['The owner signs in'] })
+          expect(owed).toMatchObject({ critical: false, options: ['The owner signs in'], reason: `${LoopRunner.OWNER_WHY['never-decide']} It owes a cloud sign-in.` })
+          expect(LoopRunner.whyOf(owed)).toBe('never-decide')
+        })
+
+        it.each([
+          [{ ...HITL, why: 'because' }, 'A wait for the owner needs why'],
+          [{ ...HITL, why: undefined }, 'A wait for the owner needs why'],
+          [{ ...HITL, question: ' ' }, 'A wait for the owner needs question'],
+          [{ ...HITL, background: '' }, 'A wait for the owner needs background'],
+          [{ ...HITL, options: [] }, 'A decision needs options'],
+          [{ ...HITL, story: '../x' }, 'The value for story'],
+        ])('refuses a wait that is not whole, writing nothing (%#)', async (fields, said) => {
+          await atHitl()
+          await expect(runner.waitForOwner(fields)).rejects.toThrow(said)
+          expect(job.decisions).toEqual([])
+        })
+
+        it('refuses a wait with no open run', async () => {
+          await expect(runner.waitForOwner(HITL)).rejects.toThrow('No bmad-loop run of this job is open')
+          expect(job.decisions).toEqual([])
+        })
+
+        it('acts on nothing under a wait\'s own id: no clear, no carry-out, no close', async () => {
+          await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const calls = world.calls.length
+          await expect(runner.clear(wait.decision_id, 'resume')).rejects.toThrow(LoopRunner.WAITS)
+          await expect(runner.carryOut(wait.decision_id, 'Mark it theirs.')).rejects.toThrow(LoopRunner.WAITS)
+          await expect(runner.finish(wait.decision_id)).rejects.toThrow(LoopRunner.WAITS)
+          expect(world.calls.length).toBe(calls)
+          expect(existsSync(join(epicFolder(), `operator-${wait.run}`, 'helper-1.md'))).toBe(false)
+        })
+
+        it('records the owner\'s answer as a line of its own by the owner, under the wait, and refuses one that answers no wait', async () => {
+          const run = await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          await expect(runner.answerOwner('loop-made-up', 'Yes.')).rejects.toThrow('No wait for the owner with that id')
+          await expect(runner.answerOwner(wait.decision_id, ' ')).rejects.toThrow('The owner\'s answer is needed')
+          const decided = await runner.decide({ ...DECISION, story: '1.3' })
+          await expect(runner.answerOwner(decided.decision_id, 'Yes.')).rejects.toThrow('No wait for the owner with that id')
+          expect(job.decisions).toHaveLength(2)
+          const answer = await runner.answerOwner(wait.decision_id, 'Yes, I build 1.3 myself; go on without it.')
+          expect(answer).toMatchObject({
+            run, epic: 'epic-one', story: '1.3', by: 'owner', critical: false, blocker: HITL.blocker, background: HITL.background, options: wait.options,
+            choice: 'Yes, I build 1.3 myself; go on without it.',
+          })
+          expect(answer.decision_id).not.toBe(wait.decision_id)
+          expect(answer.reason).toBe(`The owner answered in the session (wait ${wait.decision_id}): Yes, I build 1.3 myself; go on without it.`)
+          expect(isOwnerWait(answer)).toBe(false)
+          // An answer is no wait, so it cannot be answered again.
+          await expect(runner.answerOwner(answer.decision_id, 'No.')).rejects.toThrow('No wait for the owner with that id')
+        })
+
+        it('carries a hitl answer out with the owner\'s words and the rule that marks the story theirs; other answers get no such rule', async () => {
+          await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const answer = await runner.answerOwner(wait.decision_id, 'I build it myself.')
+          const helper = await runner.carryOut(answer.decision_id, 'Leave 1.3 to the owner.')
+          const task = readFileSync(helper.taskFile, 'utf8')
+          for (const part of ['the owner answered it in the super agent\'s session. Carry their answer out.', '- Choice: I build it myself.',
+            'Mark story 1.3 the owner\'s: `uv run --no-cache _bmad/method/scripts/tickets.py mark epic-one 1.3 in-progress --assignee owner`', 'commit the plan file it names, and nothing else',
+            'Build nothing of the story yourself.', `(owner, run ${answer.run}, decision ${answer.decision_id})`]) {
+            expect(task).toContain(part)
+          }
+          expect(task).not.toContain('The super agent decided a judgement call')
+          writeFileSync(helper.resultFile, 'marked and committed')
+          await runner.helperLook()
+          const owed = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.2' })
+          const done = await runner.answerOwner(owed.decision_id, 'I signed in.')
+          const other = readFileSync((await runner.carryOut(done.decision_id, 'Check the sign-in.')).taskFile, 'utf8')
+          expect(other).toContain('Carry their answer out.')
+          expect(other).not.toContain('tickets.py mark')
+        })
+
+        it('resumes under the answer, then stops and closes a run only the owner\'s story holds, and starts the next epic', async () => {
+          await runner.agree(['epic-one', 'epic-two'])
+          mkdirSync(epicFolder(), { recursive: true })
+          const run = (await runner.start('epic-one')).run!
+          world.pause(run, 'ticket-hitl', '1.3 is a hitl ticket', '1.3', [{ story_key: '1.1', phase: 'done' }, { story_key: '1.2', phase: 'done' }])
+          const wait = await runner.waitForOwner(HITL)
+          const answer = await runner.answerOwner(wait.decision_id, 'I build it myself.')
+          const resumed = await runner.clear(answer.decision_id, 'resume')
+          expect(resumed).toMatchObject({ command: `bmad-loop resume ${run}`, moved: true })
+          // bmad-loop skips the story now marked the owner's and pauses with only it in its way.
+          world.pause(run, 'ticket-tree', 'only tickets this run did not start stand in the way: 1.3 (in-progress)', '1.3')
+          await expect(runner.finish()).rejects.toThrow('has not finished')
+          const decisionsBefore = job.decisions.length
+          const closed = await runner.finish(answer.decision_id)
+          expect(closed).toMatchObject({ epic: 'epic-one', run, ownerStory: '1.3', batchDone: false })
+          expect(closed.ended).toBeUndefined()
+          expect(closed.next?.epic).toBe('epic-two')
+          const commands = job.commands
+          expect(commands.indexOf(`bmad-loop stop ${run}`)).toBeGreaterThan(commands.indexOf(`bmad-loop resume ${run}`))
+          expect(commands.indexOf('bmad-loop cleanup')).toBeGreaterThan(commands.indexOf(`bmad-loop stop ${run}`))
+          expect(commands).toContain('bmad-loop run --epic epic-two')
+          expect(job.decisions.length).toBe(decisionsBefore)
+          expect(LoopTools.finished(closed)).toContain('Story 1.3 is left to the owner: the run was stopped at their answer and closed as done.')
+          // The wait belongs to the closed run: it is not answered again under the next epic's run.
+          await expect(runner.answerOwner(wait.decision_id, 'Again.')).rejects.toThrow('No wait for the owner with that id')
+        })
+
+        it('refuses to close for the owner a run still building, or under an answer that is no hitl answer, running nothing', async () => {
+          const run = await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const answer = await runner.answerOwner(wait.decision_id, 'I build it myself.')
+          const owed = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.2' })
+          const other = await runner.answerOwner(owed.decision_id, 'Done.')
+          const decided = await runner.decide({ ...DECISION, story: '1.3' })
+          const calls = job.commands.length
+          for (const id of [other.decision_id, decided.decision_id, 'loop-made-up', '']) {
+            await expect(runner.finish(id)).rejects.toThrow('owner_answer must be the id answer_owner gave')
+          }
+          world.lift(run)
+          await expect(runner.finish(answer.decision_id)).rejects.toThrow(`The run ${run} of epic-one is not paused (its status is in-progress)`)
+          expect(job.commands.slice(calls)).toEqual([`bmad-loop status ${run} --json`])
+        })
+
+        it('refuses to close for the owner a run paused for anything but their story alone, running nothing', async () => {
+          const run = await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const answer = await runner.answerOwner(wait.decision_id, 'I build it myself.')
+          const calls = job.commands.length
+          // Still at the hitl pause, before the story was marked theirs and the run resumed.
+          await expect(runner.finish(answer.decision_id)).rejects.toThrow(`The run ${run} of epic-one is not paused with only story 1.3 left (paused at ticket-hitl, story 1.3)`)
+          // Another story escalated after the resume.
+          world.pause(run, 'escalation', 'story 1.2 hit a spec gap', '1.2')
+          await expect(runner.finish(answer.decision_id)).rejects.toThrow('(paused at escalation, story 1.2)')
+          expect(job.commands.slice(calls)).toEqual([`bmad-loop status ${run} --json`, `bmad-loop status ${run} --json`])
+          expect(runner.running).toHaveLength(1)
+        })
+
+        it('finds a wait recorded before a restart of DSH in loop-decisions.jsonl, and takes the answer under it', async () => {
+          await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          mkdirSync(join(project, '.factory'), { recursive: true })
+          writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify({ ...wait, decision_id: 'loop-other' })}\n${JSON.stringify(wait)}\n`)
+          const fresh = make()
+          await fresh.restore(project, { actions: async () => job.lines as never })
+          const answer = await fresh.answerOwner(wait.decision_id, 'I build it myself.')
+          expect(answer).toMatchObject({ story: '1.3', by: 'owner', choice: 'I build it myself.' })
+          const helper = await fresh.carryOut(answer.decision_id, 'Leave 1.3 to the owner.')
+          expect(readFileSync(helper.taskFile, 'utf8')).toContain('tickets.py mark epic-one 1.3 in-progress --assignee owner')
+          writeFileSync(helper.resultFile, 'marked')
+          await fresh.helperLook()
+          // A wait the file does not hold is not found.
+          rmSync(join(project, '.factory', 'loop-decisions.jsonl'))
+          const later = make()
+          await later.restore(project, { actions: async () => job.lines as never })
+          await expect(later.answerOwner(wait.decision_id, 'Yes.')).rejects.toThrow('No wait for the owner with that id')
+          // An answer given before a restart is found there too: it is carried out, and closes the run, after the restart.
+          writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify(wait)}\n${JSON.stringify(answer)}\n`)
+          const again = make()
+          await again.restore(project, { actions: async () => job.lines as never })
+          const task = readFileSync((await again.carryOut(answer.decision_id, 'Leave 1.3 to the owner.')).taskFile, 'utf8')
+          expect(task).toContain('tickets.py mark epic-one 1.3 in-progress --assignee owner')
+          writeFileSync(join(epicFolder(), `operator-${wait.run}`, 'helper-2-result.md'), 'marked again')
+          await again.helperLook()
+          world.pause(wait.run, 'ticket-tree', 'only tickets this run did not start stand in the way: 1.3 (in-progress)', '1.3')
+          expect(await again.finish(answer.decision_id)).toMatchObject({ ownerStory: '1.3' })
+        })
+
+        it('the two tools answer only the main session, tell the super agent to say the question now, and finish_loop takes owner_answer', async () => {
+          await atHitl()
+          const tools = new LoopTools(runner, id => id === 'main-1', () => false)
+          expect(await tools.waitForOwner('other', HITL)).toBe(LoopTools.NOT_MAIN)
+          expect(await tools.answerOwner('other', { wait_id: 'x', answer: 'y' })).toBe(LoopTools.NOT_MAIN)
+          expect(job.decisions).toEqual([])
+          const said = await tools.waitForOwner('main-1', HITL)
+          expect(said).toBe(`Recorded as loop-id-1: Story 1.3 waits for the owner; nothing was cleared, and bmad-loop picks no further story of this epic until the story is marked theirs after their answer. Tell the owner now, in this session, in plain words: ${HITL.question} When they answer here, record it with answer_owner, wait_id loop-id-1.`)
+          expect(await tools.waitForOwner('main-1', { ...HITL, why: 'never-decide', story: '1.2' })).toContain('nothing was cleared, and the run goes on as far as bmad-loop lets it.')
+          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'Mine.' })).toBe('The owner\'s answer is recorded as loop-id-3 for story 1.3. Carry it out with carry_out_decision under this id, then clear_blocker under it.')
+          expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' })).toBe(`Refused: ${LoopRunner.WAITS}`)
+          expect(await tools.finish('main-1', { owner_answer: 'loop-id-1' })).toBe(`Refused: ${LoopRunner.WAITS}`)
+          expect(await tools.finish('main-1', { owner_answer: 'loop-made-up' })).toMatch(/^Refused: owner_answer must be the id answer_owner gave/)
+        })
+      })
     })
   })
 })
@@ -1197,13 +1412,13 @@ describe('the loop tools', () => {
   afterEach(() => { rmSync(project, { recursive: true, force: true }) })
   const tools = () => new LoopTools(runner, id => id === 'main', id => id.startsWith('factory-judge-'))
 
-  it('gives every agent but a judge the ten tools, and they work only in the main session', async () => {
+  it('gives every agent but a judge the twelve tools, and they work only in the main session', async () => {
     const main = agent('main')
     const other = agent('other')
     const judge = agent('factory-judge-1')
     const loop = tools()
     for (const each of [main, other, judge]) loop.attach(each.agent)
-    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision'])
+    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper', 'read_run', 'decide_blocker', 'clear_blocker', 'call_team', 'carry_out_decision', 'wait_for_owner', 'answer_owner'])
     expect(judge.tools).toEqual([])
     for (const [index, args] of [{ epics: ['epic-one'] }, { epic: 'epic-one' }, {}, {}].entries()) expect((await other.tools[index]!.execute(args)).text).toBe(LoopTools.NOT_MAIN)
     expect(job.lines).toEqual([])
@@ -1236,7 +1451,7 @@ describe('the loop tools', () => {
     tools().install({ on: (_name: string, fn: (event: { agent: unknown }) => unknown) => { listener = fn; return () => {} } } as never)
     const main = agent('main')
     listener!({ agent: main.agent })
-    expect(main.tools).toHaveLength(10)
+    expect(main.tools).toHaveLength(12)
   })
 
   it('starts a helper only from the main session, and says where its task is and how its result comes', async () => {

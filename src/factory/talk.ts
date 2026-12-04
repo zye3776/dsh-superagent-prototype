@@ -24,7 +24,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkd
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
-  FactoryRecordsModule, RecordsRefusal, type AutomaticAnswer, type GuidelineRead, type JobLogLine, type LoopDecision, type RecordedJob, type RecordsSource, type StepDetail, type StepOutcome, type StepSource,
+  FactoryRecordsModule, RecordsRefusal, isOwnerWait, type AutomaticAnswer, type GuidelineRead, type JobLogLine, type LoopDecision, type RecordedJob, type RecordsSource, type StepDetail, type StepOutcome, type StepSource,
   type StepWhy, type TimelineStep,
 } from './records.ts'
 
@@ -161,7 +161,7 @@ export class TalkTexts {
     const { LOOP_PARTS, ROLES, DECIDERS } = this.words
     const marks = [
       ...(loop.contradicts.length === 0 ? [] : [`- **${this.words.contradicts(loop.contradicts)}**`]),
-      ...(loop.by === 'owner' ? [`- **${this.words.WAITS_ON_OWNER}**`] : []),
+      ...(isOwnerWait(loop) ? [`- **${this.words.WAITS_ON_OWNER}**`] : []),
     ]
     return [
       ...marks,

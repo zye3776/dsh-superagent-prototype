@@ -587,15 +587,15 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       }
     })
 
-    it('says a ticket marked for a person is the owner\'s, and adds nothing to a finished run', async () => {
+    it('says a ticket marked for a person is the owner\'s, with the order line, and adds nothing to a finished run', async () => {
       const { job, runner, watcher } = boot()
       await started(runner)
       world.set(world.last, { status: 'paused', paused_stage: 'ticket-hitl', paused_story_key: '1.2', paused_reason: 'hitl' })
       watcher.start()
       await poll()
       expect(job.news[0]).toContain(`  What to do: ${LoopBlockerGuide.HITL}`)
-      // Nothing there to clear alone, so no order to clear it in.
-      expect(job.news[0]).not.toContain(LoopBlockerGuide.ORDER)
+      // The super agent acts on it by writing the wait down for the owner (story 8.9), so the order line, which names wait_for_owner, comes too.
+      expect(job.news[0]).toContain(LoopBlockerGuide.ORDER)
       world.set(world.last, { status: 'finished', finished: true, paused_stage: null, paused_story_key: null })
       await poll()
       expect(job.news[1]).not.toContain('What to do')

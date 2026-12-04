@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { FactoryJob } from '../src/factory/job.ts'
-import { FactoryRecordFile, FactoryRecordsModule, JobRecorder, LoopDecisionWriter, RecordsRefusal, type JobLogLine, type LoopDecision } from '../src/factory/records.ts'
+import { FactoryRecordFile, FactoryRecordsModule, JobRecorder, LOOP_WAIT_PREFIX, LoopDecisionWriter, RecordsRefusal, isOwnerWait, type JobLogLine, type LoopDecision } from '../src/factory/records.ts'
 import { FAKE_RECORDS, PLANTED, recordsModule } from './fixtures/factory-records.ts'
 
 const FACTORY = process.env.ZEES_FACTORY_DIR?.trim() ?? ''
@@ -64,6 +64,17 @@ describe.each(MODULES)('loop decisions with %s', (_name, moduleOf) => {
     ]
     await writer.write(decision({ team, contradicts: ['PRD FR-2: every page has a heading'], options: ['add the heading', 'leave it out'], choice: 'leave it out' }))
     expect(decisions()[0]).toMatchObject({ team, contradicts: ['PRD FR-2: every page has a heading'], choice: 'leave it out', by: 'super_agent' })
+  })
+
+  it('writes a wait for the owner and the owner\'s answer as two lines by the owner, the wait marked by its prefix (story 8.9)', async () => {
+    const writer = new LoopDecisionWriter(new FactoryRecordsModule(moduleOf(root)))
+    const wait = decision({ story: '1.3', by: 'owner', critical: true, options: ['The owner answers'], choice: `${LOOP_WAIT_PREFIX}Will you build 1.3 yourself?`, reason: 'The super agent judged the question critical, so the owner answers it.' })
+    await writer.write(wait)
+    await writer.write({ ...wait, decision_id: 'loop-2', choice: 'Yes, myself.', reason: 'The owner answered wait loop-1 in the session. The question: Will you build 1.3 yourself?' })
+    const [written, answered] = decisions() as unknown as LoopDecision[]
+    expect(written).toMatchObject({ by: 'owner', critical: true, choice: `${LOOP_WAIT_PREFIX}Will you build 1.3 yourself?` })
+    expect(answered).toMatchObject({ decision_id: 'loop-2', by: 'owner', choice: 'Yes, myself.' })
+    expect([isOwnerWait(written!), isOwnerWait(answered!)]).toEqual([true, false])
   })
 
   it('refuses a line not in the agreed shape, naming the field, and writes nothing', async () => {

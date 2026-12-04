@@ -4,7 +4,7 @@
  * `lib/dist/loopCommands.js`, `loopReady.js` and `loopWatch.js`; when ZEES_FACTORY_DIR says where the factory is, every case runs again with the real
  * built files (the project is then a temporary folder holding the factory's own loop settings, and the home folder a temporary one).
  */
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -16,23 +16,22 @@ const COMMANDS = `const ROWS = {
   'dry-run': ['bmad-loop', 'run', '--epic', '<epic>', '--dry-run'], cleanup: ['bmad-loop', 'cleanup'], repos: ['orca', 'repo', 'list', '--json'],
   stories: ['uv', 'run', '--no-cache', '_bmad/method/scripts/tickets.py', 'status', '<epic>'],
   run: ['bmad-loop', 'run', '--epic', '<epic>'], attach: ['bmad-loop', 'attach', '<run>'], close: ['orca', 'terminal', 'close', '--terminal', '<handle>', '--tab'],
+  helper: ['claude', '--permission-mode', 'default', 'Read the file operator-<run>/helper-<number>.md in the folder of epic <epic>, do what it says, write your result to helper-<number>-result.md beside it, and end.'],
 }
-const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/ }
+const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
 export class LoopCommands {
-  static titleOf(command) { return command.values.epic !== undefined ? 'bmad-loop ' + command.values.epic : 'bmad-loop ' + command.name + (command.values.run ? ' ' + command.values.run : '') }
+  static titleOf(command) { return command.name === 'helper' ? 'bmad-loop helper ' + command.values.number : command.values.epic !== undefined ? 'bmad-loop ' + command.values.epic : 'bmad-loop ' + command.name + (command.values.run ? ' ' + command.values.run : '') }
   static shellText(argv) { return argv.join(' ') }
   fill(name, values = {}) {
     const row = ROWS[name]
     if (row === undefined) refuse('"' + name + '" is not a command in the loop runner\\'s table')
-    const argv = row.map(arg => {
-      const place = /^<([a-z]+)>$/.exec(arg)?.[1]
-      if (place === undefined) return arg
+    const argv = row.map(arg => arg.replace(/<([a-z]+)>/g, (_mark, place) => {
       const value = values[place]
       if (typeof value !== 'string' || !PLACES[place].test(value)) refuse('The value for ' + place + ' is not a plain ' + place + ' name')
       return value
-    })
-    return { name, argv, tab: ['run', 'attach'].includes(name), values: { ...values } }
+    }))
+    return { name, argv, tab: ['run', 'attach', 'helper'].includes(name), values: { ...values } }
   }
   tabOpen(root, title, argv) { return ['orca', 'terminal', 'create', '--worktree', 'path:' + root, '--title', title, '--command', argv.join(' '), '--json'] }
 }
@@ -475,6 +474,123 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     await expect(make({ table: LoopTable.beside(undefined) }).agree(['epic-one'])).rejects.toThrow('not configured')
     await expect(make({ table: new LoopTable(join(standInFolder, 'missing', 'x.js')) }).agree(['epic-one'])).rejects.toThrow('could not be loaded')
   })
+
+  describe('a helper (story 8.6)', () => {
+    const TASK = 'The file broken.json has a trailing comma. Fix it so it parses.'
+    let folder: string
+    /** The epic's folder in the project, and a run of it open with a known id. */
+    const opened = async () => {
+      folder = join(project, '_bmad-output', 'initiative-x', 'tickets', 'epic-one')
+      mkdirSync(folder, { recursive: true })
+      await runner.agree(['epic-one'])
+      return runner.start('epic-one')
+    }
+    /** The helper's tab command as recorded: the real table quotes the fixed line for the shell, the stand-in joins with spaces. */
+    const helperLine = (run: string, n: number) => {
+      const line = `Read the file operator-${run}/helper-${n}.md in the folder of epic epic-one, do what it says, `
+        + `write your result to helper-${n}-result.md beside it, and end.`
+      return `claude --permission-mode default ${jobLogFile.startsWith(standInFolder) ? line : `'${line}'`}`
+    }
+
+    it('writes the task into the open run\'s operator folder and opens Claude Code with prompts on in a tab of its own, recorded', async () => {
+      const run = await opened()
+      world.calls.length = 0
+      const helper = await runner.startHelper(TASK)
+      const operator = join(folder, `operator-${run.run}`)
+      expect(helper).toMatchObject({ number: 1, epic: 'epic-one', run: run.run, project, handle: 'term_tab-3', taskFile: join(operator, 'helper-1.md'), resultFile: join(operator, 'helper-1-result.md') })
+      const task = readFileSync(helper.taskFile, 'utf8')
+      expect(task).toContain(TASK)
+      expect(task).toContain('helper-1-result.md')
+      expect(world.calls.map(call => call.line)).toEqual([
+        `/bin/orca terminal create --worktree path:${project} --title bmad-loop helper 1 --command ${helperLine(run.run!, 1)} --json`,
+      ])
+      // The task text is in the file only, never on the command line.
+      expect(world.calls[0]!.line).not.toContain('trailing comma')
+      expect(job.lines.slice(-2).map(line => [line.kind, line.summary])).toEqual([['loop_command', helperLine(run.run!, 1)], ['session_start', 'term_tab-3']])
+    })
+
+    it('refuses a second helper while the first is at work, with no file and no tab', async () => {
+      const run = await opened()
+      await runner.startHelper(TASK)
+      const calls = world.calls.length
+      await expect(runner.startHelper('another task')).rejects.toThrow('Helper 1 is still at work (Orca tab term_tab-3)')
+      expect(world.calls.length).toBe(calls)
+      expect(existsSync(join(folder, `operator-${run.run}`, 'helper-2.md'))).toBe(false)
+    })
+
+    it('refuses a helper with no open run, a blank or an overlong task, or no single epic folder', async () => {
+      await expect(runner.startHelper(TASK)).rejects.toThrow('No bmad-loop run of this job is open')
+      await opened()
+      await expect(runner.startHelper('  ')).rejects.toThrow('A helper needs a task')
+      await expect(runner.startHelper('x'.repeat(LoopRunner.TASK_CHARS + 1))).rejects.toThrow('longer than')
+      await expect(runner.startHelper(42)).rejects.toThrow('A helper needs a task')
+      mkdirSync(join(project, '_bmad-output', 'initiative-y', 'tickets', 'epic-one'), { recursive: true })
+      await expect(runner.startHelper(TASK)).rejects.toThrow('epic-one has 2 folders')
+      rmSync(join(project, '_bmad-output'), { recursive: true, force: true })
+      await expect(runner.startHelper(TASK)).rejects.toThrow('No folder of epic-one was found')
+      expect(runner.helperAtWork).toBeUndefined()
+    })
+
+    it('keeps the task file when Orca refuses the tab, marks no helper at work, and the next one takes the next number', async () => {
+      await opened()
+      world.tabFailure = 'no such worktree'
+      await expect(runner.startHelper(TASK)).rejects.toThrow('Orca could not open the tab')
+      expect(runner.helperAtWork).toBeUndefined()
+      expect(job.commands.at(-1)).toContain('(not started: no such worktree)')
+      world.tabFailure = undefined
+      expect((await runner.startHelper(TASK)).number).toBe(2)
+    })
+
+    it('closes the helper\'s tab by handle once its result file appears, says so with the result, and then allows the next one', async () => {
+      await opened()
+      const helper = await runner.startHelper(TASK)
+      expect(await runner.helperLook()).toBeUndefined()
+      writeFileSync(helper.resultFile, 'Removed the trailing comma; broken.json parses now.\n')
+      const news = await runner.helperLook()
+      expect(news?.number).toBe(1)
+      expect(news?.text).toContain('helper 1 finished; its tab term_tab-3 is closed')
+      expect(news?.text).toContain('broken.json parses now')
+      expect(job.commands.at(-1)).toBe('orca terminal close --terminal term_tab-3 --tab')
+      expect(runner.helperAtWork).toBeUndefined()
+      expect(await runner.helperLook()).toBeUndefined()
+      expect((await runner.startHelper(TASK)).number).toBe(2)
+    })
+
+    it('closes the tab of a helper that wrote no result by the deadline', async () => {
+      await opened()
+      await runner.startHelper(TASK)
+      clock += LoopRunner.HELPER_MS - 1_000
+      expect(await runner.helperLook()).toBeUndefined()
+      clock += 1_000
+      const news = await runner.helperLook()
+      expect(news?.text).toContain(`helper 1 wrote no result in ${LoopRunner.HELPER_MS / 60_000} minutes; its tab term_tab-3 is closed`)
+      expect(runner.helperAtWork).toBeUndefined()
+    })
+
+    it('counts a helper\'s tab the owner closed by hand as closed, so the next helper can start', async () => {
+      await opened()
+      const helper = await runner.startHelper(TASK)
+      writeFileSync(helper.resultFile, 'done')
+      world.failing.set('/bin/orca terminal close --terminal term_tab-3 --tab', 'terminal_handle_stale\nNext step: Terminal handles belong to the Orca server that issued them.')
+      expect((await runner.helperLook())?.text).toContain('helper 1 finished; its tab term_tab-3 is closed')
+      expect(job.commands.at(-1)).toBe('orca terminal close --terminal term_tab-3 --tab (already closed)')
+      expect(runner.helperAtWork).toBeUndefined()
+      expect((await runner.startHelper(TASK)).number).toBe(2)
+    })
+
+    it('tells once that the helper\'s tab would not close, and closes it at a later look', async () => {
+      await opened()
+      const helper = await runner.startHelper(TASK)
+      writeFileSync(helper.resultFile, 'done')
+      world.failing.set('/bin/orca terminal close --terminal term_tab-3 --tab', 'Orca is busy')
+      expect((await runner.helperLook())?.text).toContain('could not be closed (Orca could not close the tab term_tab-3: Orca is busy)')
+      expect(await runner.helperLook()).toBeUndefined()
+      expect(runner.helperAtWork?.number).toBe(1)
+      world.failing.clear()
+      expect((await runner.helperLook())?.text).toContain('helper 1 finished')
+      expect(runner.helperAtWork).toBeUndefined()
+    })
+  })
 })
 
 describe('reading the answers of Orca, bmad-loop and the ticket script', () => {
@@ -521,13 +637,13 @@ describe('the loop tools', () => {
   afterEach(() => { rmSync(project, { recursive: true, force: true }) })
   const tools = () => new LoopTools(runner, id => id === 'main', id => id.startsWith('factory-judge-'))
 
-  it('gives every agent but a judge the four tools, and they work only in the main session', async () => {
+  it('gives every agent but a judge the five tools, and they work only in the main session', async () => {
     const main = agent('main')
     const other = agent('other')
     const judge = agent('factory-judge-1')
     const loop = tools()
     for (const each of [main, other, judge]) loop.attach(each.agent)
-    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch'])
+    expect(main.tools.map(tool => tool.name)).toEqual(['agree_batch', 'start_loop', 'finish_loop', 'stop_batch', 'start_helper'])
     expect(judge.tools).toEqual([])
     for (const [index, args] of [{ epics: ['epic-one'] }, { epic: 'epic-one' }, {}, {}].entries()) expect((await other.tools[index]!.execute(args)).text).toBe(LoopTools.NOT_MAIN)
     expect(job.lines).toEqual([])
@@ -560,6 +676,18 @@ describe('the loop tools', () => {
     tools().install({ on: (_name: string, fn: (event: { agent: unknown }) => unknown) => { listener = fn; return () => {} } } as never)
     const main = agent('main')
     listener!({ agent: main.agent })
-    expect(main.tools).toHaveLength(4)
+    expect(main.tools).toHaveLength(5)
+  })
+
+  it('starts a helper only from the main session, and says where its task is and how its result comes', async () => {
+    mkdirSync(join(project, '_bmad-output', 'initiative-x', 'tickets', 'epic-one'), { recursive: true })
+    const loop = tools()
+    expect(await loop.helper('other', { task: 'fix it' })).toBe(LoopTools.NOT_MAIN)
+    expect(await loop.helper('main', { task: 'fix it' })).toContain('Refused: No bmad-loop run of this job is open')
+    await loop.agree('main', { epics: ['epic-one'] })
+    await loop.start('main', { epic: 'epic-one' })
+    const answer = await loop.helper('main', { task: 'fix it' })
+    expect(answer).toMatch(/^Helper 1 started in Orca tab term_tab-3\. Its task: .*operator-.*\/helper-1\.md\. Its result will come to you as a message\.$/)
+    expect(await loop.helper('main', { task: 'fix it' })).toContain('Refused: Helper 1 is still at work')
   })
 })

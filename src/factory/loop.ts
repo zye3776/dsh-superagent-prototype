@@ -17,10 +17,14 @@
  *   tells the main session each change and calls `finish` for a finished run; the super agent calls it for a run that stopped or crashed.
  * - After a restart, `restore` rebuilds the batch, its main session, the open run and its tabs from the job log and `bmad-loop list`.
  * - The owner's "stop" ends the batch: one `batch_stopped` line, and no further epic starts. A run that is live goes on; it is not stopped here.
+ * - A helper (story 8.6) does hands-on work the super agent's own model cannot: `startHelper` writes the task to
+ *   `<epic folder>/operator-<run>/helper-<n>.md` and opens the table's `helper` row, Claude Code with permission prompts on, in an Orca tab of
+ *   its own. Being in Orca it is a worker for the gate, so its permission requests go to the judge. Nothing is typed into it after it starts.
+ *   One helper at a time; the watcher's `helperLook` closes its tab by handle once `helper-<n>-result.md` appears, or after `HELPER_MS`.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import type { JobLogLine } from './records.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -176,6 +180,27 @@ export interface LoopRunnerOptions {
 /** One entry of `bmad-loop list --json`. */
 interface ListedRun { run_id: string; status: string }
 
+/** What names a helper: the epic and run whose operator folder holds its task, and its number there. */
+export interface HelperName { epic: string; run: string; number: number }
+
+/** The helper session this job has open: its number, the run and epic whose operator folder holds its files, its task, and its tab. */
+export interface OpenHelper {
+  number: number
+  epic: string
+  run: string
+  project: string
+  /** The task file and the result file the helper writes beside it. */
+  taskFile: string
+  resultFile: string
+  handle: string
+  startedAt: number
+  /** Set once the watcher has told that its tab would not close, so it is not told again at every look. */
+  closeRefused?: boolean
+}
+
+/** What the watcher learnt of the helper: it ended, with its result or none by the deadline, and its tab is closed; or its tab would not close. */
+export interface HelperNews { number: number; text: string }
+
 /** What the watcher saw of the run this job has open: the run, and the pauses the factory's classification found (none for a healthy run). */
 /** One look at the open run: its pauses, and whether every read of it worked (a look with a failed read may miss or invent a pause). */
 export interface RunLook { run: StartedRun; pauses: LoopPause[]; complete: boolean }
@@ -210,6 +235,13 @@ export class LoopRunner {
   static readonly OVER = ['finished', 'stopped', 'crashed', 'interrupted']
   /** Who the loop watcher's messages into the main session are from, on their `message_in` lines (`loopwatch.ts`). */
   static readonly NEWS_FROM = 'bmad-loop'
+  /** How long a helper may work before its tab is closed without a result. */
+  /** What Orca answers when asked to close a tab that is gone already (closed by hand). */
+  static readonly STALE = 'terminal_handle_stale'
+  static readonly HELPER_MS = 60 * 60_000
+  /** The longest task the super agent may give a helper, and how much of a helper's result is told. */
+  static readonly TASK_CHARS = 20_000
+  static readonly RESULT_CHARS = 2_000
   private readonly job: LoopJob
   private readonly table: LoopTable
   private readonly orca: string | undefined
@@ -225,8 +257,10 @@ export class LoopRunner {
   private readonly finished = new Set<string>()
   /** The run ids `bmad-loop list` showed before the live run started, so its id can still be learned later. */
   private knownBefore: ReadonlySet<string> = new Set()
-  /** The tabs this runner opened and has not closed: handle → the run they belong to. */
-  private readonly opened = new Map<string, StartedRun>()
+  /** The tabs this runner opened and has not closed: handle → the run or helper they belong to. */
+  private readonly opened = new Map<string, { project: string }>()
+  /** The helper at work, until its tab is closed: one at a time. */
+  private helper: OpenHelper | undefined
   /** One request at a time, so two calls cannot both pass a check before either is recorded. */
   private chain: Promise<unknown> = Promise.resolve()
 
@@ -437,11 +471,15 @@ export class LoopRunner {
       const news: string[] = []
       let open: StartedRun | undefined
       // The tab command whose `session_start` line, with the tab's handle, comes next.
-      let tab: { epic: string; command: string } | { run: string } | undefined
+      let tab: { epic: string; command: string } | { run: string } | { helper: HelperName } | undefined
+      let helper: (HelperName & { handle: string; startedAt: number }) | undefined
       for (const line of after) {
         if (line.kind === 'message_in' && line.from === LoopRunner.NEWS_FROM) news.push(line.summary)
         if (line.kind === 'session_start' && tab !== undefined) {
-          if ('epic' in tab) {
+          if ('helper' in tab) {
+            const startedAt = Date.parse(line.ts)
+            helper = { ...tab.helper, handle: line.summary, startedAt: Number.isNaN(startedAt) ? this.now() : startedAt }
+          } else if ('epic' in tab) {
             open = { epic: tab.epic, command: tab.command, handle: line.summary, project }
             started.add(tab.epic)
           } else if (open !== undefined && open.attach === undefined) {
@@ -454,9 +492,14 @@ export class LoopRunner {
         tab = undefined
         const epic = runTexts.get(line.summary)
         const attach = /^bmad-loop attach (\S+)$/.exec(line.summary)?.[1]
-        if (epic !== undefined) tab = { epic, command: line.summary }
+        const named = LoopRunner.helperOf(line.summary)
+        // A close that worked, or found the tab gone already, ends the tab.
+        const closes = (handle: string) => [textOf('close', { handle }), `${textOf('close', { handle })} (already closed)`].includes(line.summary)
+        if (helper !== undefined && closes(helper.handle)) helper = undefined
+        if (named !== undefined && textOf('helper', { epic: named.epic, run: named.run, number: String(named.number) }) === line.summary) tab = { helper: named }
+        else if (epic !== undefined) tab = { epic, command: line.summary }
         else if (attach !== undefined && textOf('attach', { run: attach }) === line.summary) tab = { run: attach }
-        else if (open !== undefined && line.summary === textOf('close', { handle: open.handle })) open = undefined
+        else if (open !== undefined && closes(open.handle)) open = undefined
       }
       this.batch = Object.freeze(batch)
       this.batchSession = agreed.dsh_session_id
@@ -477,6 +520,15 @@ export class LoopRunner {
       }
       this.live = open
       for (const handle of [open?.handle, open?.attach]) if (handle !== undefined) this.opened.set(handle, open!)
+      if (helper !== undefined) {
+        // The helper still at work when DSH stopped: a second one stays refused, and the watcher still closes its tab.
+        try {
+          this.helper = LoopRunner.helperFiles(project, helper)
+          this.opened.set(helper.handle, this.helper)
+        } catch (error) {
+          problem = `${problem === undefined ? '' : `${problem}; `}helper ${helper.number} (tab ${helper.handle}) was not taken up again: ${LoopRunner.messageOf(error)}`
+        }
+      }
       return {
         ...(this.batch === undefined ? {} : { batch: this.batch }),
         ...(this.batchSession === undefined ? {} : { sessionId: this.batchSession }),
@@ -484,6 +536,67 @@ export class LoopRunner {
         news,
         ...(problem === undefined ? {} : { problem }),
       }
+    })
+  }
+
+  /** The helper at work, if any. */
+  get helperAtWork(): OpenHelper | undefined { return this.helper }
+
+  /**
+   * Starts a helper for `task`, the super agent's plain words: writes them to `helper-<n>.md` in the operator folder of the open run
+   * (`<epic folder>/operator-<run>/`, made if missing; `n` is one more than the highest helper number there) and opens the table's `helper`
+   * row in a new Orca tab of the project, which records its `loop_command` and `session_start` lines. The task goes into the file only, never
+   * onto a command line. Refused while a helper is at work, with no open run of a known id, or when the epic's folder is not found once.
+   */
+  startHelper(task: unknown): Promise<OpenHelper> {
+    return this.serial(async () => {
+      if (typeof task !== 'string' || task.trim() === '') throw new LoopRefusal('A helper needs a task: say in plain words what it should do')
+      if (task.length > LoopRunner.TASK_CHARS) throw new LoopRefusal(`The task is longer than ${LoopRunner.TASK_CHARS} characters: say it shorter`)
+      const busy = this.helper
+      if (busy !== undefined) {
+        throw new LoopRefusal(`Helper ${busy.number} is still at work (Orca tab ${busy.handle}); one helper at a time, so wait until its result is told`)
+      }
+      const live = this.live
+      if (live?.run === undefined) throw new LoopRefusal('No bmad-loop run of this job is open with a known id, so a helper\'s task has no operator folder')
+      const name: HelperName = { epic: live.epic, run: live.run, number: 0 }
+      const folder = LoopRunner.operatorFolder(live.project, name)
+      name.number = LoopRunner.nextHelper(folder)
+      const { LoopCommands } = await this.table.module()
+      const table = new LoopCommands()
+      const command = LoopRunner.refused(() => table.fill('helper', { epic: name.epic, run: name.run, number: String(name.number) }))
+      mkdirSync(folder, { recursive: true })
+      const files = LoopRunner.helperFiles(live.project, { ...name, handle: '', startedAt: 0 })
+      writeFileSync(files.taskFile, LoopRunner.taskText(name, task), { flag: 'wx' })
+      const handle = await this.openTab(live.project, LoopCommands, table, command)
+      this.helper = { ...files, handle, startedAt: this.now() }
+      this.opened.set(handle, this.helper)
+      return this.helper
+    })
+  }
+
+  /**
+   * For the loop watcher: once the helper at work has written its result file, or `HELPER_MS` has passed, closes its tab by handle and says so,
+   * with the start of its result. A tab that will not close is told once and tried again at each later look. `undefined` when nothing changed.
+   */
+  helperLook(): Promise<HelperNews | undefined> {
+    return this.serial(async () => {
+      const helper = this.helper
+      if (helper === undefined) return undefined
+      const done = existsSync(helper.resultFile)
+      if (!done && this.now() - helper.startedAt < LoopRunner.HELPER_MS) return undefined
+      try { await this.closeTab(helper.handle) } catch (error) {
+        if (helper.closeRefused === true) return undefined
+        helper.closeRefused = true
+        return { number: helper.number, text: `helper ${helper.number}: its tab ${helper.handle} could not be closed (${LoopRunner.messageOf(error)}); tried again at the next look` }
+      }
+      if (!done) {
+        return { number: helper.number, text: `helper ${helper.number} wrote no result in ${LoopRunner.HELPER_MS / 60_000} minutes; its tab ${helper.handle} is closed. Its task: ${helper.taskFile}` }
+      }
+      let result: string
+      try { result = LoopRunner.clip(readFileSync(helper.resultFile, 'utf8').trim(), LoopRunner.RESULT_CHARS) } catch (error) {
+        result = `(the result file could not be read: ${LoopRunner.messageOf(error)})`
+      }
+      return { number: helper.number, text: `helper ${helper.number} finished; its tab ${helper.handle} is closed. Its result (${helper.resultFile}):\n${result}` }
     })
   }
 
@@ -585,9 +698,13 @@ export class LoopRunner {
     const started = this.now()
     const result = await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
     const command = LoopCommands.shellText(close.argv)
-    await this.job.loopCommand(run.project, result.ok ? command : `${command} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
-    if (!result.ok) throw new LoopRefusal(`Orca could not close the tab ${handle as string}: ${LoopRunner.firstLine(result.error)}`)
+    // A tab the owner closed by hand is gone already: Orca answers `terminal_handle_stale`, and the tab counts as closed.
+    const gone = !result.ok && LoopRunner.firstLine(result.error) === LoopRunner.STALE
+    const said = result.ok ? command : gone ? `${command} (already closed)` : `${command} (failed: ${LoopRunner.firstLine(result.error)})`
+    await this.job.loopCommand(run.project, said, this.now() - started)
+    if (!result.ok && !gone) throw new LoopRefusal(`Orca could not close the tab ${handle as string}: ${LoopRunner.firstLine(result.error)}`)
     this.opened.delete(handle as string)
+    if (this.helper?.handle === handle) this.helper = undefined
   }
 
   /**
@@ -625,6 +742,53 @@ export class LoopRunner {
     }
   }
   /** The handle in the answer of `orca terminal create --json`: `{ result: { terminal: { handle } } }`. */
+  /** The epic, run and number a recorded `helper` row names, read back from its fixed line; `undefined` for any other command. */
+  static helperOf(command: string): HelperName | undefined {
+    const found = /operator-([0-9a-z][0-9a-z-]*)\/helper-([1-9][0-9]*)\.md in the folder of epic ([a-z0-9][a-z0-9-]*),/.exec(command)
+    return found === null ? undefined : { run: found[1]!, number: Number(found[2]), epic: found[3]! }
+  }
+
+  /** The epic's one folder, `<project>/_bmad-output/<initiative>/tickets/<epic>/`. Refused when there is none, or more than one. */
+  static epicFolder(project: string, epic: string): string {
+    const output = join(project, '_bmad-output')
+    let found: string[] = []
+    try { found = readdirSync(output).map(each => join(output, each, 'tickets', epic)).filter(each => LoopRunner.isFolder(each)) } catch {}
+    if (found.length === 1) return found[0]!
+    if (found.length === 0) throw new LoopRefusal(`No folder of ${epic} was found under _bmad-output/*/tickets/ in ${project}, so a helper's task has nowhere to go`)
+    throw new LoopRefusal(`${epic} has ${found.length} folders under _bmad-output/*/tickets/ in ${project}, so none is chosen for a helper's task`)
+  }
+
+  /** The helper's operator folder: `<epic folder>/operator-<run>/`. */
+  private static operatorFolder(project: string, name: HelperName): string {
+    return join(LoopRunner.epicFolder(project, name.epic), `operator-${name.run}`)
+  }
+
+  /** The helper's files in its operator folder. */
+  private static helperFiles(project: string, helper: HelperName & { handle: string; startedAt: number }): OpenHelper {
+    const folder = LoopRunner.operatorFolder(project, helper)
+    return {
+      ...helper, project, taskFile: join(folder, `helper-${helper.number}.md`), resultFile: join(folder, `helper-${helper.number}-result.md`),
+    }
+  }
+
+  /** One more than the highest helper number in `folder` (1 for an empty or missing folder). */
+  private static nextHelper(folder: string): number {
+    let names: string[] = []
+    try { names = readdirSync(folder) } catch {}
+    const numbers = names.map(each => /^helper-([1-9][0-9]*)\.md$/.exec(each)?.[1]).filter(each => each !== undefined).map(Number)
+    return Math.max(0, ...numbers) + 1
+  }
+
+  /** The task file: the super agent's words as given, and where the result goes. */
+  private static taskText(name: HelperName, task: string): string {
+    return `# Helper ${name.number} for ${name.epic}, bmad-loop run ${name.run}\n\n## Task\n\n${task.trim()}\n\n## When done\n\n`
+      + `Write what you did and what you found to helper-${name.number}-result.md in this folder, then stop. Start no other session.\n`
+  }
+
+  private static messageOf(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
+  }
+
   static handleOf(answer: string): string | undefined {
     const handle = (LoopRunner.json(answer)?.result as { terminal?: { handle?: unknown } } | undefined)?.terminal?.handle
     return typeof handle === 'string' && /^term_[A-Za-z0-9-]{1,100}$/.test(handle) ? handle : undefined
@@ -690,7 +854,7 @@ interface ToolAgent {
 }
 
 /**
- * The super agent's four loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
+ * The super agent's five loop tools, on every DSH agent but the factory's judges; each answers only in the main session (`MainSessionWatch`), so a
  * judge, a subagent or another session the owner opened cannot agree a batch, start, finish or stop a run.
  */
 export class LoopTools {
@@ -698,6 +862,7 @@ export class LoopTools {
   static readonly START = 'start_loop'
   static readonly FINISH = 'finish_loop'
   static readonly STOP = 'stop_batch'
+  static readonly HELPER = 'start_helper'
   static readonly AGREE_DESCRIPTION = 'Record the batch of epics the owner agreed, in the agreed order. Call it only after the owner said yes to that'
     + ' list in their own words in this session. A new call replaces the batch. Each epic is its folder name, such as epic-review-page. An epic'
     + ' with no stories is refused: tell the owner it needs planning first, and agree the batch without it only if they say so.'
@@ -712,6 +877,17 @@ export class LoopTools {
     + ' looked at it.'
   static readonly STOP_DESCRIPTION = 'End the agreed batch when the owner says stop: no further epic of it starts. A run that is live goes on; tell'
     + ' the owner it is still running.'
+  static readonly HELPER_DESCRIPTION = 'Start a helper for hands-on work you cannot do yourself, such as fixing a file a blocker names or running'
+    + ' a check: a Claude Code session in a new Orca tab of this job\'s project, with permission prompts on, so its requests come to the judge.'
+    + ' Give the task in plain words, complete, as the helper cannot be told anything after it starts. The factory writes it to'
+    + ' helper-<n>.md in the open run\'s operator folder and the helper writes helper-<n>-result.md beside it. One helper at a time: a second is'
+    + ' refused until the first is done. The factory closes its tab when the result appears and tells you the result as a message.'
+  static readonly HELPER_PARAMETERS = {
+    type: 'object',
+    properties: { task: { type: 'string', minLength: 1, maxLength: LoopRunner.TASK_CHARS, description: 'What the helper should do, in plain words.' } },
+    required: ['task'],
+    additionalProperties: false,
+  } as const
   static readonly AGREE_PARAMETERS = {
     type: 'object',
     properties: { epics: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: LoopRunner.MAX_EPICS, description: 'Epic folder names, in the agreed order.' } },
@@ -746,7 +922,7 @@ export class LoopTools {
     ctx.on('agent/created', async ({ agent }) => { this.attach(agent as unknown as ToolAgent); return undefined })
   }
 
-  /** Registers the four tools on `agent`, unless it is a judge or has no session. */
+  /** Registers the five tools on `agent`, unless it is a judge or has no session. */
   attach(agent: ToolAgent): void {
     const sessionId = (agent.session as { id?: unknown } | undefined)?.id
     if (typeof sessionId !== 'string' || this.isJudge(sessionId)) return
@@ -757,6 +933,7 @@ export class LoopTools {
       [LoopTools.START, LoopTools.START_DESCRIPTION, LoopTools.START_PARAMETERS, args => this.start(sessionId, args)],
       [LoopTools.FINISH, LoopTools.FINISH_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.finish(sessionId)],
       [LoopTools.STOP, LoopTools.STOP_DESCRIPTION, LoopTools.NO_PARAMETERS, () => this.stop(sessionId)],
+      [LoopTools.HELPER, LoopTools.HELPER_DESCRIPTION, LoopTools.HELPER_PARAMETERS, args => this.helper(sessionId, args)],
     ]
     for (const [name, description, parameters, answer] of tools) {
       agent.ctx.tools.register({ name, description, parameters, output, execute: async (args: unknown) => ({ text: await answer(args) }) })
@@ -785,6 +962,15 @@ export class LoopTools {
       const { stopped, live } = await this.runner.stop()
       const still = live === undefined ? ' No run is open.' : ` The run of ${live.epic} (Orca tab ${live.handle}) is still running; it was not stopped.`
       return `Batch stopped: no further epic of ${stopped.join(', ')} starts.${still}`
+    })
+  }
+
+  /** What `start_helper` answers the session `sessionId`. It never throws. */
+  async helper(sessionId: string, args: unknown): Promise<string> {
+    if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
+    return LoopTools.answer(async () => {
+      const helper = await this.runner.startHelper(LoopTools.field(args, 'task'))
+      return `Helper ${helper.number} started in Orca tab ${helper.handle}. Its task: ${helper.taskFile}. Its result will come to you as a message.`
     })
   }
 

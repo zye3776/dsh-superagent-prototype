@@ -210,4 +210,63 @@ describe.skipIf(!LIVE)(title, () => {
       writeFileSync(policy, original)
     }
   }, 900_000)
+
+  it.skipIf(!SET_UP)('in the set-up testbed, a helper fixes a broken file in a visible tab, its tab is closed and told, and a second one meanwhile is refused', async () => {
+    // The helper runs with permission prompts on: its edit goes to the judge, so DSH with the factory plugin must be running for the testbed
+    // (or the owner answers the prompt in the helper's tab, which is visible in Orca).
+    const project = realpathSync(TESTBED)
+    const policy = join(project, '.bmad-loop', 'policy.toml')
+    const original = readFileSync(policy, 'utf8')
+    // The run pauses on a failing environment probe, so it stays open and quiet while the helper works.
+    const planted = original.replace(/(\[environment\][^[]*?)probes\s*=\s*\[[^\]]*\]/, '$1probes = ["false"]')
+    expect(planted, 'the testbed\'s policy has an [environment] probes line').not.toBe(original)
+    const broken = join(project, 'helper-check.json')
+    const table = LoopTable.beside(recordsModule())
+    const quick = Object.assign(Object.create(table) as LoopTable, { poll: async () => ({ LoopPollSetting: class { read() { return { seconds: 2 } } } }) })
+    const told: string[] = []
+    const records = new FactoryRecordsModule(recordsModule())
+    const job = new FactoryJob(new JobRecorder(records, [project]), project, () => {})
+    const runner = new LoopRunner({ job, table, orca, runner: new ExecFileRunner() })
+    runners.push(runner)
+    const watcher = new LoopWatcher({
+      runner, table: quick, job, delivery: { deliver: async (_session, text) => { told.push(text) } },
+      history: { actions: async where => (await records.reader()).read(where).actions }, home: () => job.plannedHome(),
+      adopt: () => {}, mainSession: () => undefined, warn: () => {},
+    })
+    let stop: (() => void) | undefined
+    let run: string | undefined
+    let operator: string | undefined
+    writeFileSync(policy, planted)
+    writeFileSync(broken, '{"fixed": true,}\n')
+    try {
+      await runner.agree([EPICS[0]], 'main-live')
+      const started = await runner.start(EPICS[0])
+      run = started.run
+      expect(run, 'the run id showed in bmad-loop list').toBeDefined()
+      const helper = await runner.startHelper(
+        `The file helper-check.json in the project folder ${project} does not parse as JSON: it has a trailing comma. `
+        + 'Remove that comma so the file is valid JSON, and change nothing else.',
+      )
+      operator = join(helper.taskFile, '..')
+      expect(terminals(project).map(each => each.handle), 'the helper\'s tab is in Orca\'s list').toContain(helper.handle)
+      await expect(runner.startHelper('another task')).rejects.toThrow('Helper 1 is still at work')
+      stop = watcher.start()
+      await until(() => (existsSync(helper.resultFile) ? true : undefined), 900_000, 'the helper\'s result file')
+      await until(() => (runner.helperAtWork === undefined ? true : undefined), 60_000, 'the helper\'s tab closed')
+      expect(JSON.parse(readFileSync(broken, 'utf8'))).toEqual({ fixed: true })
+      expect(terminals(project).map(each => each.handle)).not.toContain(helper.handle)
+      const lines = jobLines(project, job.id)
+      expect(lines.filter(line => line.kind === 'session_start').map(line => line.summary)).toContain(helper.handle)
+      expect(lines.filter(line => line.kind === 'loop_command').map(line => line.summary)).toContain(`orca terminal close --terminal ${helper.handle} --tab`)
+      expect(told.some(text => text.startsWith('helper 1 finished'))).toBe(true)
+    } finally {
+      stop?.()
+      writeFileSync(policy, original)
+      rmSync(broken, { force: true })
+      if (run !== undefined) execFileSync('bmad-loop', ['stop', run], { cwd: project, encoding: 'utf8' })
+      await runner.finish().catch(() => {})
+      if (operator !== undefined) rmSync(operator, { recursive: true, force: true })
+      await job.stop()
+    }
+  }, 1_200_000)
 })

@@ -133,9 +133,25 @@ export class LoopWatcher {
   /**
    * One look at the open run. New pauses since the last look make one message: a `message_in` line and the same text in the main session. A finished
    * run is closed through `finish`, and the message carries what that did; a refused close is tried again at each later look, and told when it
-   * works. It never rejects.
+   * works. Then the helper at work, if any: once it is done its tab is closed and that is told as a message of its own. It never rejects.
    */
   async tick(): Promise<void> {
+    await this.lookAtRun()
+    await this.lookAtHelper()
+  }
+
+  /** Tells what `LoopRunner.helperLook` found: a helper that ended and whose tab was closed, or whose tab would not close. */
+  private async lookAtHelper(): Promise<void> {
+    if (this.stopped) return
+    let news
+    try { news = await this.options.runner.helperLook() } catch (error) {
+      this.once(`The loop watcher could not look at the helper: ${error instanceof LoopRefusal ? error.message : 'the look failed'}`)
+      return
+    }
+    if (news !== undefined && !this.stopped) await this.tell(news.text)
+  }
+
+  private async lookAtRun(): Promise<void> {
     let look
     try { look = await this.options.runner.look() } catch (error) {
       this.once(`The loop watcher could not look at the run: ${error instanceof LoopRefusal ? error.message : 'the look failed'}`)

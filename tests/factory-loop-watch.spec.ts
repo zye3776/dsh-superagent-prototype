@@ -21,8 +21,9 @@ const COMMANDS = `const ROWS = {
   'dry-run': ['bmad-loop', 'run', '--epic', '<epic>', '--dry-run'], cleanup: ['bmad-loop', 'cleanup'], repos: ['orca', 'repo', 'list', '--json'],
   stories: ['uv', 'run', '--no-cache', '_bmad/method/scripts/tickets.py', 'status', '<epic>'],
   run: ['bmad-loop', 'run', '--epic', '<epic>'], attach: ['bmad-loop', 'attach', '<run>'], close: ['orca', 'terminal', 'close', '--terminal', '<handle>', '--tab'],
+  helper: ['claude', '--permission-mode', 'default', 'Read the file operator-<run>/helper-<number>.md in the folder of epic <epic>, do what it says, write your result to helper-<number>-result.md beside it, and end.'],
 }
-const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/ }
+const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
 export class LoopCommands {
   static titleOf(command) { return 'bmad-loop ' + command.name }
@@ -30,14 +31,12 @@ export class LoopCommands {
   fill(name, values = {}) {
     const row = ROWS[name]
     if (row === undefined) refuse('"' + name + '" is not a command in the loop runner\\'s table')
-    const argv = row.map(arg => {
-      const place = /^<([a-z]+)>$/.exec(arg)?.[1]
-      if (place === undefined) return arg
+    const argv = row.map(arg => arg.replace(/<([a-z]+)>/g, (_mark, place) => {
       const value = values[place]
       if (typeof value !== 'string' || !PLACES[place].test(value)) refuse('The value for ' + place + ' is not a plain ' + place + ' name')
       return value
-    })
-    return { name, argv, tab: ['run', 'attach'].includes(name), values: { ...values } }
+    }))
+    return { name, argv, tab: ['run', 'attach', 'helper'].includes(name), values: { ...values } }
   }
   tabOpen(root, title, argv) { return ['orca', 'terminal', 'create', '--worktree', 'path:' + root, '--title', title, '--command', argv.join(' '), '--json'] }
 }
@@ -102,6 +101,8 @@ class World implements OrcaRunner {
   readonly state = new Map<string, Record<string, unknown>>()
   confirm = 0
   failing = new Set<string>()
+  /** Tabs closed by hand: closing them again answers as Orca does for a gone tab. */
+  gone = new Set<string>()
   private tabs = 0
   readonly project: string
   constructor(project: string) { this.project = project }
@@ -119,6 +120,7 @@ class World implements OrcaRunner {
     this.calls.push(line)
     const rest = args.join(' ')
     if (this.failing.has(rest)) return { ok: false, error: `${line} failed` }
+    if (this.gone.has(rest)) return { ok: false, error: 'terminal_handle_stale\nNext step: Terminal handles belong to the Orca server that issued them.' }
     const json = (value: unknown): OrcaRun => ({ ok: true, stdout: JSON.stringify(value) })
     if (program === '/bin/orca' && args[0] === 'terminal' && args[1] === 'create') {
       const epic = /^bmad-loop run --epic (\S+)$/.exec(args[args.indexOf('--command') + 1] ?? '')?.[1]
@@ -542,6 +544,61 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
     watcher.start()
     await poll()
     expect(timers.map(timer => timer.ms)).toEqual([5_000, 5_000])
+  })
+
+  describe('a helper (story 8.6)', () => {
+    const TASK = 'The file broken.json has a trailing comma. Fix it so it parses.'
+    beforeEach(() => { mkdirSync(join(project, '_bmad-output', 'initiative-x', 'tickets', 'epic-one'), { recursive: true }) })
+
+    it('closes the helper\'s tab once its result appears and tells the main session, as a message of its own', async () => {
+      const { job, runner, watcher } = boot()
+      await started(runner)
+      const helper = await runner.startHelper(TASK)
+      watcher.start()
+      await poll()
+      expect(delivery.told).toEqual([])
+      writeFileSync(helper.resultFile, 'Removed the trailing comma.')
+      await poll()
+      expect(delivery.told).toHaveLength(1)
+      expect(delivery.told[0]!.session).toBe('main-1')
+      expect(delivery.told[0]!.text).toMatch(/^helper 1 finished; its tab term_tab-\d+ is closed\. Its result .*:\nRemoved the trailing comma\.$/)
+      expect(job.news).toEqual([delivery.told[0]!.text])
+      expect(job.commands.at(-1)).toBe(`orca terminal close --terminal ${helper.handle} --tab`)
+      await poll()
+      expect(delivery.told).toHaveLength(1)
+    })
+
+    it('after a restart, knows the helper still at work: a second is refused, and its result still closes its tab', async () => {
+      const before = boot()
+      await started(before.runner)
+      const helper = await before.runner.startHelper(TASK)
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.helperAtWork).toMatchObject({ number: 1, handle: helper.handle, taskFile: helper.taskFile, resultFile: helper.resultFile })
+      await expect(after.runner.startHelper('another')).rejects.toThrow('Helper 1 is still at work')
+      writeFileSync(helper.resultFile, 'done')
+      after.watcher.start()
+      await poll()
+      expect(after.job.commands.at(-1)).toBe(`orca terminal close --terminal ${helper.handle} --tab`)
+      expect(after.runner.helperAtWork).toBeUndefined()
+      expect(delivery.told.at(-1)!.text).toContain('helper 1 finished')
+    })
+
+    it('after a restart, takes up no helper whose tab was already closed', async () => {
+      const before = boot()
+      await started(before.runner)
+      const helper = await before.runner.startHelper(TASK)
+      writeFileSync(helper.resultFile, 'done')
+      // The owner closed the helper's tab by hand: Orca finds it gone, and that counts as closed after a restart too.
+      world.gone.add(`terminal close --terminal ${helper.handle} --tab`)
+      await before.runner.helperLook()
+      expect(before.job.commands.at(-1)).toContain('(already closed)')
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.helperAtWork).toBeUndefined()
+      expect((await after.runner.startHelper('next')).number).toBe(2)
+    })
   })
 })
 

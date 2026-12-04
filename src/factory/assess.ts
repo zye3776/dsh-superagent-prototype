@@ -88,6 +88,8 @@ export class TempFactsShape {
  */
 export interface AssessRequest {
   request_id: string; project: string; session_id: string; temp?: TempFacts | null; context?: string; tier?: Tier | null; tier_rule?: string | null
+  /** The factory gate's hard-to-undo mark (factory story 8.10): one of five kinds, or `null`. */
+  hard_to_undo?: string | null
   [field: string]: unknown
 }
 /**

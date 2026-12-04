@@ -1,7 +1,8 @@
 /**
  * The super agent's main session, watched from DSH's own session events: which session it is, and which of its events are messages into or out of it.
  * DSH has no fixed main session: its web client opens sessions after DSH starts. So the main session is the first top-level session, not a judge, that
- * the owner writes in; the sessions opened after it, such as a review talk, are not part of the job and are not watched.
+ * the owner writes in, or, after a restart, the session the running batch was agreed in (`adopt`); the sessions opened after it, such as a review
+ * talk, are not part of the job and are not watched.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -30,6 +31,19 @@ export class MainSessionWatch {
   /** The newest text of the turn under way, by turn number. */
   private readonly replies = new Map<number, string>()
   constructor(private readonly job: MainSessionJob) {}
+
+  /** The main session's id, once the owner has written in it or it was adopted; `undefined` before. */
+  get mainSession(): string | undefined { return this.main }
+
+  /**
+   * Takes `id` as the main session when none is known yet: after a restart, the session the batch was agreed in (`LoopRunner.restore`), so the
+   * replies it gives to the loop watcher's news are recorded before the owner writes again. A main session already known is kept.
+   */
+  adopt(id: string): void {
+    if (this.main !== undefined) return
+    this.main = id
+    void this.job.noteMainSession(id)
+  }
 
   install(ctx: Pick<Context, 'on'>): void {
     ctx.on('session/event', (session, event) => { this.observe(session, event) })

@@ -1,13 +1,14 @@
 /**
  * The job of one run of the factory plugin: from when DSH starts the plugin until it stops it. `FactoryJob` holds the job's `job_id` and is the one
  * caller of `JobRecorder` in the plugin. The plugin's own code calls it at each place the super agent acts: the `/assess` route after a decision
- * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), and the plugin's cleanup (`stop`). The calls for a started or
- * steered session and a technical fork's answer are ready for the stories that will make them.
+ * (`answered`), the main session's watcher for each message (`messageIn`, `messageOut`), the loop watcher for a run's news (`messageIn`), the loop runner for an agreed batch, each command it runs and each tab
+ * it opens (`batchAgreed`, `batchStopped`, `loopCommand`, `sessionStarted`, `loop.ts`), and the plugin's cleanup (`stop`). The calls for a steered session and a
+ * technical fork's answer are ready for the stories that will make them.
  * This file imports only Node's own modules and `records.ts`, and uses only TypeScript that Node can strip (no constructor parameter properties),
  * so a test can run it in a process of its own with plain Node straight from source.
  */
 import { randomUUID } from 'node:crypto'
-import { RecordsRefusal, type JobLogKind, type JobRecorder, type JobStep } from './records.ts'
+import { RecordsRefusal, type JobLogKind, type JobRecorder, type JobStep, type LoopDecision } from './records.ts'
 
 /** What `/assess` tells the job about one decision it wrote. `seconds` is the time the judge took. */
 export interface JobAnswer { project: string; requestId: string; decisionId: string; decision: string; tokens?: number; seconds?: number }
@@ -16,6 +17,8 @@ export interface JobAnswer { project: string; requestId: string; decisionId: str
  * one, written as `v<N>`; `undefined` when there is none. It never rejects.
  */
 export interface JobGuideline { versionOf(sessionId?: string): Promise<string | undefined> }
+/** Appends a loop decision to `loop-decisions.jsonl` (`LoopDecisionWriter` in `records.ts`); rejects with `RecordsRefusal` when nothing was written. */
+export interface JobLoopDecisions { write(line: LoopDecision): Promise<string> }
 
 /**
  * Represents one job and writes its lines to the job log, in the order they are asked for, each through one promise chain.
@@ -43,8 +46,13 @@ export class FactoryJob {
   private home: string | undefined
   private mainSession: string | undefined
   private readonly warned = new Set<string>()
-  constructor(recorder: JobRecorder, folder: string | undefined, warn: (message: string) => void, newId: () => string = randomUUID, guideline?: JobGuideline) {
+  private readonly decisions: JobLoopDecisions | undefined
+  constructor(
+    recorder: JobRecorder, folder: string | undefined, warn: (message: string) => void, newId: () => string = randomUUID, guideline?: JobGuideline,
+    decisions?: JobLoopDecisions,
+  ) {
     this.recorder = recorder
+    this.decisions = decisions
     this.guideline = guideline
     this.startVersion = FactoryJob.read(() => guideline?.versionOf())
     this.folder = folder
@@ -70,9 +78,40 @@ export class FactoryJob {
   messageOut(to: string, text: string): Promise<void> {
     return this.message(text, { kind: 'message_out', from: FactoryJob.SUPER_AGENT, to })
   }
-  /** A session the super agent started in `project`; `ref` is its `orca_id` in `starts.jsonl`. */
-  sessionStarted(project: string, orcaId: string, summary: string): Promise<void> {
-    return this.step({ kind: 'session_start', project, summary, ref: orcaId })
+  /** A tab or session the super agent started in `project`: `handle` is the Orca handle it got, which is the line's summary (AD-5). */
+  sessionStarted(project: string, handle: string): Promise<void> {
+    return this.step({ kind: 'session_start', project, summary: handle })
+  }
+  /**
+   * The batch the owner agreed for `project`: the epic slugs in their agreed order, which are the line's summary. `sessionId` is the main session it
+   * was agreed in, which the loop watcher wakes with a run's news, also after a restart (`loopwatch.ts`).
+   */
+  batchAgreed(project: string, epics: readonly string[], sessionId?: string): Promise<void> {
+    return this.step({ kind: 'batch_agreed', project, summary: epics.join(', '), dshSessionId: sessionId })
+  }
+  /** The owner ended the batch of `project`: no further epic of it starts. `summary` says which batch. */
+  batchStopped(project: string, summary: string): Promise<void> {
+    return this.step({ kind: 'batch_stopped', project, summary })
+  }
+  /** A command the loop runner ran in `project`, as it was run; `ms` is how long it took. */
+  loopCommand(project: string, command: string, ms?: number): Promise<void> {
+    return this.step({ kind: 'loop_command', project, summary: command, ms })
+  }
+  /**
+   * The project the job's own lines go to, the listed project DSH was started in, once `job_start` is written; `undefined` when there is none. It
+   * starts the job when it has not started yet.
+   */
+  async homeProject(): Promise<string | undefined> {
+    await this.enqueue(async () => {})
+    return this.home
+  }
+  /**
+   * The project the job's own lines go to, without starting the job: the one `job_start` went to once it is written, else the one it would go to.
+   * The loop watcher reads the job log there when DSH starts, before the main session is known, so `job_start` can still carry that session.
+   */
+  plannedHome(): string | undefined {
+    if (this.started) return this.home
+    try { return this.folder === undefined ? undefined : this.recorder.homeOf(this.folder) } catch { return undefined }
   }
   /** A message the super agent sent to steer a running session in `project`. */
   sessionSteered(project: string, summary: string): Promise<void> {
@@ -81,6 +120,27 @@ export class FactoryJob {
   /** A technical fork the super agent answered in `project`; `ref` is the decision's id. */
   forkAnswered(project: string, decisionId: string, summary: string): Promise<void> {
     return this.step({ kind: 'fork_answer', project, summary, ref: decisionId })
+  }
+  /**
+   * A loop blocker the super agent decided (AD-12): the decision's own line in `loop-decisions.jsonl` first, then one `loop_decision` job log line
+   * whose `ref` is its id. Unlike the other calls this one rejects, with `RecordsRefusal`, when the decision line was not written: the loop runner then
+   * runs nothing for it. The job log line that follows is warned about, like any other, when it fails.
+   */
+  loopDecided(line: LoopDecision): Promise<void> {
+    const decisions = this.decisions
+    if (decisions === undefined) return Promise.reject(new RecordsRefusal(503, 'This job has no writer for loop decisions, so none is written'))
+    if (this.stopped) return Promise.reject(new RecordsRefusal(409, 'The job has stopped, so no loop decision is written'))
+    let failure: unknown
+    let written = false
+    const done = this.enqueue(async () => {
+      try { await decisions.write(line) } catch (error) { failure = error; return }
+      written = true
+      await this.recorded({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id, jobId: this.id })
+    })
+    return done.then(() => {
+      if (failure !== undefined) throw failure instanceof RecordsRefusal ? failure : new RecordsRefusal(503, 'The loop decision could not be appended')
+      if (!written) throw new RecordsRefusal(409, 'The job has stopped, so no loop decision is written')
+    })
   }
   /** Ends the job with `job_stop`. A second call, and every call after it, writes nothing. */
   stop(): Promise<void> {

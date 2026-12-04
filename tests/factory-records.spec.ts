@@ -68,7 +68,9 @@ it('builds the line of every kind from what its caller knows, stamped with the t
     { kind: 'fork_answer', project, jobId: 'job-1', summary: 'Chose the smaller fix.', ref: 'decision-2' },
     { kind: 'message_in', project, jobId: 'job-1', summary: `Can I push ${PLANTED}?`, from: 'worker', to: 'super agent' },
     { kind: 'message_out', project, jobId: 'job-1', summary: 'Not yet.', from: 'super agent', to: 'worker' },
-    { kind: 'session_start', project, jobId: 'job-1', summary: 'Started a worker.', ref: 'orca-7' },
+    { kind: 'session_start', project, jobId: 'job-1', summary: 'term_7a-1' },
+    { kind: 'batch_agreed', project, jobId: 'job-1', summary: 'epic-loop-sample' },
+    { kind: 'loop_command', project, jobId: 'job-1', summary: 'bmad-loop run --epic epic-loop-sample', ms: 40 },
     { kind: 'session_steer', project, jobId: 'job-1', summary: 'Told the worker to rerun the tests.' },
   ]
   const rec = recorder()

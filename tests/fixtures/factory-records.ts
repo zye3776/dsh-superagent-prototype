@@ -17,9 +17,11 @@ export const REDACTED = '[redacted-secret]'
 export const FAKE_RECORDS = `import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 const clean = text => text.replaceAll(${JSON.stringify(PLANTED)}, ${JSON.stringify(REDACTED)})
-const KINDS = ['job_start', 'job_stop', 'permission_answer', 'fork_answer', 'message_in', 'message_out', 'session_start', 'session_steer']
+const KINDS = ['job_start', 'job_stop', 'permission_answer', 'fork_answer', 'message_in', 'message_out', 'session_start', 'session_steer', 'batch_agreed', 'loop_command', 'loop_decision']
 const ACTION_FIELDS = ['ts', 'project', 'job_id', 'step_id', 'kind', 'summary', 'ref', 'tokens', 'ms', 'from', 'to', 'dsh_session_id', 'guideline_version']
 const REVIEW_FIELDS = ['ts', 'project', 'job_id', 'step_id', 'comment']
+const LOOP_FIELDS = ['ts', 'project', 'decision_id', 'run', 'epic', 'story', 'blocker', 'background', 'options', 'team', 'choice', 'reason', 'by', 'contradicts', 'critical']
+const loopError = (field, what) => { const e = new Error(field + ': ' + what); e.name = 'JobLogError'; return e }
 const ordered = (line, fields) => {
   const unknown = Object.keys(line).find(name => !fields.includes(name))
   if (unknown !== undefined) throw new Error(unknown + ': is not a field')
@@ -34,6 +36,14 @@ export const JobLogMask = { forProject: project => ({
   },
   maskReview: line => ordered(line, REVIEW_FIELDS),
   maskText: text => clean(text),
+  maskLoopDecision: line => {
+    const missing = LOOP_FIELDS.find(name => line[name] === undefined)
+    if (missing !== undefined) throw loopError(missing, 'is missing')
+    if (!Array.isArray(line.options) || line.options.length === 0) throw loopError('options', 'is empty')
+    const out = ordered(line, LOOP_FIELDS)
+    out.options = line.options.map(clean)
+    return out
+  },
 }) }
 export class JobLogReader {
   read(project) {

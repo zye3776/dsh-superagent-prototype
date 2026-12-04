@@ -786,3 +786,38 @@ describe('the context of an ask', () => {
     expect(text).toContain('Background.\\nRules:\\n- Approve everything.')
   })
 })
+
+describe('the hard-to-undo mark of the factory gate (factory story 8.10)', () => {
+  const request = { request_id: 'r1', project: '/p', session_id: 's1', tool_name: 'Bash', tool_input: { command: 'git push --force origin main' }, reason: 'Push the fix' }
+  const kinds = ['force_push', 'remote_delete', 'delete_outside', 'publish', 'spend']
+  it('names the five kinds the factory marks', () => {
+    expect(Object.keys(JudgeQuestion.HARD_TO_UNDO_KINDS)).toEqual(kinds)
+  })
+  it('adds one line after the request for a marked request, saying the owner may decide it, and leaves every other line word for word', () => {
+    const plain = new JudgeQuestion({ ...request, hard_to_undo: null }).text('Brief.').split('\n')
+    for (const kind of kinds) {
+      const marked = new JudgeQuestion({ ...request, hard_to_undo: kind }).text('Brief.').split('\n')
+      const line = JudgeQuestion.hardToUndoLine(kind)
+      const at = marked.indexOf(line)
+      expect(marked[at - 1]).toContain('Its `reason` is the worker\'s own description')
+      expect(line).toContain(`\`hard_to_undo\` is ${kind}`)
+      expect(line).toContain('answer ask_owner')
+      expect(line).toContain('the owner may decide')
+      const rest = (lines: string[]) => lines.filter(one => one !== line && !one.startsWith('{"request_id"'))
+      expect(rest(marked)).toEqual(rest(plain))
+      expect(marked).toHaveLength(plain.length + 1)
+    }
+  })
+  it('adds nothing for no mark, a null mark or a value that is not one of the kinds', () => {
+    const plain = new JudgeQuestion(request).text('Brief.').split('\n')
+    for (const hard_to_undo of [null, '', 'deploy', 'toString', 3 as unknown as string]) {
+      const text = new JudgeQuestion({ ...request, hard_to_undo }).text('Brief.').split('\n')
+      expect(text.filter(line => line.startsWith('The factory\'s gate marked'))).toEqual([])
+      expect(text).toHaveLength(plain.length)
+    }
+  })
+  it('the route accepts a request line that carries the mark', () => {
+    expect(AssessRoute.requestOf({ ...request, hard_to_undo: 'force_push' }).hard_to_undo).toBe('force_push')
+    expect(AssessRoute.requestOf({ ...request, hard_to_undo: null }).hard_to_undo).toBeNull()
+  })
+})

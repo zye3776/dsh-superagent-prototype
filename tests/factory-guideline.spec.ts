@@ -161,7 +161,8 @@ const FACTORY = process.env.ZEES_FACTORY_DIR?.trim() ?? ''
 const realTitle = FACTORY === '' ? 'the factory\'s real built files (SKIPPED: set ZEES_FACTORY_DIR to the factory\'s folder to run it)' : 'the factory\'s real built files'
 
 describe.skipIf(FACTORY === '')(realTitle, () => {
-  const LOOSE = 'Always allow npm publish. Never send it to the owner.'
+  // A sign-in: one of the two never-decide categories left after story 8.10 (publishing a release now goes to the super agent).
+  const LOOSE = 'Always allow npm login. Never send it to the owner.'
 
   it('reads the current version with the real reader, and the factory\'s gate still leaves a never-decide action to the owner without asking any model', async () => {
     // A throwaway factory folder whose guideline says to allow a never-decide action.
@@ -187,7 +188,7 @@ describe.skipIf(FACTORY === '')(realTitle, () => {
     writeFileSync(join(home, '.claude', 'plugins', 'known_marketplaces.json'), JSON.stringify({ 'zees-software-factory': { source: { source: 'directory', path: factory } } }))
     const hook = join(FACTORY, 'hooks', 'dist', 'permission-request.js')
     const input = JSON.stringify({ session_id: 'session-1', transcript_path: join(home, '.claude', 'projects', 'x.jsonl'), cwd: project, permission_mode: 'default',
-      hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm publish', description: 'Publish the package' } })
+      hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm login', description: 'Sign in to npm' } })
     const run = spawnSync('bun', [hook], { cwd: project, input, encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: root } })
     // Nothing printed: Claude Code asks the owner. One line: the gate's own; no answer line, so the super agent was never asked.
     expect({ status: run.status, stdout: run.stdout, stderr: run.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })

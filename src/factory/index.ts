@@ -31,7 +31,9 @@ import { GuidelineSection } from './guideline.ts'
 import { FactoryJob } from './job.ts'
 import { FactoryGuardModule, JudgeSessions } from './judge.ts'
 import { MainSessionWatch } from './mainsession.ts'
-import { JobRecorder } from './records.ts'
+import { LoopRunner, LoopTable, LoopTools } from './loop.ts'
+import { DshSessionDelivery, LoopWatcher } from './loopwatch.ts'
+import { JobRecorder, LoopDecisionWriter } from './records.ts'
 import { ReviewPage, ReviewRoute } from './review.ts'
 import { FactoryRepoSave, GlabProgram, GuidelineSaver, RemoteGuidelineRecords, SaveBranchName, TrendReports } from './save.ts'
 import { ExecFileRunner, OrcaLauncher, ReviewTalks } from './talk.ts'
@@ -88,8 +90,23 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   // Before any session exists, so every agent DSH creates gets the guideline, judges included.
   const guideline = new GuidelineSection(records, warn)
   guideline.install(ctx)
-  const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) })
-  new MainSessionWatch(job).install(ctx)
+  const job = new FactoryJob(new JobRecorder(records, config.projects ?? []), folder, warn, undefined, { versionOf: id => guideline.jobVersion(id) },
+    new LoopDecisionWriter(records))
+  const watch = new MainSessionWatch(job)
+  watch.install(ctx)
+  // The loop runner (AD-12): the main session's agree_batch, start_loop, finish_loop and stop_batch tools, with the factory's built files beside the job log's.
+  const loopTable = LoopTable.beside(config.recordsModule)
+  const loop = new LoopRunner({ job, table: loopTable, orca: OrcaLauncher.find(config.review?.orca) })
+  // Without a working records module there is no job log to take up or report on; the plugin says so once elsewhere.
+  const loopHistory = { actions: async (project: string) => (await records.reader().catch(() => undefined))?.read(project).actions ?? [] }
+  new LoopTools(loop, id => id === watch.mainSession, id => id.startsWith(JudgeSessions.PREFIX), loopHistory).install(ctx)
+  // The loop watcher (AD-12, story 8.5): takes up a batch a restart left, then looks at the open run every loop.poll_seconds and tells the main session.
+  const loopWatcher = new LoopWatcher({
+    runner: loop, table: loopTable, job, delivery: new DshSessionDelivery(ctx.sessionController), warn,
+    history: loopHistory,
+    home: () => job.plannedHome(), adopt: id => { watch.adopt(id) }, mainSession: () => watch.mainSession,
+  })
+  ctx.effect(() => loopWatcher.start(), 'factory: loop watcher')
   ctx.effect(() => () => job.stop(), 'factory: job stop')
   const judges = new JudgeSessions(ctx, new FactoryGuardModule(config.guardModule))
   const tokens = new SharedTokenFile(config.tokenFile ?? SharedTokenFile.DEFAULT_PATH)
@@ -133,10 +150,11 @@ export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'
 export { FactoryJob, type JobAnswer, type JobGuideline } from './job.ts'
+export { LoopRefusal, LoopRunner, LoopTable, LoopTools, type FilledLoopCommand, type FinishedRun, type LoopCommandTable, type LoopJob, type LoopRunnerOptions, type StartedRun } from './loop.ts'
 export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
 export { DshSessionShelf, FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type SessionShelf, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'
 export {
-  FactoryRecordFile, FactoryRecordsModule, JobRecorder, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogKind, type JobLogLine, type JobsSource, type JobStep,
+  FactoryRecordFile, FactoryRecordsModule, JobRecorder, LoopDecisionWriter, RecordsRefusal, ReviewWriter, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogKind, type JobLogLine, type JobsSource, type JobStep,
   type ProjectJobs, type ReadJobLog, type RecordedJob, type RecordsMasker, type RecordsReader, type RecordsSource, type ReviewLine, type TrendReport, type StepAsked, type StepDetail,
   type StepOutcome, type StepSource, type StepWhy, type TimelineStep,
 } from './records.ts'

@@ -16,9 +16,11 @@ import { pathToFileURL } from 'node:url'
 
 /** What a job log line can say happened. The factory's `lib/jobLog` holds the list (`JobLogSchema.KINDS`); this type follows it. */
 export type JobLogKind = 'job_start' | 'job_stop' | 'permission_answer' | 'fork_answer' | 'message_in' | 'message_out' | 'session_start' | 'session_steer'
+  | 'batch_agreed' | 'batch_stopped' | 'loop_command' | 'loop_decision'
 /**
  * One line of `actions.jsonl`, the job log, in the shape the factory's `lib/jobLog` checks. Which optional fields a line may or must have depends on its kind:
- * `ref` on the two answer kinds and `session_start`, `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`.
+ * `ref` on the two answer kinds and on `loop_decision` (the decision's id in `loop-decisions.jsonl`), `from` and `to` on the two message kinds, `dsh_session_id` and `guideline_version` on `job_start`, and `dsh_session_id`
+ * on `batch_agreed` (the main session the batch was agreed in).
  */
 export interface JobLogLine {
   ts: string; project: string; job_id: string; step_id: string; kind: JobLogKind; summary: string
@@ -67,11 +69,40 @@ export type StepWhy =
 /** What happened after a request, read from the worker's transcript: it ran and succeeded or failed, was refused, the owner said no, or it cannot be told yet. */
 export interface StepOutcome { outcome: 'ran_ok' | 'ran_failed' | 'refused' | 'owner_no' | 'unknown'; tool_use_id: string | null; detail: string }
 /**
+ * One loop blocker the super agent, or the owner, decided while bmad-loop ran: a line of `loop-decisions.jsonl`. `story` is null for a blocker of the whole
+ * run; `team` is empty when the decision team did not meet; `contradicts` names the planning lines the choice goes against, empty when none. The shape is
+ * the factory's (`lib/jobLog`, `LoopDecisionLine`); this type follows it.
+ */
+export interface LoopDecision {
+  ts: string; project: string; decision_id: string; run: string; epic: string; story: string | null; blocker: string; background: string; options: string[]
+  team: { role: 'architect' | 'product_owner' | 'developer' | 'product_manager'; view: string }[]; choice: string; reason: string; by: 'super_agent' | 'owner'
+  contradicts: string[]; critical: boolean
+}
+/**
+ * How a loop decision line that waits for the owner starts its `choice` (story 8.9): the super agent wrote the question down for the owner and decided
+ * nothing. The owner's answer is a later line of its own, `by` the owner too, whose `choice` is their answer. The line's shape has no field that tells a
+ * wait from an answer, so this prefix does, for the loop runner, the review page and the review talk alike.
+ */
+export const LOOP_WAIT_PREFIX = 'Waits for the owner: '
+/** Whether `line` is a wait for the owner's answer, not a decision anybody took. */
+export function isOwnerWait(line: Pick<LoopDecision, 'by' | 'choice'>): boolean {
+  return line.by === 'owner' && line.choice.startsWith(LOOP_WAIT_PREFIX)
+}
+/** How the owner's answer to a wait starts its `reason`, naming the wait's id (story 8.9); the words the owner said follow. */
+export const LOOP_ANSWER_REASON = /^The owner answered in the session \(wait (\S+)\): /
+/** The id of the wait that `line` answers, when it is the owner's answer to one; `undefined` for any other line. */
+export function waitAnsweredBy(line: Pick<LoopDecision, 'by' | 'choice' | 'reason'>): string | undefined {
+  if (line.by !== 'owner' || isOwnerWait(line)) return undefined
+  return LOOP_ANSWER_REASON.exec(line.reason)?.[1]
+}
+/**
  * One step's detail as the factory's `StepDetailReader` gives it, read through the step's pointers from the records that hold each part. A part is `null`
- * when no record holds it for this step. The shape is the factory's (`lib/jobLog`, `StepDetail`); this type follows it.
+ * when no record holds it for this step. `loop` is set only on a `loop_decision` step whose decision was found; it is left out by a factory module built
+ * before the loop part existed, which reads the same as `null`. The shape is the factory's (`lib/jobLog`, `StepDetail`); this type follows it.
  */
 export interface StepDetail {
   asked: StepAsked | null; looked_at: { path: string; used: boolean }[] | null; why: StepWhy | null; next: StepOutcome | null; cost: { tokens: number; seconds: number } | null
+  loop?: LoopDecision | null
 }
 
 /**
@@ -84,6 +115,9 @@ export class RecordsRefusal extends Error {
   constructor(status: 409 | 503, message: string) { super(message); this.status = status }
 }
 
+/** The record files of `.factory/` this package appends to. */
+export type RecordFileName = 'actions.jsonl' | 'reviews.jsonl' | 'loop-decisions.jsonl'
+
 /**
  * Appends lines to one record file in a project's `.factory/` folder, and never rewrites or removes one.
  * It never creates `.factory/`: only the factory's own record writer does, so a project without the folder is refused.
@@ -95,9 +129,11 @@ export class FactoryRecordFile {
   static readonly FOLDER = '.factory'
   static readonly ACTIONS = 'actions.jsonl'
   static readonly REVIEWS = 'reviews.jsonl'
+  /** The loop decisions the super agent took while bmad-loop ran; only this fork writes it (the factory's `LoopDecisionSchema.FILE`). */
+  static readonly LOOP_DECISIONS = 'loop-decisions.jsonl'
   readonly project: string
-  readonly file: typeof FactoryRecordFile.ACTIONS | typeof FactoryRecordFile.REVIEWS
-  constructor(project: string, file: typeof FactoryRecordFile.ACTIONS | typeof FactoryRecordFile.REVIEWS) { this.project = project; this.file = file }
+  readonly file: RecordFileName
+  constructor(project: string, file: RecordFileName) { this.project = project; this.file = file }
   /** Whether the project has a real `.factory/` folder. lstat does not follow a symlink, so a link to a folder does not count as the folder. */
   static hasFolder(project: string): boolean {
     try { return lstatSync(join(project, FactoryRecordFile.FOLDER)).isDirectory() } catch { return false }
@@ -131,7 +167,11 @@ export class FactoryRecordFile {
  * `maskText` cleans one plain text with the same mask, for the review talk's files and the opening message of its link (`talk.ts`). It is optional so a
  * built file from before the review talk still masks comments; the review talk refuses to start without it.
  */
-export interface RecordsMasker { maskAction(line: JobLogLine): JobLogLine; maskReview(line: ReviewLine): ReviewLine; maskText?(text: string): string }
+export interface RecordsMasker {
+  maskAction(line: JobLogLine): JobLogLine; maskReview(line: ReviewLine): ReviewLine; maskText?(text: string): string
+  /** Checks and cleans a loop decision line; optional, as a factory module built before loop decisions has none, and then none is written. */
+  maskLoopDecision?(line: LoopDecision): LoopDecision
+}
 /** Reads one project's job log and comments. It skips what it cannot read and never throws. */
 export interface RecordsReader { read(project: string): ReadJobLog }
 /** Reads every listed project's records back as jobs, one entry per project in the order given. It skips what it cannot read and never throws. */
@@ -299,6 +339,11 @@ export class JobRecorder {
     try { warn(`No job_start line was written: ${reason}`) } catch { /* nothing more can be said */ }
     return undefined
   }
+  /** The project `start` would write the `job_start` line to for `folder`, without writing anything: a listed project with its `.factory/` folder. */
+  homeOf(folder: string): string | undefined {
+    const project = this.listed(folder)
+    return project !== undefined && FactoryRecordFile.hasFolder(project) ? project : undefined
+  }
   /** The listed project that `folder` is, or `undefined`. Compared as the system names each folder, so `/tmp/x` and `/private/tmp/x` are one folder on macOS. */
   private listed(folder: string): string | undefined {
     const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
@@ -322,5 +367,29 @@ export class ReviewWriter {
     catch { throw new RecordsRefusal(503, 'The comment could not be masked, so it is not written') }
     if (masked === null || typeof masked !== 'object' || Array.isArray(masked)) throw new RecordsRefusal(503, 'The comment could not be masked, so it is not written')
     return new FactoryRecordFile(line.project, FactoryRecordFile.REVIEWS).append(masked)
+  }
+}
+
+/**
+ * Appends one loop decision to its project's `loop-decisions.jsonl` (architecture AD-5, AD-12): checked and masked by the factory's
+ * `JobLogMask.maskLoopDecision` first, so a line that is not in the agreed shape is never written. The `loop_decision` job log line that points at it
+ * is `FactoryJob.loopDecided`'s, written after this one.
+ */
+export class LoopDecisionWriter {
+  private readonly records: Pick<RecordsSource, 'maskerFor'>
+  constructor(records: Pick<RecordsSource, 'maskerFor'>) { this.records = records }
+  /** Returns the exact text written, without its line break. Rejects with `RecordsRefusal`, and then nothing is written. */
+  async write(line: LoopDecision): Promise<string> {
+    const masker = await this.records.maskerFor(line.project)
+    if (typeof masker.maskLoopDecision !== 'function') throw new RecordsRefusal(503, 'The configured recordsModule cannot check a loop decision, so it is not written')
+    let masked: LoopDecision
+    try { masked = masker.maskLoopDecision(line) }
+    catch (error) {
+      // The factory's own check names the field that is wrong; its words quote no value.
+      const said = error instanceof Error && error.name === 'JobLogError' ? `: ${error.message}` : ''
+      throw new RecordsRefusal(503, `The loop decision is not in the agreed shape${said}, so it is not written`)
+    }
+    if (masked === null || typeof masked !== 'object' || Array.isArray(masked)) throw new RecordsRefusal(503, 'The loop decision could not be masked, so it is not written')
+    return new FactoryRecordFile(line.project, FactoryRecordFile.LOOP_DECISIONS).append(masked)
   }
 }

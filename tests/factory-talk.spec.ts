@@ -427,3 +427,30 @@ describe('GuidelineProposals', () => {
     expect(proposals.of(join(root, 'other'), 'job-1')).toBeUndefined()
   })
 })
+
+describe('TalkTexts and a loop decision', () => {
+  it('writes a loop decision into job.md as the page shows it: its marks, where it happened, each part and who took it', () => {
+    const decision = step({ ts: '2026-11-26T08:40:00.000Z', step_id: 'step-2', kind: 'loop_decision', ref: 'loop-1', summary: 'Decided: the spec names two settings files.' })
+    const detail: StepDetail = { ...NONE, asked: { kind: 'step', text: 'Decided.' }, loop: {
+      ts: '2026-11-26T08:40:00.000Z', project, decision_id: 'loop-1', run: '20261126-080000-a1b2', epic: 'epic-loop-sample', story: '8.4',
+      blocker: 'paused stage=escalation story=8.4', background: 'The tests need a second database.', options: ['One database.', 'Two databases.'],
+      team: [{ role: 'architect', view: 'Against AD-3.' }], choice: 'Waits for the owner: two databases, for this story only?', reason: 'The owner asked for it.', by: 'owner',
+      contradicts: ['architecture AD-3: one database'], critical: true,
+    } }
+    const text = new TalkTexts(ReviewPage).job(job({ steps: [step({}), decision] }), new Map([[decision, detail]]))
+    expect(text).toContain([
+      '### 2. 2026-11-26T08:40:00.000Z · Loop decision', 'Decided: the spec names two settings files.',
+      '- **Goes against planning: architecture AD-3: one database**', '- **Waits on the owner**', '- Run 20261126-080000-a1b2 · epic-loop-sample · story 8.4',
+      '- Blocker: paused stage=escalation story=8.4', '- Background: The tests need a second database.', '- Options weighed:', '  - One database.', '  - Two databases.',
+      '- The team\'s views:', '  - Architect: Against AD-3.', '- Choice: Waits for the owner: two databases, for this story only?', '- Reason: The owner asked for it.',
+      '- Taken by: The owner · judged critical', '- Cost: Not recorded',
+    ].join('\n'))
+    const mechanical = new TalkTexts(ReviewPage).job(job({ steps: [decision] }), new Map([[decision, { ...detail, loop: { ...detail.loop!, team: [], by: 'super_agent', contradicts: [], critical: false } }]]))
+    expect(mechanical).toContain(`- The team's views: ${ReviewPage.NO_TEAM}\n`)
+    expect(mechanical).not.toContain('Waits on the owner')
+    // The owner's answer is theirs too, but waits on nobody (story 8.9): no mark.
+    const answered = new TalkTexts(ReviewPage).job(job({ steps: [decision] }), new Map([[decision, { ...detail, loop: { ...detail.loop!, choice: 'Two databases, for this story only.' } }]]))
+    expect(answered).not.toContain('Waits on the owner')
+    expect(answered).toContain('- Taken by: The owner · judged critical')
+  })
+})

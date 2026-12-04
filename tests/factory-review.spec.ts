@@ -11,7 +11,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { JSDOM, VirtualConsole } from 'jsdom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as plugin from '../src/factory/index.ts'
-import { FactoryRecordFile, FactoryRecordsModule, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogLine, type ProjectJobs, type RecordedJob, type ReviewLine, type StepDetail, type StepSource, type TrendReport } from '../src/factory/records.ts'
+import { FactoryRecordFile, FactoryRecordsModule, type AutomaticAnswer, type GuidelineRead, type GuidelineSource, type GuidelineVersion, type JobLogLine, type LoopDecision, type ProjectJobs, type RecordedJob, type ReviewLine, type StepDetail, type StepSource, type TrendReport } from '../src/factory/records.ts'
 import { ReviewAccess, ReviewPage, ReviewRoute, ReviewSignIn, type GuidelineAnswerer, type SaveRun } from '../src/factory/review.ts'
 import type { GuidelineSaved } from '../src/factory/save.ts'
 import { OrcaLauncher, ReviewTalks, TalkComments, TalkFolder, type GuidelineProposal, type OrcaRun } from '../src/factory/talk.ts'
@@ -979,7 +979,12 @@ it('is wired into the plugin for Accept and the guideline: with review.saveBranc
   const { ctx } = pluginContext(registered, dsh)
   Object.assign(ctx, threads.ctx)
   const listeners: Record<string, (payload: { agent: unknown }) => Promise<unknown>> = {}
-  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => { listeners[name] = listener; return () => {} } })
+  // Every listener of an event runs, in the order they were added, as in DSH.
+  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => {
+    const before = listeners[name]
+    listeners[name] = async payload => { if (before !== undefined) await before(payload); return listener(payload) }
+    return () => {}
+  } })
   const root0 = TalkFolder.ROOT
   Object.assign(TalkFolder, { ROOT: talkRoot() })
   try { plugin.apply(ctx as never, plugin.Config({ projects: [project], tokenFile: tokenPath(), recordsModule: records, guardModule, review: { orca, glab, saveBranch: TRIAL } })) } finally { Object.assign(TalkFolder, { ROOT: root0 }) }
@@ -1062,7 +1067,12 @@ it('is wired into the plugin with review.saveBranch unset: the guideline is read
   const { ctx } = pluginContext(registered, dsh)
   Object.assign(ctx, threads.ctx)
   const listeners: Record<string, (payload: { agent: unknown }) => Promise<unknown>> = {}
-  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => { listeners[name] = listener; return () => {} } })
+  // Every listener of an event runs, in the order they were added, as in DSH.
+  Object.assign(ctx, { on: (name: string, listener: (payload: { agent: unknown }) => Promise<unknown>) => {
+    const before = listeners[name]
+    listeners[name] = async payload => { if (before !== undefined) await before(payload); return listener(payload) }
+    return () => {}
+  } })
   const root0 = TalkFolder.ROOT
   Object.assign(TalkFolder, { ROOT: talkRoot() })
   try { plugin.apply(ctx as never, plugin.Config({ projects: [project], tokenFile: tokenPath(), recordsModule: records, guardModule, review: { orca, glab } })) } finally { Object.assign(TalkFolder, { ROOT: root0 }) }
@@ -1271,6 +1281,94 @@ it('puts every text of a step\'s detail on the page as text, never as markup', (
     expect(page.querySelector('x')).toBeNull()
     expect(page.querySelector('aside.detail')!.textContent).toContain(mark)
   }
+})
+
+/** A loop decision the decision team met for, as the factory's `StepDetailReader` gives it from `loop-decisions.jsonl`. */
+const TEAM_DECISION: LoopDecision = {
+  ts: '2026-11-26T08:40:00.000Z', project, decision_id: 'loop-1', run: '20261126-080000-a1b2', epic: 'epic-loop-sample', story: '8.3',
+  blocker: 'paused stage=escalation story=8.3', background: 'The spec names two settings files; the architecture names one.',
+  options: ['Keep the user file only.', 'Read both files.'],
+  team: [{ role: 'architect', view: 'One file, as the architecture says.' }, { role: 'product_owner', view: 'One place to look.' },
+    { role: 'developer', view: 'Less code.' }, { role: 'product_manager', view: 'No requirement asks for two.' }],
+  choice: 'Keep the user file only.', reason: 'Every member and the guideline agree.', by: 'super_agent', contradicts: [], critical: false,
+}
+/** A job of the loop: the start, the agreed batch, a command, the run's tab, and a loop decision. */
+function loopSteps(): { job: RecordedJob; entry: ProjectJobs } {
+  const lines = [
+    action(),
+    action({ step_id: 'step-2', ts: '2026-11-26T08:10:00.000Z', kind: 'batch_agreed', summary: 'epic-loop-sample, epic-second-sample' }),
+    action({ step_id: 'step-3', ts: '2026-11-26T08:11:00.000Z', kind: 'loop_command', summary: 'bmad-loop run --epic epic-loop-sample', ms: 1200 }),
+    action({ step_id: 'step-4', ts: '2026-11-26T08:12:00.000Z', kind: 'session_start', summary: 'term_42ab-01' }),
+    action({ step_id: 'step-5', ts: '2026-11-26T08:40:00.000Z', kind: 'loop_decision', summary: 'Decided: the spec names two settings files.', ref: 'loop-1' }),
+  ]
+  const job: RecordedJob = { project, job_id: 'job-1', number: 1, started: lines[0]!.ts, stopped: null, last: lines[4]!.ts, reviews: [],
+    steps: lines.map(line => ({ automatic: false as const, ts: line.ts, line })) }
+  return { job, entry: { project, jobs: [job], outside: [] } }
+}
+const loopView = (step: number, detail: StepDetail) => {
+  const { job, entry } = loopSteps()
+  return dom(new ReviewPage('nonce').view({ projects: [entry], project: entry, job, outside: false, step: job.steps[step], detail }))
+}
+
+it('heads the batch, each command, the tab and each loop decision in the timeline by their kind, with their summaries', () => {
+  const page = loopView(4, { ...NONE, loop: TEAM_DECISION })
+  expect([...page.querySelectorAll('ol li')].map(row => [row.querySelector('strong')!.textContent, row.querySelector('div')!.textContent])).toEqual([
+    ['Job started', 'The first job started.'], ['Batch agreed', 'epic-loop-sample, epic-second-sample'], ['Loop command', 'bmad-loop run --epic epic-loop-sample'],
+    ['Session started', 'term_42ab-01'], ['Loop decision', 'Decided: the spec names two settings files.'],
+  ])
+  expect(page.querySelector('aside.detail h2')!.textContent).toMatch(/^Step detail · \d\d:\d\d · Loop decision$/)
+})
+
+it('lists a batch\'s epics in the agreed order in its detail', () => {
+  const page = loopView(1, { ...NONE, asked: { kind: 'step', text: 'epic-loop-sample, epic-second-sample' } })
+  expect(partsOf(page)[0]![0]).toBe('What was asked')
+  expect([...page.querySelectorAll('aside.detail .val ol li')].map(item => item.textContent)).toEqual(['epic-loop-sample', 'epic-second-sample'])
+  expect(page.querySelector('aside.detail .val p')!.textContent).toBe(ReviewPage.EPICS_IN_ORDER)
+})
+
+it('shows a loop decision\'s blocker, background, options, each member\'s view, choice, reason and who took it, and takes a comment on its step', () => {
+  const page = loopView(4, { ...NONE, asked: { kind: 'step', text: 'Decided.' }, loop: TEAM_DECISION })
+  expect(partsOf(page)).toEqual([
+    ['Blocker', 'paused stage=escalation story=8.3'],
+    ['Background', 'The spec names two settings files; the architecture names one.'],
+    ['Options weighed', 'Keep the user file only.Read both files.'],
+    ['The team\'s views', 'Architect: One file, as the architecture says.Product owner: One place to look.Developer: Less code.Product manager: No requirement asks for two.'],
+    ['Choice', 'Keep the user file only.'],
+    ['Reason', 'Every member and the guideline agree.'],
+    ['Taken by', 'The super agent'],
+    ['Cost', 'Not recorded'],
+  ])
+  expect(page.querySelector('aside.detail .meta')!.textContent).toBe('Run 20261126-080000-a1b2 · epic-loop-sample · story 8.3')
+  expect(page.querySelectorAll('aside.detail .mark').length).toBe(0)
+  const field = page.querySelector('aside.detail textarea')!
+  expect([field.getAttribute('data-step'), page.querySelector('aside.detail label')!.textContent]).toEqual(['step-5', ReviewPage.STEP_COMMENT])
+})
+
+it('says the team did not meet for a mechanical blocker, and marks a decision that goes against planning and waits on the owner', () => {
+  const mechanical = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, team: [], story: null } })
+  expect(partsOf(mechanical)[3]).toEqual(['The team\'s views', ReviewPage.NO_TEAM])
+  expect(mechanical.querySelector('aside.detail .meta')!.textContent).toBe('Run 20261126-080000-a1b2 · epic-loop-sample')
+  const owner = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, by: 'owner', choice: 'Waits for the owner: may the story keep its second database?', critical: true, contradicts: ['architecture AD-3: one database', 'prd R4'] } })
+  expect([...owner.querySelectorAll('aside.detail .mark')].map(mark => [mark.getAttribute('data-mark'), mark.textContent])).toEqual([
+    ['contradicts', 'Goes against planning: architecture AD-3: one database; prd R4'], ['owner', 'Waits on the owner'],
+  ])
+  expect(partsOf(owner).find(([label]) => label === 'Taken by')).toEqual(['Taken by', 'The owner · judged critical'])
+  // The owner's answer (story 8.9) is theirs too, but waits on nobody: no owner mark.
+  const answered = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, by: 'owner', choice: 'Keep it, for this story only.', critical: true } })
+  expect([...answered.querySelectorAll('aside.detail .mark')]).toEqual([])
+  expect(partsOf(answered).find(([label]) => label === 'Taken by')).toEqual(['Taken by', 'The owner · judged critical'])
+})
+
+it('shows a loop decision whose record was not found with the usual parts, and puts every text of a found one on the page as text', () => {
+  expect(partsOf(loopView(4, { ...NONE, asked: { kind: 'step', text: 'Decided.' }, loop: null })).map(([label]) => label))
+    .toEqual(['What was asked', 'Why', 'What it looked at', 'What happened next', 'Cost'])
+  const mark = '<x>'
+  const page = loopView(4, { ...NONE, loop: { ...TEAM_DECISION, run: mark, epic: mark, story: mark, blocker: mark, background: mark, options: [mark], team: [{ role: 'developer', view: mark }],
+    choice: mark, reason: mark, contradicts: [mark] } })
+  expect(page.querySelector('x')).toBeNull()
+  expect(page.querySelector('aside.detail')!.textContent).toContain(mark)
+  const batch = loopView(1, { ...NONE, asked: { kind: 'step', text: `${mark}, ${mark}` } })
+  expect([batch.querySelector('x'), batch.querySelectorAll('aside.detail .val ol li').length]).toEqual([null, 2])
 })
 
 it('serves a step\'s detail from the step reader at its address, and 404 for a step the job does not hold', async () => {

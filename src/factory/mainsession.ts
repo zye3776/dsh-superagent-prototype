@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { JudgeSessions } from './judge.ts'
+import type { OwnerMessages } from './loop.ts'
 
 /** What the watcher tells the job: the main session's id once, and each message in and out (`FactoryJob` in `job.ts`). */
 export interface MainSessionJob {
@@ -20,9 +21,13 @@ export interface MainSessionJob {
  * Watches every session event and passes the main session's messages to the job.
  * - Into it: a message the owner wrote (`source.kind` `user`) or a subagent's closing report (`subagent-settled`). The other kinds are context
  *   that DSH or a plugin adds to a turn, and are left out.
+ * - What the owner wrote is also kept, newest `KEPT` messages, in memory only: the loop runner records an owner's answer only from these
+ *   (`OwnerMessages`), so a message a plugin steered in, or words the model made up, never count as the owner's.
  * - Out of it: the reply of each turn, which is the turn's last assistant text, told when the turn ends. A step that only calls tools has no text.
  */
-export class MainSessionWatch {
+export class MainSessionWatch implements OwnerMessages {
+  /** How many of the owner's newest messages are kept for `typedSince`. */
+  static readonly KEPT = 50
   /** Who a message into the main session is from, by the kind of its source. */
   static readonly SENDERS: Readonly<Record<string, string>> = { 'user': 'owner', 'subagent-settled': 'subagent' }
   /** Whom the main session's replies go to. */
@@ -30,7 +35,14 @@ export class MainSessionWatch {
   private main: string | undefined
   /** The newest text of the turn under way, by turn number. */
   private readonly replies = new Map<number, string>()
-  constructor(private readonly job: MainSessionJob) {}
+  /** The owner's newest messages in the main session, oldest first, with the time each came in. */
+  private readonly typed: { at: number; text: string }[] = []
+  constructor(private readonly job: MainSessionJob, private readonly now: () => number = Date.now) {}
+
+  /** The texts the owner typed in the main session at or after `since`, oldest first. Kept in memory only: a restart of DSH empties them. */
+  typedSince(since: number): readonly string[] {
+    return this.typed.filter(message => message.at >= since).map(message => message.text)
+  }
 
   /** The main session's id, once the owner has written in it or it was adopted; `undefined` before. */
   get mainSession(): string | undefined { return this.main }
@@ -68,7 +80,13 @@ export class MainSessionWatch {
       void this.job.noteMainSession(session.id)
     }
     const from = typeof kind === 'string' ? MainSessionWatch.SENDERS[kind] : undefined
-    if (session.id === this.main && from !== undefined) void this.job.messageIn(from, MainSessionWatch.textOf(message.content))
+    if (session.id !== this.main || from === undefined) return
+    const text = MainSessionWatch.textOf(message.content)
+    if (kind === 'user') {
+      this.typed.push({ at: this.now(), text })
+      if (this.typed.length > MainSessionWatch.KEPT) this.typed.shift()
+    }
+    void this.job.messageIn(from, text)
   }
   /** Whether a session could be the main one: top-level, and not one of the factory's judges. */
   private static candidate(session: Session): boolean {

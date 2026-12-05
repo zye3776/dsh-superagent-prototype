@@ -96,7 +96,8 @@ it('keeps what the owner typed in the main session, by time, and nothing a plugi
   const watch = new MainSessionWatch(new NotedJob(), () => clock)
   watch.install(ctx)
   const emit = (from: ReturnType<typeof session>, event: SessionEvent) => { ctx.emit('session/event', from as unknown as Session, event) }
-  expect(watch.typedSince(0)).toEqual([])
+  const texts = (since: number) => watch.typedSince(since).map(message => message.text)
+  expect(texts(0)).toEqual([])
   emit(session('main-1'), user('Run the loop on epic one.'))
   clock = 200
   emit(session('main-1'), user('The run paused: answer for the owner.', 'dsh-superagent-factory'))
@@ -104,10 +105,12 @@ it('keeps what the owner typed in the main session, by time, and nothing a plugi
   emit(session('talk-2'), user('I build it myself.'))
   clock = 300
   emit(session('main-1'), user('Let the factory build it.'))
-  expect(watch.typedSince(0)).toEqual(['Run the loop on epic one.', 'Let the factory build it.'])
-  expect(watch.typedSince(200)).toEqual(['Let the factory build it.'])
-  expect(watch.typedSince(301)).toEqual([])
+  expect(texts(0)).toEqual(['Run the loop on epic one.', 'Let the factory build it.'])
+  expect(texts(200)).toEqual(['Let the factory build it.'])
+  expect(texts(301)).toEqual([])
   for (let count = 0; count < MainSessionWatch.KEPT; count++) emit(session('main-1'), user(`message ${count}`))
-  expect(watch.typedSince(0)).toHaveLength(MainSessionWatch.KEPT)
-  expect(watch.typedSince(0)[0]).toBe('message 0')
+  expect(texts(0)).toHaveLength(MainSessionWatch.KEPT)
+  expect(texts(0)[0]).toBe('message 0')
+  // Each message has an id of its own, so one can be told from another with the same words.
+  expect(new Set(watch.typedSince(0).map(message => message.id)).size).toBe(MainSessionWatch.KEPT)
 })

@@ -36,12 +36,13 @@ export class MainSessionWatch implements OwnerMessages {
   /** The newest text of the turn under way, by turn number. */
   private readonly replies = new Map<number, string>()
   /** The owner's newest messages in the main session, oldest first, with the time each came in. */
-  private readonly typed: { at: number; text: string }[] = []
+  private readonly typed: { id: number; at: number; text: string }[] = []
+  private typedCount = 0
   constructor(private readonly job: MainSessionJob, private readonly now: () => number = Date.now) {}
 
-  /** The texts the owner typed in the main session at or after `since`, oldest first. Kept in memory only: a restart of DSH empties them. */
-  typedSince(since: number): readonly string[] {
-    return this.typed.filter(message => message.at >= since).map(message => message.text)
+  /** The messages the owner typed in the main session at or after `since`, oldest first. Kept in memory only: a restart of DSH empties them. */
+  typedSince(since: number): readonly { id: number; text: string }[] {
+    return this.typed.filter(message => message.at >= since).map(({ id, text }) => ({ id, text }))
   }
 
   /** The main session's id, once the owner has written in it or it was adopted; `undefined` before. */
@@ -83,7 +84,7 @@ export class MainSessionWatch implements OwnerMessages {
     if (session.id !== this.main || from === undefined) return
     const text = MainSessionWatch.textOf(message.content)
     if (kind === 'user') {
-      this.typed.push({ at: this.now(), text })
+      this.typed.push({ id: ++this.typedCount, at: this.now(), text })
       if (this.typed.length > MainSessionWatch.KEPT) this.typed.shift()
     }
     void this.job.messageIn(from, text)

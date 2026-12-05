@@ -214,11 +214,11 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
   let clock = 0
   let ids = 0
   /** What the owner typed in the main session, with the fake clock's time. */
-  let typed: { at: number; text: string }[] = []
-  const owner = { typedSince: (since: number) => typed.filter(message => message.at >= since).map(message => message.text) }
-  const says = (text: string) => { typed.push({ at: clock, text }) }
+  let typed: { id: number; at: number; text: string }[] = []
+  const owner = { typedSince: (since: number) => typed.filter(message => message.at >= since).map(({ id, text }) => ({ id, text })) }
+  const says = (text: string) => { typed.push({ id: typed.length + 1, at: clock, text }) }
   /** The owner types `words` in the session, and the super agent records them as their answer. */
-  const answered = (who: LoopRunner, waitId: string, words: string, builder?: string) => { says(words); return who.answerOwner(waitId, words, builder) }
+  const answered = (who: LoopRunner, waitId: string, words: string) => { says(words); return who.answerOwner(waitId, words) }
   const make = (options: { orca?: string | undefined; table?: LoopTable } = {}) =>
     new LoopRunner({ job, table: options.table ?? table, orca: 'orca' in options ? options.orca : '/bin/orca', owner, runner: world, now: () => (clock += 5), sleep: async () => {}, newId: () => `id-${++ids}` })
 
@@ -1357,13 +1357,13 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           const decided = await runner.decide({ ...DECISION, story: '1.3' })
           await expect(runner.answerOwner(decided.decision_id, 'Yes.')).rejects.toThrow('No wait for the owner with that id')
           expect(job.decisions).toHaveLength(2)
-          const answer = await answered(runner, wait.decision_id, 'Yes, I build 1.3 myself; go on without it.', 'owner')
+          const answer = await answered(runner, wait.decision_id, 'Yes, I build it myself; go on without 1.3.')
           expect(answer).toMatchObject({
             run, epic: 'epic-one', story: '1.3', by: 'owner', critical: false, blocker: HITL.blocker, background: HITL.background, options: wait.options,
-            choice: 'Yes, I build 1.3 myself; go on without it.',
+            choice: 'Yes, I build it myself; go on without 1.3.',
           })
           expect(answer.decision_id).not.toBe(wait.decision_id)
-          expect(answer.reason).toBe(`The owner answered in the session (wait ${wait.decision_id}): The owner builds the story themselves. Yes, I build 1.3 myself; go on without it.`)
+          expect(answer.reason).toBe(`The owner answered in the session (wait ${wait.decision_id}): The owner builds the story themselves. Yes, I build it myself; go on without 1.3.`)
           expect(LoopRunner.builderOf(answer)).toBe('owner')
           expect(isOwnerWait(answer)).toBe(false)
           // An answer is no wait, so it cannot be answered again.
@@ -1373,7 +1373,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         it('carries a hitl answer out with the owner\'s words and the rule that marks the story theirs; other answers get no such rule', async () => {
           await atHitl()
           const wait = await runner.waitForOwner(HITL)
-          const answer = await answered(runner, wait.decision_id, 'I build it myself.', 'owner')
+          const answer = await answered(runner, wait.decision_id, 'I build it myself.')
           const helper = await runner.carryOut(answer.decision_id, 'Leave 1.3 to the owner.')
           const task = readFileSync(helper.taskFile, 'utf8')
           for (const part of ['the owner answered it in the super agent\'s session. Carry their answer out.', '- Choice: I build it myself.',
@@ -1391,58 +1391,104 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           expect(other).not.toContain('tickets.py mark')
         })
 
-        it('records as the owner\'s answer only words the owner typed in the session since the question, and nothing otherwise (F9)', async () => {
+        it('records as the owner\'s answer only one whole message the owner typed in the session since the question, and nothing otherwise (F9)', async () => {
           says('I build it myself.')
           await atHitl()
           const wait = await runner.waitForOwner(HITL)
-          const refused = 'The owner typed no such words in this session since the question was recorded, so nothing was recorded as their answer'
+          const refused = 'The owner typed no such message in this session since the question was recorded, so nothing was recorded as their answer'
           // Typed before the question was written down: it answers nothing.
-          await expect(runner.answerOwner(wait.decision_id, 'I build it myself.', 'owner')).rejects.toThrow(refused)
-          says('No,  let the factory\nbuild it. How far is epic two?')
-          // Words the owner did not type, and words cut out of the middle of theirs.
-          await expect(runner.answerOwner(wait.decision_id, 'Yes, I build it myself.', 'owner')).rejects.toThrow(refused)
-          await expect(runner.answerOwner(wait.decision_id, 'et the factory build it', 'factory')).rejects.toThrow(refused)
-          await expect(runner.answerOwner(wait.decision_id, 'let the fact', 'factory')).rejects.toThrow(refused)
+          await expect(runner.answerOwner(wait.decision_id, 'I build it myself.')).rejects.toThrow(refused)
+          says('Yes, start epic two after this one. How far is it?')
+          says('No,  the Factory\nbuilds it.')
+          // Words the owner did not type, and words cut out of a longer message of theirs: a "yes" about something else is no answer.
+          await expect(runner.answerOwner(wait.decision_id, 'I build it')).rejects.toThrow(refused)
+          await expect(runner.answerOwner(wait.decision_id, 'Yes')).rejects.toThrow(refused)
+          await expect(runner.answerOwner(wait.decision_id, 'Yes, start epic two after this one.')).rejects.toThrow(refused)
+          await expect(runner.answerOwner(wait.decision_id, 'the factory builds it')).rejects.toThrow(refused)
           // A runner that cannot see what the owner typed records no answer at all.
           const blind = new LoopRunner({ job, table, orca: '/bin/orca', runner: world, now: () => (clock += 5), sleep: async () => {}, newId: () => `id-${++ids}` })
           mkdirSync(join(project, '.factory'), { recursive: true })
           writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify(wait)}\n`)
           await blind.restore(project, { actions: async () => job.lines as never })
-          await expect(blind.answerOwner(wait.decision_id, 'let the factory build it', 'factory')).rejects.toThrow(refused)
+          await expect(blind.answerOwner(wait.decision_id, 'No, the factory builds it.')).rejects.toThrow(refused)
           expect(job.decisions).toEqual([wait])
-          // Their own words, whole, whatever the case and spacing.
-          const answer = await runner.answerOwner(wait.decision_id, 'no, let the factory build it.', 'factory')
-          expect(answer).toMatchObject({ by: 'owner', story: '1.3', choice: 'no, let the factory build it.' })
+          // Their whole message, whatever the case and spacing.
+          const answer = await runner.answerOwner(wait.decision_id, 'no, the factory builds it.')
+          expect(answer).toMatchObject({ by: 'owner', story: '1.3', choice: 'no, the factory builds it.' })
           expect(job.decisions).toEqual([wait, answer])
         })
 
-        it('needs to know who builds a hitl story by the owner\'s answer, and keeps it in the answer\'s reason (F10)', async () => {
+        it('takes one typed message as the answer to one question only (F9)', async () => {
           await atHitl()
           const wait = await runner.waitForOwner(HITL)
-          says('Let the factory build it.')
-          for (const builder of [undefined, null, '', 'nobody', 7]) {
-            await expect(runner.answerOwner(wait.decision_id, 'Let the factory build it.', builder)).rejects.toThrow('needs builder, one of owner, factory')
-          }
-          expect(job.decisions).toEqual([wait])
-          const answer = await runner.answerOwner(wait.decision_id, 'Let the factory build it.', 'factory')
-          expect(answer.reason).toBe(`The owner answered in the session (wait ${wait.decision_id}): The owner lets the factory build the story. Let the factory build it.`)
-          expect(LoopRunner.builderOf(answer)).toBe('factory')
-          expect(LoopRunner.builderOf(wait)).toBeUndefined()
-          // An answer on any other wait names no builder, whatever was given.
           const owed = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.2' })
-          const done = await answered(runner, owed.decision_id, 'I signed in.', 'owner')
-          expect(done.reason).toBe(`The owner answered in the session (wait ${owed.decision_id}): I signed in.`)
-          expect(LoopRunner.builderOf(done)).toBeUndefined()
+          says('I build it.')
+          const answer = await runner.answerOwner(wait.decision_id, 'I build it.')
+          await expect(runner.answerOwner(owed.decision_id, 'I build it.')).rejects.toThrow('not one already recorded as an answer')
+          expect(job.decisions).toEqual([wait, owed, answer])
+          // A message whose record failed was not used up, and one typed again counts again.
+          const second = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.1' })
+          says('Done.')
+          job.refuseDecisions = 'the records module is missing'
+          await expect(runner.answerOwner(owed.decision_id, 'Done.')).rejects.toThrow('The decision was not recorded')
+          job.refuseDecisions = undefined
+          expect(await runner.answerOwner(owed.decision_id, 'Done.')).toMatchObject({ story: '1.2', choice: 'Done.' })
+          await expect(runner.answerOwner(second.decision_id, 'Done.')).rejects.toThrow('not one already recorded as an answer')
+          says('Done.')
+          expect(await runner.answerOwner(second.decision_id, 'Done.')).toMatchObject({ story: '1.1', choice: 'Done.' })
         })
 
-        it('carries out "let the factory build it" by taking the hitl mark off, never by marking the story the owner\'s, and does not close the run for them (F10)', async () => {
+        it.each([
+          ['I build it.', 'owner'],
+          ['Yes, I  BUILD it myself; go on without 1.3.', 'owner'],
+          ['No. The factory builds it, please.', 'factory'],
+          ['Let the factory build it.', undefined],
+          ['Don\'t let the factory build it.', undefined],
+          ['I do not build it.', undefined],
+          ['Not the factory builds it.', undefined],
+          ['I don’t the factory builds it', undefined],
+          ['I build it, or the factory builds it.', undefined],
+          ['I build it. I build it.', undefined],
+          ['Maybe I rebuild it.', undefined],
+          ['Yes.', undefined],
+        ])('reads who builds a hitl story from the owner\'s typed message %j: %s (F10)', (message, builder) => {
+          expect(LoopRunner.builderIn(message)).toBe(builder)
+        })
+
+        it('takes who builds a hitl story from the owner\'s message, never from the super agent, and keeps it in the answer\'s reason (F10)', async () => {
+          await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const unclear = `The owner's message does not say who builds story 1.3, so nothing was recorded as their answer. Ask the owner to type one of these two phrases in their answer: "I build it" or "the factory builds it".`
+          for (const message of ['Let the factory build it.', 'Don\'t let the factory build it.', 'I do not build it.', 'Yes.']) {
+            says(message)
+            // A builder the super agent passes is not taken: the tool has no such field, and the runner no such argument.
+            await expect((runner.answerOwner as (...args: unknown[]) => Promise<unknown>)(wait.decision_id, message, 'factory')).rejects.toThrow(unclear)
+          }
+          expect(job.decisions).toEqual([wait])
+          const answer = await answered(runner, wait.decision_id, 'The factory builds it.')
+          expect(answer.reason).toBe(`The owner answered in the session (wait ${wait.decision_id}): The owner lets the factory build the story. The factory builds it.`)
+          expect(LoopRunner.builderOf(answer)).toBe('factory')
+          expect(LoopRunner.builderOf(wait)).toBeUndefined()
+          // An answer on any other wait names no builder, whatever its words.
+          const owed = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.2' })
+          const done = await answered(runner, owed.decision_id, 'I signed in, and I build it.')
+          expect(done.reason).toBe(`The owner answered in the session (wait ${owed.decision_id}): I signed in, and I build it.`)
+          expect(LoopRunner.builderOf(done)).toBeUndefined()
+          expect(LoopTools.ANSWER_PARAMETERS.properties).not.toHaveProperty('builder')
+        })
+
+        it('carries out "the factory builds it" by taking the hitl mark off, never by marking the story the owner\'s, and does not close the run for them (F10)', async () => {
           const run = await atHitl()
           const wait = await runner.waitForOwner(HITL)
-          const answer = await answered(runner, wait.decision_id, 'Let the factory build it.', 'factory')
+          const answer = await answered(runner, wait.decision_id, 'The factory builds it.')
           const helper = await runner.carryOut(answer.decision_id, 'Let bmad-loop build 1.3.')
           const task = readFileSync(helper.taskFile, 'utf8')
-          for (const part of ['Carry their answer out.', '- Choice: Let the factory build it.', 'The owner lets the factory build story 1.3: do not mark it theirs, and give it no assignee.',
-            `set \`hitl = false\` in the story's entry in ${join(epicFolder(), 'tickets', 'tickets.toml')}`, 'tickets.py status epic-one', 'Build nothing of the story yourself.']) {
+          const file = join(epicFolder(), 'tickets', 'tickets.toml')
+          for (const part of ['Carry their answer out.', '- Choice: The factory builds it.', 'The owner lets the factory build story 1.3: do not mark it theirs, and give it no assignee.',
+            `(1) Run \`git status --porcelain -- ${file}\`: when it prints anything, the file has a change that is not committed, so stop, change nothing`,
+            '(2) In that file, in the entry of story 1.3 only, change the value of `hitl` from `true` to `false`. Change nothing else, in this file or any other.',
+            '(3) Run `git diff` and check that exactly one line changed, that `hitl` line, in that one file', '(4) Commit only that file', 'tickets.py status epic-one',
+            'Build nothing of the story yourself.']) {
             expect(task).toContain(part)
           }
           expect(task).not.toContain('tickets.py mark')
@@ -1452,12 +1498,12 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           expect(await runner.clear(answer.decision_id, 'resume')).toMatchObject({ command: `bmad-loop resume ${run}`, moved: true })
           world.pause(run, 'ticket-tree', 'only tickets this run did not start stand in the way: 1.3 (in-progress)', '1.3')
           const calls = job.commands.length
-          await expect(runner.finish(answer.decision_id)).rejects.toThrow('The owner did not take story 1.3 for themselves by that answer, so the run is not closed for them')
+          await expect(runner.finish(answer.decision_id)).rejects.toThrow('The owner lets the factory build story 1.3 by that answer, so the run is not closed for them')
           expect(job.commands.length).toBe(calls)
           expect(runner.running).toHaveLength(1)
         })
 
-        it('refuses to carry out a hitl answer that does not say who builds the story, as one recorded before the builder was kept (F10)', async () => {
+        it('refuses to carry out, or close a run under, a hitl answer that does not say who builds the story, as one recorded before the builder was kept (F10)', async () => {
           await atHitl()
           const wait = await runner.waitForOwner(HITL)
           const old = { ...wait, decision_id: 'loop-old', choice: 'No, let the factory build it.', reason: `The owner answered in the session (wait ${wait.decision_id}): No, let the factory build it.` }
@@ -1466,8 +1512,9 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           job.lines.push({ kind: 'loop_decision', project, summary: `${old.blocker}: ${old.choice}`, ref: 'loop-old' })
           const fresh = make()
           await fresh.restore(project, { actions: async () => job.lines as never })
-          await expect(fresh.carryOut('loop-old', 'Leave 1.3 to the owner.')).rejects.toThrow('That answer does not say who builds story 1.3')
-          await expect(fresh.finish('loop-old')).rejects.toThrow('The owner did not take story 1.3 for themselves')
+          const said = 'That answer does not say who builds story 1.3: ask the owner again, record their answer with answer_owner, and act under the new id'
+          await expect(fresh.carryOut('loop-old', 'Leave 1.3 to the owner.')).rejects.toThrow(`${said}: nothing was carried out`)
+          await expect(fresh.finish('loop-old')).rejects.toThrow(`${said}: nothing was closed`)
           expect(existsSync(join(epicFolder(), `operator-${wait.run}`, 'helper-1.md'))).toBe(false)
         })
 
@@ -1477,7 +1524,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           const run = (await runner.start('epic-one')).run!
           world.pause(run, 'ticket-hitl', '1.3 is a hitl ticket', '1.3', [{ story_key: '1.1', phase: 'done' }, { story_key: '1.2', phase: 'done' }])
           const wait = await runner.waitForOwner(HITL)
-          const answer = await answered(runner, wait.decision_id, 'I build it myself.', 'owner')
+          const answer = await answered(runner, wait.decision_id, 'I build it myself.')
           const resumed = await runner.clear(answer.decision_id, 'resume')
           expect(resumed).toMatchObject({ command: `bmad-loop resume ${run}`, moved: true })
           // bmad-loop skips the story now marked the owner's and pauses with only it in its way.
@@ -1501,7 +1548,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         it('refuses to close for the owner a run still building, or under an answer that is no hitl answer, running nothing', async () => {
           const run = await atHitl()
           const wait = await runner.waitForOwner(HITL)
-          const answer = await answered(runner, wait.decision_id, 'I build it myself.', 'owner')
+          const answer = await answered(runner, wait.decision_id, 'I build it myself.')
           const owed = await runner.waitForOwner({ ...HITL, why: 'never-decide', story: '1.2' })
           const other = await answered(runner, owed.decision_id, 'Done.')
           const decided = await runner.decide({ ...DECISION, story: '1.3' })
@@ -1517,7 +1564,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         it('refuses to close for the owner a run paused for anything but their story alone, running nothing', async () => {
           const run = await atHitl()
           const wait = await runner.waitForOwner(HITL)
-          const answer = await answered(runner, wait.decision_id, 'I build it myself.', 'owner')
+          const answer = await answered(runner, wait.decision_id, 'I build it myself.')
           const calls = job.commands.length
           // Still at the hitl pause, before the story was marked theirs and the run resumed.
           await expect(runner.finish(answer.decision_id)).rejects.toThrow(`The run ${run} of epic-one is not paused with only story 1.3 left (paused at ticket-hitl, story 1.3)`)
@@ -1535,7 +1582,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify({ ...wait, decision_id: 'loop-other' })}\n${JSON.stringify(wait)}\n`)
           const fresh = make()
           await fresh.restore(project, { actions: async () => job.lines as never })
-          const answer = await answered(fresh, wait.decision_id, 'I build it myself.', 'owner')
+          const answer = await answered(fresh, wait.decision_id, 'I build it myself.')
           expect(answer).toMatchObject({ story: '1.3', by: 'owner', choice: 'I build it myself.' })
           const helper = await fresh.carryOut(answer.decision_id, 'Leave 1.3 to the owner.')
           expect(readFileSync(helper.taskFile, 'utf8')).toContain('tickets.py mark epic-one 1.3 in-progress --assignee owner')
@@ -1565,11 +1612,11 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           expect(await tools.answerOwner('other', { wait_id: 'x', answer: 'y' })).toBe(LoopTools.NOT_MAIN)
           expect(job.decisions).toEqual([])
           const said = await tools.waitForOwner('main-1', HITL)
-          expect(said).toBe(`Recorded as loop-id-1: Story 1.3 waits for the owner; nothing was cleared, and bmad-loop picks no further story of this epic until their answer is carried out. Tell the owner now, in this session, in plain words: ${HITL.question} When they answer here, record it with answer_owner, wait_id loop-id-1.\n${LoopTools.TELL_OWNER}`)
+          expect(said).toBe(`Recorded as loop-id-1: Story 1.3 waits for the owner; nothing was cleared, and bmad-loop picks no further story of this epic until their answer is carried out. Tell the owner now, in this session, in plain words: ${HITL.question} ${LoopRunner.ASK_PHRASE} When they answer here, record it with answer_owner, wait_id loop-id-1.\n${LoopTools.TELL_OWNER}`)
           expect(await tools.waitForOwner('main-1', { ...HITL, why: 'never-decide', story: '1.2' })).toContain('nothing was cleared, and the run goes on as far as bmad-loop lets it.')
-          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'Mine.', builder: 'owner' })).toMatch(/^Refused: The owner typed no such words in this session/)
-          says('Mine.')
-          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'Mine.', builder: 'owner' })).toBe(`The owner's answer is recorded as loop-id-3 for story 1.3. The owner builds it themselves. Carry it out with carry_out_decision under this id, then clear_blocker under it.\n${LoopTools.TELL_OWNER}`)
+          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'I build it.' })).toMatch(/^Refused: The owner typed no such message in this session/)
+          says('I build it.')
+          expect(await tools.answerOwner('main-1', { wait_id: 'loop-id-1', answer: 'I build it.' })).toBe(`The owner's answer is recorded as loop-id-3 for story 1.3. The owner builds it themselves. Carry it out with carry_out_decision under this id, then clear_blocker under it.\n${LoopTools.TELL_OWNER}`)
           expect(await tools.clear('main-1', { decision_id: 'loop-id-1', row: 'resume' })).toBe(`Refused: ${LoopRunner.WAITS}`)
           expect(await tools.finish('main-1', { owner_answer: 'loop-id-1' })).toBe(`Refused: ${LoopRunner.WAITS}`)
           expect(await tools.finish('main-1', { owner_answer: 'loop-made-up' })).toMatch(/^Refused: owner_answer must be the id answer_owner gave/)

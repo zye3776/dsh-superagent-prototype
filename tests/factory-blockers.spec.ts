@@ -52,7 +52,7 @@ describe('the blocker guide', () => {
     }
     expect(LoopBlockerGuide.HITL).toContain('bmad-loop picks no further story until then.')
     // What happens to the story follows the owner's answer (follow-up review F10).
-    for (const part of ['or let the factory build it?', 'Give answer_owner builder as they answered: owner or factory.', 'When they let the factory build it, the carry-out takes the story\'s hitl mark off and assigns it to nobody']) {
+    for (const part of ['or let the factory build it?', 'Ask them to answer with one of the two phrases wait_for_owner names: the factory reads who builds the story from their message.', 'When they let the factory build it, the carry-out takes the story\'s hitl mark off and assigns it to nobody']) {
       expect(LoopBlockerGuide.HITL).toContain(part)
     }
     expect(LoopBlockerGuide.acts(LoopBlockerGuide.HITL)).toBe(true)

@@ -200,8 +200,8 @@ export type StoryBuilder = 'owner' | 'factory'
 
 /** What the owner typed in the super agent's main session (`MainSessionWatch`): an owner's answer is recorded only from these. */
 export interface OwnerMessages {
-  /** The texts the owner typed in the main session at or after the time `since` (milliseconds), oldest first. */
-  typedSince(since: number): readonly string[]
+  /** The messages the owner typed in the main session at or after the time `since` (milliseconds), oldest first; `id` tells two apart. */
+  typedSince(since: number): readonly { id: number; text: string }[]
 }
 
 export interface LoopRunnerOptions {
@@ -368,6 +368,15 @@ export class LoopRunner {
     owner: 'The owner builds the story themselves.',
     factory: 'The owner lets the factory build the story.',
   }
+  /**
+   * The two phrases the owner is asked to answer a `hitl` question with: `answerOwner` reads who builds the story from the one their typed
+   * message holds, never from the super agent.
+   */
+  static readonly OWNER_PHRASES: Readonly<Record<StoryBuilder, string>> = { owner: 'I build it', factory: 'the factory builds it' }
+  /** The words that, right before one of `OWNER_PHRASES`, turn it into its opposite. */
+  static readonly NEGATIONS: readonly string[] = ['not', 'don\'t', 'dont']
+  /** How the owner is asked to answer a question on a `hitl` story. */
+  static readonly ASK_PHRASE = `Ask the owner to type one of these two phrases in their answer: "${LoopRunner.OWNER_PHRASES.owner}" or "${LoopRunner.OWNER_PHRASES.factory}".`
   /** The option a wait records when the super agent gave none. */
   static readonly OWNER_OPTION = 'The owner answers'
   /** The largest `loop-decisions.jsonl` that `lineOf` reads back after a restart. */
@@ -386,6 +395,8 @@ export class LoopRunner {
   private readonly decided = new Map<string, string>()
   /** The decisions taken in this session of DSH, whole, by id: `carryOut` hands one to its helper. */
   private readonly decisionLines = new Map<string, LoopDecision>()
+  /** The owner's typed messages (`OwnerMessages` ids) already recorded as an answer: one message answers one wait only. */
+  private readonly answeredWith = new Set<number>()
 
   private batch: readonly string[] | undefined
   /** The main session the batch was agreed in, which the loop watcher wakes with the run's news. */
@@ -484,8 +495,10 @@ export class LoopRunner {
         if (answer === undefined || wait === undefined || LoopRunner.whyOf(wait) !== 'hitl' || answer.story === null) {
           throw new LoopRefusal('owner_answer must be the id answer_owner gave the owner\'s answer on a hitl story of the open run, so nothing was closed')
         }
-        if (LoopRunner.builderOf(answer) !== 'owner') {
-          throw new LoopRefusal(`The owner did not take story ${answer.story} for themselves by that answer, so the run is not closed for them: nothing was closed`)
+        const builder = LoopRunner.builderOf(answer)
+        if (builder === undefined) throw new LoopRefusal(`${LoopRunner.noBuilder(answer.story)}: nothing was closed`)
+        if (builder !== 'owner') {
+          throw new LoopRefusal(`The owner lets the factory build story ${answer.story} by that answer, so the run is not closed for them: nothing was closed`)
         }
         ownerStory = answer.story
       }
@@ -938,9 +951,7 @@ export class LoopRunner {
       const wait = this.waitOf(line, live)
       // What happens to a story marked for a person follows the owner's answer: theirs, or the factory's to build.
       const builder = line.story !== null && wait !== undefined && LoopRunner.whyOf(wait) === 'hitl' ? LoopRunner.builderOf(line) ?? null : undefined
-      if (builder === null) {
-        throw new LoopRefusal(`That answer does not say who builds story ${line.story}: record the owner's answer again with answer_owner, builder set, then carry it out under the new id`)
-      }
+      if (builder === null) throw new LoopRefusal(`${LoopRunner.noBuilder(line.story!)}: nothing was carried out`)
       return this.openHelper('carry-out', name => LoopRunner.carryOutText(name, { line, task: words, epicFolder, marker, builder }))
     })
   }
@@ -1096,12 +1107,13 @@ export class LoopRunner {
    * Records the owner's answer, given in the dsh session, to the wait `waitId` of the open run: a line of its own, `by` the owner, with the wait's
    * run, epic, story, blocker, background, options, team and `critical`; its choice is the answer and its reason names the wait. The answer is then
    * a decision like any other: `carryOut` and `clear` act under its id.
-   * The answer must be words the owner typed in the main session since the wait was written (`OwnerMessages`): whole words of one of their
-   * messages, compared without case and spacing. For a wait on a `hitl` story `builder` says who builds the story by that answer, and the reason
-   * keeps it (`OWNER_BUILDS`); for any other wait it is left out of the line. Refused, with nothing written, for an id that is no wait of the open
-   * run, an empty answer, words the owner did not type, or a `hitl` answer without `builder`.
+   * The answer must be one whole message the owner typed in the main session since the wait was written (`OwnerMessages`), compared without
+   * case and spacing, and one that answered no other wait. For a wait on a `hitl` story, who builds the story is read from that message
+   * (`builderIn`: exactly one of `OWNER_PHRASES`, not negated) and the reason keeps it (`OWNER_BUILDS`); the super agent cannot give it. Refused,
+   * with nothing written, for an id that is no wait of the open run, an empty answer, words that are no such message, or a `hitl` answer whose
+   * message does not say who builds the story.
    */
-  answerOwner(waitId: unknown, answer: unknown, builder?: unknown): Promise<LoopDecision> {
+  answerOwner(waitId: unknown, answer: unknown): Promise<LoopDecision> {
     return this.serial(async () => {
       const live = this.openRun()
       const wait = this.lineOf(waitId, live)
@@ -1109,39 +1121,53 @@ export class LoopRunner {
         throw new LoopRefusal('No wait for the owner with that id was recorded for the open run: record the question first with wait_for_owner, then the answer under its id')
       }
       const words = LoopRunner.filled({ answer }, 'answer', 'The owner\'s answer is needed, in their words', LoopRunner.DECISION_CHARS, 'The owner\'s answer')
-      const typed = this.owner?.typedSince(Date.parse(wait.ts)) ?? []
-      if (!typed.some(message => LoopRunner.quotes(message, words))) {
-        throw new LoopRefusal('The owner typed no such words in this session since the question was recorded, so nothing was recorded as their answer:'
-          + ' give the answer exactly as they typed it, and when they have not answered here yet, ask them and wait')
+      const said = LoopRunner.plain(words)
+      const message = (this.owner?.typedSince(Date.parse(wait.ts)) ?? []).find(each => !this.answeredWith.has(each.id) && LoopRunner.plain(each.text) === said)
+      if (message === undefined) {
+        throw new LoopRefusal('The owner typed no such message in this session since the question was recorded, so nothing was recorded as their answer:'
+          + ' give one whole message of theirs exactly as they typed it, not a part of one, and not one already recorded as an answer.'
+          + ' When they have not answered here yet, ask them and wait')
       }
       let builds = ''
       if (wait.story !== null && LoopRunner.whyOf(wait) === 'hitl') {
-        if (typeof builder !== 'string' || !Object.hasOwn(LoopRunner.OWNER_BUILDS, builder)) {
-          throw new LoopRefusal(`The answer on a story marked for a person needs builder, one of ${Object.keys(LoopRunner.OWNER_BUILDS).join(', ')}:`
-            + ' owner when they build it themselves, factory when they let the factory build it. When their words do not say which, ask them')
+        const builder = LoopRunner.builderIn(message.text)
+        if (builder === undefined) {
+          throw new LoopRefusal(`The owner's message does not say who builds story ${wait.story}, so nothing was recorded as their answer. ${LoopRunner.ASK_PHRASE}`)
         }
-        builds = `${LoopRunner.OWNER_BUILDS[builder as StoryBuilder]} `
+        builds = `${LoopRunner.OWNER_BUILDS[builder]} `
       }
       const line: LoopDecision = {
         ...wait, ts: new Date(this.now()).toISOString(), decision_id: `loop-${this.newId()}`, choice: words,
         reason: LoopRunner.clip(`The owner answered in the session (wait ${wait.decision_id}): ${builds}${words}`, LoopRunner.DECISION_CHARS),
       }
-      return this.record(line, live)
+      const recorded = await this.record(line, live)
+      this.answeredWith.add(message.id)
+      return recorded
     })
   }
 
-  /** Whether `message`, a text the owner typed, holds `words` as whole words; case and spacing are not compared. */
-  private static quotes(message: string, words: string): boolean {
-    const plain = (text: string) => text.toLowerCase().split(/\s+/).filter(part => part !== '').join(' ')
-    const inner = (char: string | undefined) => char !== undefined && /[\p{L}\p{N}]/u.test(char)
-    const [whole, part] = [plain(message), plain(words)]
-    if (part === '') return false
-    for (let at = whole.indexOf(part); at !== -1; at = whole.indexOf(part, at + 1)) {
-      const cutsStart = inner(whole[at - 1]) && inner(part[0])
-      const cutsEnd = inner(whole[at + part.length]) && inner(part.at(-1))
-      if (!cutsStart && !cutsEnd) return true
-    }
-    return false
+  /** `text` as two texts are compared: lower case, one space between words, a curly apostrophe as a plain one. */
+  private static plain(text: string): string {
+    return text.toLowerCase().replaceAll('’', '\'').split(/\s+/).filter(part => part !== '').join(' ')
+  }
+
+  /**
+   * Who builds a `hitl` story by `message`, a text the owner typed: the builder whose phrase (`OWNER_PHRASES`) it holds as whole words.
+   * `undefined` when it holds neither phrase or both, or a negation (`NEGATIONS`) stands right before the phrase.
+   */
+  static builderIn(message: string): StoryBuilder | undefined {
+    const words = LoopRunner.plain(message).split(/[^\p{L}\p{N}']+/u).filter(word => word !== '')
+    const found = (Object.keys(LoopRunner.OWNER_PHRASES) as StoryBuilder[]).flatMap(builder => {
+      const phrase = LoopRunner.OWNER_PHRASES[builder].toLowerCase().split(' ')
+      const starts = words.flatMap((_word, at) => phrase.every((part, offset) => words[at + offset] === part) ? [at] : [])
+      return starts.map(at => ({ builder, negated: at > 0 && LoopRunner.NEGATIONS.includes(words[at - 1]!) }))
+    })
+    return found.length === 1 && !found[0]!.negated ? found[0]!.builder : undefined
+  }
+
+  /** The refusal, by `carryOut` and `finish`, of an answer on the `hitl` story `story` that names no builder, as one recorded before builders were kept. */
+  private static noBuilder(story: string): string {
+    return `That answer does not say who builds story ${story}: ask the owner again, record their answer with answer_owner, and act under the new id`
   }
 
   /** Writes `line` through the job (its line in `loop-decisions.jsonl`, then the `loop_decision` job log line) and keeps it for `clear` and `carryOut`. */
@@ -1804,7 +1830,7 @@ export class LoopRunner {
         `Mark story ${line.story} the owner's: \`uv run --no-cache _bmad/method/scripts/tickets.py mark ${name.epic} ${line.story} in-progress --assignee owner\`, then commit the plan file it names, and nothing else, with a message that says the story is left to the owner. bmad-loop then skips the story and builds what does not wait on it. Build nothing of the story yourself.`,
       ] : []),
       ...(given.builder === 'factory' ? [
-        `The owner lets the factory build story ${line.story}: do not mark it theirs, and give it no assignee. Take its hitl mark off instead, so bmad-loop builds it: set \`hitl = false\` in the story's entry in ${join(given.epicFolder, 'tickets', 'tickets.toml')}, and in the frontmatter of the story's own ticket file when it has one that sets \`hitl\`. Change nothing else in those files. Check with \`uv run --no-cache _bmad/method/scripts/tickets.py status ${name.epic}\` that the story no longer shows hitl, then commit the changed file or files, and nothing else, with a message that says the owner lets the factory build the story. Build nothing of the story yourself.`,
+        `The owner lets the factory build story ${line.story}: do not mark it theirs, and give it no assignee. Take its hitl mark off instead, so bmad-loop builds it, in these steps. (1) Run \`git status --porcelain -- ${join(given.epicFolder, 'tickets', 'tickets.toml')}\`: when it prints anything, the file has a change that is not committed, so stop, change nothing, and say so in your result. (2) In that file, in the entry of story ${line.story} only, change the value of \`hitl\` from \`true\` to \`false\`. Change nothing else, in this file or any other. (3) Run \`git diff\` and check that exactly one line changed, that \`hitl\` line, in that one file: when it shows anything else, undo your edit with \`git checkout -- <the file>\`, stop, and say so in your result. (4) Commit only that file (\`git commit <the file>\`) with a message that says the owner lets the factory build the story. (5) Run \`uv run --no-cache _bmad/method/scripts/tickets.py status ${name.epic}\` and say in your result whether the story still shows hitl. Build nothing of the story yourself.`,
       ] : []),
       `If the decision changes the story's spec, edit it where the re-drive will read it, by the rules of the \`bmad-loop-resolve\` skill (its SKILL.md: \`spec_reaches_the_redrive\`, \`redrive_base_ref\`, the special cases). The decision above is the answer that skill waits for from a person: do not ask anyone, and do not decide again. The run's state is in .bmad-loop/runs/${line.run}/.`,
       ...(given.marker === undefined ? [] : [
@@ -2004,11 +2030,13 @@ export class LoopTools {
     + ' the owner can answer without this session, the blocker, the background and the story. It is written to loop-decisions.jsonl by the owner,'
     + ' shows on the review page, and clears nothing: the run goes on as far as bmad-loop lets it (past a hitl story it picks nothing until the'
     + ' story is carried out as their answer says). Then tell the owner the'
-    + ' question in this session at once; when they answer here, record it with answer_owner. Nothing acts under the wait\'s own id.'
-  static readonly ANSWER_DESCRIPTION = 'Record the owner\'s answer, given in this session, to a question wait_for_owner wrote down: their words, exactly'
-    + ' as they typed them here after the question. The factory checks them against what the owner typed in this session and refuses words they'
-    + ' did not type: never answer for them, and when they have not answered yet, ask and wait. For a story marked hitl give builder too: owner'
-    + ' when they build it themselves, factory when they let the factory build it; ask them when their words do not say which.'
+    + ' question in this session at once, and for a hitl story ask them to answer with one of the two phrases the tool\'s answer names;'
+    + ' when they answer here, record it with answer_owner. Nothing acts under the wait\'s own id.'
+  static readonly ANSWER_DESCRIPTION = 'Record the owner\'s answer, given in this session, to a question wait_for_owner wrote down: one whole message'
+    + ' of theirs, exactly as they typed it here after the question, not a part of one. The factory checks it against what the owner typed in this'
+    + ' session and refuses anything else, and a message already recorded as an answer: never answer for them, and when they have not answered'
+    + ' yet, ask and wait. For a story marked hitl the factory reads who builds it from their message, which must hold one of the two phrases'
+    + ` "${LoopRunner.OWNER_PHRASES.owner}" or "${LoopRunner.OWNER_PHRASES.factory}"; when it is refused, ask them to type one of the two.`
     + ' It is written to loop-decisions.jsonl as the owner\'s decision, and the story goes on: carry it out with carry_out_decision under'
     + ' the answer\'s id (for a hitl story the helper marks the story the owner\'s, or takes its hitl mark off so the factory builds it, as they'
     + ' answered), then clear_blocker under it (resume for a hitl story,'
@@ -2033,8 +2061,7 @@ export class LoopTools {
     type: 'object',
     properties: {
       wait_id: { type: 'string', description: 'The id wait_for_owner gave the question.' },
-      answer: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The owner\'s answer, exactly as they typed it in this session.' },
-      builder: { type: 'string', enum: ['owner', 'factory'], description: 'Only for a story marked hitl: who builds it by the owner\'s answer, the owner themselves or the factory.' },
+      answer: { type: 'string', minLength: 1, maxLength: LoopRunner.DECISION_CHARS, description: 'The owner\'s answer: one whole message of theirs, exactly as they typed it in this session.' },
     },
     required: ['wait_id', 'answer'],
     additionalProperties: false,
@@ -2227,6 +2254,7 @@ export class LoopTools {
         : 'the run goes on as far as bmad-loop lets it'
       return LoopTools.news(`Recorded as ${line.decision_id}: ${what} waits for the owner; nothing was cleared, and ${goesOn}.`
         + ` Tell the owner now, in this session, in plain words: ${line.choice.slice(LOOP_WAIT_PREFIX.length)}`
+        + (LoopRunner.whyOf(line) === 'hitl' && line.story !== null ? ` ${LoopRunner.ASK_PHRASE}` : '')
         + ` When they answer here, record it with answer_owner, wait_id ${line.decision_id}.`)
     })
   }
@@ -2234,7 +2262,7 @@ export class LoopTools {
   async answerOwner(sessionId: string, args: unknown): Promise<string> {
     if (!this.isMain(sessionId)) return LoopTools.NOT_MAIN
     return LoopTools.answer(async () => {
-      const line = await this.runner.answerOwner(LoopTools.field(args, 'wait_id'), LoopTools.field(args, 'answer'), LoopTools.field(args, 'builder'))
+      const line = await this.runner.answerOwner(LoopTools.field(args, 'wait_id'), LoopTools.field(args, 'answer'))
       const builder = LoopRunner.builderOf(line)
       const builds = builder === undefined ? '' : builder === 'owner' ? ' The owner builds it themselves.' : ' The factory builds it: it is not the owner\'s.'
       return LoopTools.news(`The owner's answer is recorded as ${line.decision_id}${line.story === null ? '' : ` for story ${line.story}`}.${builds}`

@@ -50,7 +50,7 @@ export class LoopBlockerGuide {
     + ' answer (`bmad-loop decisions` asks for it). Then read_run status, and clear_blocker row resume only if the run is still paused.'
   static readonly HITL = 'A ticket marked for a person (human in the loop): the owner\'s, not yours or the team\'s. read_run status, then'
     + ' wait_for_owner with why hitl, the story and the question: will they build it themselves, or let the factory build it? bmad-loop picks no'
-    + ' further story until then. ' + LoopBlockerGuide.OWNER + ' Give answer_owner builder as they answered: owner or factory. When they build'
+    + ' further story until then. ' + LoopBlockerGuide.OWNER + ' Ask them to answer with one of the two phrases wait_for_owner names: the factory reads who builds the story from their message. When they build'
     + ' it themselves, the carry-out of'
     + ' their answer marks the story theirs; then clear_blocker row resume, and bmad-loop builds what does not wait on it. When the run then pauses'
     + ' at ticket-tree because only tickets it did not start are left, and those are the owner\'s, finish_loop with owner_answer set to the answer\'s'

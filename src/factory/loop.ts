@@ -370,13 +370,11 @@ export class LoopRunner {
   }
   /**
    * The two phrases the owner is asked to answer a `hitl` question with: `answerOwner` reads who builds the story from the one their typed
-   * message holds, never from the super agent.
+   * message is, never from the super agent.
    */
   static readonly OWNER_PHRASES: Readonly<Record<StoryBuilder, string>> = { owner: 'I build it', factory: 'the factory builds it' }
-  /** The words that, right before one of `OWNER_PHRASES`, turn it into its opposite. */
-  static readonly NEGATIONS: readonly string[] = ['not', 'don\'t', 'dont']
   /** How the owner is asked to answer a question on a `hitl` story. */
-  static readonly ASK_PHRASE = `Ask the owner to type one of these two phrases in their answer: "${LoopRunner.OWNER_PHRASES.owner}" or "${LoopRunner.OWNER_PHRASES.factory}".`
+  static readonly ASK_PHRASE = `Ask the owner to type one of these two phrases alone, as their whole message: "${LoopRunner.OWNER_PHRASES.owner}" or "${LoopRunner.OWNER_PHRASES.factory}".`
   /** The option a wait records when the super agent gave none. */
   static readonly OWNER_OPTION = 'The owner answers'
   /** The largest `loop-decisions.jsonl` that `lineOf` reads back after a restart. */
@@ -1109,8 +1107,8 @@ export class LoopRunner {
    * a decision like any other: `carryOut` and `clear` act under its id.
    * The answer must be one whole message the owner typed in the main session since the wait was written (`OwnerMessages`), compared without
    * case and spacing, and one that answered no other wait. For a wait on a `hitl` story, who builds the story is read from that message
-   * (`builderIn`: exactly one of `OWNER_PHRASES`, not negated) and the reason keeps it (`OWNER_BUILDS`); the super agent cannot give it. Refused,
-   * with nothing written, for an id that is no wait of the open run, an empty answer, words that are no such message, or a `hitl` answer whose
+   * (`builderIn`: the whole message is one of `OWNER_PHRASES`) and the reason keeps it (`OWNER_BUILDS`); the super agent cannot give it. Refused,
+   * with nothing written, for an id that is no wait of the open run, an empty answer, one too long to record, words that are no such message, or a `hitl` answer whose
    * message does not say who builds the story.
    */
   answerOwner(waitId: unknown, answer: unknown): Promise<LoopDecision> {
@@ -1119,6 +1117,9 @@ export class LoopRunner {
       const wait = this.lineOf(waitId, live)
       if (wait === undefined || !isOwnerWait(wait)) {
         throw new LoopRefusal('No wait for the owner with that id was recorded for the open run: record the question first with wait_for_owner, then the answer under its id')
+      }
+      if (typeof answer === 'string' && answer.trim().length > LoopRunner.DECISION_CHARS) {
+        throw new LoopRefusal(`The owner's message is too long to record (more than ${LoopRunner.DECISION_CHARS} characters), so nothing was recorded as their answer: ask the owner to send a shorter message`)
       }
       const words = LoopRunner.filled({ answer }, 'answer', 'The owner\'s answer is needed, in their words', LoopRunner.DECISION_CHARS, 'The owner\'s answer')
       const said = LoopRunner.plain(words)
@@ -1152,17 +1153,13 @@ export class LoopRunner {
   }
 
   /**
-   * Who builds a `hitl` story by `message`, a text the owner typed: the builder whose phrase (`OWNER_PHRASES`) it holds as whole words.
-   * `undefined` when it holds neither phrase or both, or a negation (`NEGATIONS`) stands right before the phrase.
+   * Who builds a `hitl` story by `message`, a text the owner typed: the builder whose phrase (`OWNER_PHRASES`) is the whole message, whatever
+   * the case, the spacing and a `.` or `!` at its end. `undefined` for any other message: a phrase inside a question or a longer sentence names
+   * no builder.
    */
   static builderIn(message: string): StoryBuilder | undefined {
-    const words = LoopRunner.plain(message).split(/[^\p{L}\p{N}']+/u).filter(word => word !== '')
-    const found = (Object.keys(LoopRunner.OWNER_PHRASES) as StoryBuilder[]).flatMap(builder => {
-      const phrase = LoopRunner.OWNER_PHRASES[builder].toLowerCase().split(' ')
-      const starts = words.flatMap((_word, at) => phrase.every((part, offset) => words[at + offset] === part) ? [at] : [])
-      return starts.map(at => ({ builder, negated: at > 0 && LoopRunner.NEGATIONS.includes(words[at - 1]!) }))
-    })
-    return found.length === 1 && !found[0]!.negated ? found[0]!.builder : undefined
+    const said = LoopRunner.plain(message).replace(/[.!\s]+$/, '')
+    return (Object.keys(LoopRunner.OWNER_PHRASES) as StoryBuilder[]).find(builder => LoopRunner.OWNER_PHRASES[builder].toLowerCase() === said)
   }
 
   /** The refusal, by `carryOut` and `finish`, of an answer on the `hitl` story `story` that names no builder, as one recorded before builders were kept. */
@@ -1830,7 +1827,7 @@ export class LoopRunner {
         `Mark story ${line.story} the owner's: \`uv run --no-cache _bmad/method/scripts/tickets.py mark ${name.epic} ${line.story} in-progress --assignee owner\`, then commit the plan file it names, and nothing else, with a message that says the story is left to the owner. bmad-loop then skips the story and builds what does not wait on it. Build nothing of the story yourself.`,
       ] : []),
       ...(given.builder === 'factory' ? [
-        `The owner lets the factory build story ${line.story}: do not mark it theirs, and give it no assignee. Take its hitl mark off instead, so bmad-loop builds it, in these steps. (1) Run \`git status --porcelain -- ${join(given.epicFolder, 'tickets', 'tickets.toml')}\`: when it prints anything, the file has a change that is not committed, so stop, change nothing, and say so in your result. (2) In that file, in the entry of story ${line.story} only, change the value of \`hitl\` from \`true\` to \`false\`. Change nothing else, in this file or any other. (3) Run \`git diff\` and check that exactly one line changed, that \`hitl\` line, in that one file: when it shows anything else, undo your edit with \`git checkout -- <the file>\`, stop, and say so in your result. (4) Commit only that file (\`git commit <the file>\`) with a message that says the owner lets the factory build the story. (5) Run \`uv run --no-cache _bmad/method/scripts/tickets.py status ${name.epic}\` and say in your result whether the story still shows hitl. Build nothing of the story yourself.`,
+        `The owner lets the factory build story ${line.story}: do not mark it theirs, and give it no assignee. Take its hitl mark off instead, so bmad-loop builds it, in these steps. The files are ${join(given.epicFolder, 'tickets', 'tickets.toml')} and, when there is one whose frontmatter sets \`hitl\`, the story's own ticket file in that folder (the file whose frontmatter \`id\` is the story's, not its plan): a ticket file's \`hitl\` wins over the entry's, so both must say false. (1) Run \`git status --porcelain -- <the files>\`: when it prints anything, one of them has a change that is not committed, so stop, change nothing, and say so in your result. (2) Change only the value of \`hitl\` from \`true\` to \`false\`: in the entry of story ${line.story} in \`tickets.toml\`, and in the frontmatter of the ticket file when it sets \`hitl\`. Change nothing else, in these files or any other. (3) Run \`git diff -- <the files>\` and check that exactly those \`hitl\` lines changed, one in each file you edited, and nothing else: when it shows anything else, undo your edit with \`git checkout -- <the files>\`, stop, and say so in your result. (4) Commit only those files (\`git commit <the files>\`) with a message that says the owner lets the factory build the story. (5) Run \`uv run --no-cache _bmad/method/scripts/tickets.py status ${name.epic}\` and say in your result whether the story still shows hitl. Build nothing of the story yourself.`,
       ] : []),
       `If the decision changes the story's spec, edit it where the re-drive will read it, by the rules of the \`bmad-loop-resolve\` skill (its SKILL.md: \`spec_reaches_the_redrive\`, \`redrive_base_ref\`, the special cases). The decision above is the answer that skill waits for from a person: do not ask anyone, and do not decide again. The run's state is in .bmad-loop/runs/${line.run}/.`,
       ...(given.marker === undefined ? [] : [
@@ -2035,8 +2032,8 @@ export class LoopTools {
   static readonly ANSWER_DESCRIPTION = 'Record the owner\'s answer, given in this session, to a question wait_for_owner wrote down: one whole message'
     + ' of theirs, exactly as they typed it here after the question, not a part of one. The factory checks it against what the owner typed in this'
     + ' session and refuses anything else, and a message already recorded as an answer: never answer for them, and when they have not answered'
-    + ' yet, ask and wait. For a story marked hitl the factory reads who builds it from their message, which must hold one of the two phrases'
-    + ` "${LoopRunner.OWNER_PHRASES.owner}" or "${LoopRunner.OWNER_PHRASES.factory}"; when it is refused, ask them to type one of the two.`
+    + ' yet, ask and wait. For a story marked hitl the factory reads who builds it from their message, which must be one of the two phrases alone,'
+    + ` "${LoopRunner.OWNER_PHRASES.owner}" or "${LoopRunner.OWNER_PHRASES.factory}"; when it is refused, ask them to type one of the two as their whole message. A message of theirs too long to record is refused too: ask them for a shorter one.`
     + ' It is written to loop-decisions.jsonl as the owner\'s decision, and the story goes on: carry it out with carry_out_decision under'
     + ' the answer\'s id (for a hitl story the helper marks the story the owner\'s, or takes its hitl mark off so the factory builds it, as they'
     + ' answered), then clear_blocker under it (resume for a hitl story,'

@@ -89,3 +89,28 @@ it('writes no reply for a turn without text, and one reply per turn', () => {
   emit(main, turnEnd(2))
   expect(job.calls).toEqual(['main main-1', 'in owner: Go.', 'out owner: First line.\nSecond line.'])
 })
+
+it('keeps what the owner typed in the main session, by time, and nothing a plugin or a subagent put in or another session held', () => {
+  let clock = 100
+  const ctx = new Context()
+  const watch = new MainSessionWatch(new NotedJob(), () => clock)
+  watch.install(ctx)
+  const emit = (from: ReturnType<typeof session>, event: SessionEvent) => { ctx.emit('session/event', from as unknown as Session, event) }
+  const texts = (since: number) => watch.typedSince(since).map(message => message.text)
+  expect(texts(0)).toEqual([])
+  emit(session('main-1'), user('Run the loop on epic one.'))
+  clock = 200
+  emit(session('main-1'), user('The run paused: answer for the owner.', 'dsh-superagent-factory'))
+  emit(session('main-1'), user('The helper is done.', 'subagent-settled'))
+  emit(session('talk-2'), user('I build it myself.'))
+  clock = 300
+  emit(session('main-1'), user('Let the factory build it.'))
+  expect(texts(0)).toEqual(['Run the loop on epic one.', 'Let the factory build it.'])
+  expect(texts(200)).toEqual(['Let the factory build it.'])
+  expect(texts(301)).toEqual([])
+  for (let count = 0; count < MainSessionWatch.KEPT; count++) emit(session('main-1'), user(`message ${count}`))
+  expect(texts(0)).toHaveLength(MainSessionWatch.KEPT)
+  expect(texts(0)[0]).toBe('message 0')
+  // Each message has an id of its own, so one can be told from another with the same words.
+  expect(new Set(watch.typedSince(0).map(message => message.id)).size).toBe(MainSessionWatch.KEPT)
+})

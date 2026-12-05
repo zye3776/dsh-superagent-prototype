@@ -51,6 +51,10 @@ describe('the blocker guide', () => {
       expect(LoopBlockerGuide.OWNER).toContain(part)
     }
     expect(LoopBlockerGuide.HITL).toContain('bmad-loop picks no further story until then.')
+    // What happens to the story follows the owner's answer (follow-up review F10).
+    for (const part of ['or let the factory build it?', 'Ask them to answer with one of the two phrases wait_for_owner names: the factory reads who builds the story from their message.', 'When they let the factory build it, the carry-out takes the story\'s hitl mark off and assigns it to nobody']) {
+      expect(LoopBlockerGuide.HITL).toContain(part)
+    }
     expect(LoopBlockerGuide.acts(LoopBlockerGuide.HITL)).toBe(true)
     // The pause the hitl route ends in is told with the close, not only the team route (review 8-9-review-1 c1-1).
     const tree = guide.forPause({ kind: 'paused', story: '1.3', text: 'paused stage=ticket-tree story=1.3 reason=only tickets this run did not start stand in the way: 1.3 (in-progress)' })!

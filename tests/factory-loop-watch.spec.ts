@@ -724,6 +724,31 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       expect(after.runner.helperAtWork).toBeUndefined()
     })
 
+    it('after a restart, closes the tab of a helper whose files are gone, once, and a later restart does not find it again (review of F5)', async () => {
+      const before = boot()
+      await started(before.runner)
+      const helper = await before.runner.startHelper(TASK)
+      await before.runner.stop()
+      rmSync(join(project, '_bmad-output', 'initiative-x', 'tickets', 'epic-one'), { recursive: true })
+      const close = `orca terminal close --terminal ${helper.handle} --tab`
+      restartTimers()
+      const after = boot(before.job.lines, 'job-2')
+      await after.watcher.restore()
+      expect(after.runner.helperAtWork).toBeUndefined()
+      expect(world.calls.filter(call => call.endsWith(`terminal close --terminal ${helper.handle} --tab`))).toHaveLength(1)
+      expect(after.job.lines.filter(line => line.kind === 'loop_command' && line.summary === close)).toHaveLength(1)
+      const told = warnings.filter(warning => warning.includes('helper 1'))
+      expect(told).toHaveLength(1)
+      expect(told[0]).toContain(`helper 1 (tab ${helper.handle}) was not taken up again`)
+      expect(told[0]).toContain('its tab was closed')
+      warnings = []
+      restartTimers()
+      const later = boot(after.job.lines, 'job-3')
+      await later.watcher.restore()
+      expect(warnings).toEqual([])
+      expect(world.calls.filter(call => call.endsWith(`terminal close --terminal ${helper.handle} --tab`))).toHaveLength(1)
+    })
+
     it('after a restart, knows a team meeting at work as a meeting, and tells its end with the next step (story 8.8)', async () => {
       const before = boot()
       await started(before.runner)

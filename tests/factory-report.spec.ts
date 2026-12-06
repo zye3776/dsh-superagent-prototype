@@ -1,6 +1,6 @@
 /**
- * The report's text (story 8.12), built from sources given whole: the follow-up each contradicted line calls for, the merges read from bmad-loop's merge
- * subjects, what counts as this batch's, the open run's states, and the sections that say "none". The runner's reads are tested in factory-loop.spec.ts.
+ * The report's text (story 8.12), built from sources given whole: the follow-up each contradicted line calls for, the stories read from bmad-loop's merge
+ * subjects and its in-place story commits, what counts as this batch's, the open run's states, and the sections that say "none". The runner's reads are tested in factory-loop.spec.ts.
  */
 import { describe, expect, it } from 'vitest'
 import { LoopReport, type ReportSources } from '../src/factory/report.ts'
@@ -32,6 +32,50 @@ describe('the report', () => {
       .toEqual({ sha: 'abc', at: '2026-12-04T02:00:00+08:00', run: '20261204-024037-a41e', epic: 'epic-super-agent-runs-loops', story: '8.9' })
     for (const text of ['abc\t2026-12-04T02:00:00Z\tMerge branch \'main\' into x', 'abc\t2026-12-04T02:00:00Z', '', 'abc\t2026\tMerge bmad-loop/r/e into x'])
       expect(LoopReport.mergeOf(text)).toBeUndefined()
+  })
+
+  it.each([
+    ['story 3.1: implemented and reviewed via bmad-loop', '3.1'],
+    ['story 3.2: implemented via bmad-loop', '3.2'],
+    ['story 3.4: implemented and reviewed via bmad-loop (awaiting operator)', '3.4'],
+    ['story 3.5: implemented via bmad-loop (awaiting operator)', '3.5'],
+  ])('reads a story from bmad-loop\'s in-place commit subject: %s', (subject, story) => {
+    expect(LoopReport.mergeOf(`abc\t2026-12-04T02:00:00+08:00\t${subject}`)).toEqual({ sha: 'abc', at: '2026-12-04T02:00:00+08:00', story, inPlace: true })
+  })
+
+  it('reads nothing from a commit bmad-loop did not write', () => {
+    for (const subject of ['Fix the cache', 'story 3.1: tidy the tests', 'story 3.1: implemented and reviewed via bmad-loop, then amended', 'Revert "story 3.1: implemented via bmad-loop"', 'story : implemented via bmad-loop'])
+      expect(LoopReport.mergeOf(`abc\t2026-12-04T02:00:00Z\t${subject}`)).toBeUndefined()
+  })
+
+  it('counts an in-place story commit like a merge, for the one batch epic whose tickets have that story', () => {
+    const ticket = (ref: string, title: string) => ({ ref, title, status: '', state: 'planned', hitl: false })
+    const report = LoopReport.build(sources({
+      batch: ['epic-one', 'epic-two'],
+      epics: [
+        { epic: 'epic-one', tickets: [ticket('1.1', 'First'), ticket('1.2', 'Second'), ticket('9.9', 'Shared'), ticket('1.0', 'Before')] },
+        { epic: 'epic-two', tickets: [ticket('2.1', 'Other'), ticket('9.9', 'Shared too')] },
+        // An epic outside the batch does not make a story its own.
+        { epic: 'epic-three', tickets: [ticket('3.1', 'Outside')] },
+      ],
+      merges: [
+        { sha: 'f'.repeat(40), at: '2026-12-04T06:00:00+00:00', story: '3.1', inPlace: true },
+        { sha: 'e'.repeat(40), at: '2026-12-04T05:30:00+00:00', story: '7.7', inPlace: true },
+        { sha: 'd'.repeat(40), at: '2026-12-04T05:00:00+00:00', story: '9.9', inPlace: true },
+        { sha: 'c'.repeat(40), at: '2026-12-04T04:00:00+00:00', story: '1.1', inPlace: true },
+        { sha: 'b'.repeat(40), at: '2026-12-04T03:00:00+00:00', run: 'r1', epic: 'epic-two', story: '2.1' },
+        { sha: 'a'.repeat(40), at: '2026-12-04T02:00:00+00:00', story: '1.1', inPlace: true },
+        { sha: '9'.repeat(40), at: '2026-12-03T02:00:00+00:00', story: '1.0', inPlace: true },
+      ],
+    }))
+    // 1.1 counts once, in its first commit's place with its newer commit; 9.9 is in two batch epics, 7.7 in none, 3.1 only in an epic outside the batch, and 1.0 came before the batch.
+    expect(section(report.text, 'Built and merged:')).toEqual([
+      '- 1.1 of epic-one: First (commit ccccccc, 2026-12-04 04:00)',
+      '- 2.1 of epic-two: Other (merge bbbbbbb, 2026-12-04 03:00)',
+    ])
+    expect(report.figures.merged).toBe(2)
+    // A story committed in place is no longer left; the ones that did not count still are.
+    expect(section(report.text, 'Left:')).toEqual(['- 1.2 of epic-one: Second', '- 9.9 of epic-one: Shared', '- 1.0 of epic-one: Before', '- 9.9 of epic-two: Shared too', '- 3.1 of epic-three: Outside'])
   })
 
   it('counts only this batch\'s merges and decisions: its epics, since it was agreed, a story merged twice once', () => {

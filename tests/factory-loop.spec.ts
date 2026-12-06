@@ -26,7 +26,7 @@ const COMMANDS = `const ROWS = {
   'resolve-reverify': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--reverify'],
   'resolve-resume': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--no-interactive', '--resume'],
   'resolve-abandon': ['bmad-loop', 'resolve', '<run>', '--story', '<story>', '--abandon'], stop: ['bmad-loop', 'stop', '<run>'],
-  terminals: ['orca', 'terminal', 'list', '--json'], merges: ['git', 'log', '--merges', '--format=%H%x09%cI%x09%s', '-n', '300'],
+  terminals: ['orca', 'terminal', 'list', '--json'], merges: ['git', 'log', '--format=%H%x09%cI%x09%s', '-n', '1000'],
 }
 const PLACES = { epic: /^[a-z0-9][a-z0-9-]{0,69}$/, handle: /^term_[A-Za-z0-9-]{1,100}$/, run: /^[0-9a-z][0-9a-z-]{0,63}$/, number: /^[1-9][0-9]{0,3}$/, story: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/ }
 const refuse = (text) => { const e = new Error(text); e.name = 'LoopCommandRefusal'; throw e }
@@ -118,7 +118,7 @@ class World implements OrcaRunner {
   tickets: Record<string, Record<string, unknown>[]> = {}
   /** The tabs Orca shows open: each one a `terminal create` opened and no `close` closed, and these besides. */
   readonly openTabs = new Set<string>()
-  /** The lines `git log --merges --format=%H%x09%cI%x09%s` prints, newest first. */
+  /** The lines `git log --format=%H%x09%cI%x09%s` prints, newest first. */
   merges: string[] = []
   private tabs = 0
   constructor(project: string) { this.repos = [project] }
@@ -156,7 +156,7 @@ class World implements OrcaRunner {
     }
     if (program === '/bin/orca' && args[0] === 'terminal' && args[1] === 'close') { this.openTabs.delete(args[3]!); return json({ ok: true }) }
     if (program === '/bin/orca' && args.join(' ') === 'terminal list --json') return json({ id: 'x', ok: true, result: { terminals: [...this.openTabs].map(handle => ({ handle, title: 'a tab' })) } })
-    if (program === 'git' && args.join(' ') === 'log --merges --format=%H%x09%cI%x09%s -n 300') return { ok: true, stdout: this.merges.join('\n') }
+    if (program === 'git' && args.join(' ') === 'log --format=%H%x09%cI%x09%s -n 1000') return { ok: true, stdout: this.merges.join('\n') }
     if (program === '/bin/orca' && args.join(' ') === 'repo list --json') return json({ ok: true, result: { repos: this.repos.map(path => ({ path })) } })
     if (program === 'uv') {
       const epic = args.at(-1)!
@@ -1759,16 +1759,43 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(text).toContain('- 2026-12-04 01:13 · owner · whole run · Keep it. — The owner answered in the session (wait loop-w3): Keep it. (loop-a3)')
     })
 
+    it('counts the stories bmad-loop committed in place, in a project that works without branches and has no merge', async () => {
+      const commit = (sha: string, at: string, subject: string) => `${sha}\t${at}\t${subject}`
+      world.tickets['epic-one'] = [ticket('1.1', 'First story'), ticket('1.2', 'Second story'), ticket('1.3', 'Third story'), ticket('1.4', 'Fourth story'), ticket('9.9', 'Shared story')]
+      world.tickets['epic-two'] = [ticket('9.9', 'Shared story too')]
+      await runner.agree(['epic-one', 'epic-two'])
+      world.merges = [
+        commit('7'.repeat(40), '2026-12-04T03:30:00+00:00', 'story 7.7: implemented via bmad-loop'),
+        commit('6'.repeat(40), '2026-12-04T03:20:00+00:00', 'story 9.9: implemented and reviewed via bmad-loop'),
+        commit('5'.repeat(40), '2026-12-04T03:10:00+00:00', 'Tidy the README'),
+        commit('4'.repeat(40), '2026-12-04T03:00:00+00:00', 'story 1.4: implemented via bmad-loop (awaiting operator)'),
+        commit('3'.repeat(40), '2026-12-04T02:30:00+00:00', 'story 1.3: implemented and reviewed via bmad-loop (awaiting operator)'),
+        commit('2'.repeat(40), '2026-12-04T02:20:00+00:00', 'story 1.2: implemented via bmad-loop'),
+        commit('1'.repeat(40), '2026-12-04T02:10:00+00:00', 'story 1.1: implemented and reviewed via bmad-loop'),
+      ]
+      const lines = (await runner.report(history())).text.split('\n')
+      const section = (name: string) => { const from = lines.indexOf(name); const to = lines.indexOf('', from); return lines.slice(from + 1, to < 0 ? undefined : to) }
+      // 9.9 is a ticket of both epics and 7.7 of neither, so neither counts; the README commit is not bmad-loop's.
+      expect(lines[0]).toMatch(/^Built and merged: 4 · Running: 0 · Left: 2 · /)
+      expect(section('Built and merged:')).toEqual([
+        '- 1.1 of epic-one: First story (commit 1111111, 2026-12-04 02:10)',
+        '- 1.2 of epic-one: Second story (commit 2222222, 2026-12-04 02:20)',
+        '- 1.3 of epic-one: Third story (commit 3333333, 2026-12-04 02:30)',
+        '- 1.4 of epic-one: Fourth story (commit 4444444, 2026-12-04 03:00)',
+      ])
+      expect(section('Left:')).toEqual(['- 9.9 of epic-one: Shared story', '- 9.9 of epic-two: Shared story too'])
+    })
+
     it('names a source it cannot read and gives the rest; says so when no batch was agreed', async () => {
       expect((await runner.report(history())).text).toBe('No batch has been agreed in this job yet, so there is nothing to report.')
       await sample()
-      world.failing.set('git log --merges --format=%H%x09%cI%x09%s -n 300', 'fatal: not a git repository')
+      world.failing.set('git log --format=%H%x09%cI%x09%s -n 1000', 'fatal: not a git repository')
       world.failing.set('/bin/orca terminal list --json', 'Orca is not running')
       const text = (await runner.report(history())).text
-      expect(text).toContain('Could not read: the project\'s merges (fatal: not a git repository); the figures leave it out.')
+      expect(text).toContain('Could not read: the project\'s commits (fatal: not a git repository); the figures leave it out.')
       expect(text).toContain('Could not read: Orca\'s open tabs (Orca is not running); the figures leave it out.')
       expect(text).toContain('- Orca tab term_tab-1, the run of epic-one: whether it is open could not be read.')
-      // Without the merges nothing counts as merged: 1.1 (done), 1.2 (awaiting the operator) and 1.4 are the run's; 1.3 is left.
+      // Without the commits nothing counts as merged: 1.1 (done), 1.2 (awaiting the operator) and 1.4 are the run's; 1.3 is left.
       expect(text.split('\n')[0]).toBe('Built and merged: 0 · Running: 3 · Left: 1 · Decisions: 3 · Needs you: 2')
       // A record that is no plain file, and a ticket script that fails, are named too.
       rmSync(join(project, '.factory', 'loop-decisions.jsonl'))

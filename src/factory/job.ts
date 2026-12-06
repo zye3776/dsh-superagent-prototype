@@ -125,22 +125,29 @@ export class FactoryJob {
    * A loop blocker the super agent decided (AD-12): the decision's own line in `loop-decisions.jsonl` first, then one `loop_decision` job log line
    * whose `ref` is its id. Unlike the other calls this one rejects, with `RecordsRefusal`, when the decision line was not written: the loop runner then
    * runs nothing for it. The job log line that follows is warned about, like any other, when it fails.
+   * Resolves with the line as it was written, which is the masked one: the runner keeps and uses that copy, never the one it handed in.
    */
-  loopDecided(line: LoopDecision): Promise<void> {
+  loopDecided(line: LoopDecision): Promise<LoopDecision> {
     const decisions = this.decisions
     if (decisions === undefined) return Promise.reject(new RecordsRefusal(503, 'This job has no writer for loop decisions, so none is written'))
     if (this.stopped) return Promise.reject(new RecordsRefusal(409, 'The job has stopped, so no loop decision is written'))
     let failure: unknown
-    let written = false
+    let written: LoopDecision | undefined
     const done = this.enqueue(async () => {
-      try { await decisions.write(line) } catch (error) { failure = error; return }
-      written = true
-      await this.recorded({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id, jobId: this.id })
+      try { written = FactoryJob.writtenLine(await decisions.write(line)) } catch (error) { failure = error; return }
+      await this.recorded({ kind: 'loop_decision', project: line.project, summary: `${written.blocker}: ${written.choice}`, ref: line.decision_id, jobId: this.id })
     })
     return done.then(() => {
       if (failure !== undefined) throw failure instanceof RecordsRefusal ? failure : new RecordsRefusal(503, 'The loop decision could not be appended')
-      if (!written) throw new RecordsRefusal(409, 'The job has stopped, so no loop decision is written')
+      if (written === undefined) throw new RecordsRefusal(409, 'The job has stopped, so no loop decision is written')
+      return written
     })
+  }
+  /** The loop decision line read back from `text`, the exact text the writer appended: the masked line. */
+  private static writtenLine(text: string): LoopDecision {
+    const line: unknown = JSON.parse(text)
+    if (line === null || typeof line !== 'object' || Array.isArray(line)) throw new RecordsRefusal(503, 'The loop decision that was written could not be read back')
+    return line as LoopDecision
   }
   /** Ends the job with `job_stop`. A second call, and every call after it, writes nothing. */
   stop(): Promise<void> {

@@ -89,10 +89,13 @@ export class MainSessionWatch implements OwnerMessages {
     }
     void this.job.messageIn(from, text)
   }
-  /** Whether a session could be the main one: top-level, and not one of the factory's judges. */
+  /**
+   * Whether a session could be the main one: top-level, and not one of the factory's judges. Top-level is DSH's own test, `(delegationDepth ?? 0) > 0`
+   * being a delegated one: a session DSH reloads from disk after a restart carries `delegationDepth: 0` in its header, and must still count.
+   */
   private static candidate(session: Session): boolean {
     const header = session.header as { origin?: string; delegationDepth?: number } | undefined
-    return header?.origin !== 'subagent' && header?.delegationDepth === undefined && !session.id.startsWith(JudgeSessions.PREFIX)
+    return header?.origin !== 'subagent' && (header?.delegationDepth ?? 0) === 0 && !session.id.startsWith(JudgeSessions.PREFIX)
   }
   /** The text blocks of a message, joined by line breaks; tool calls and reasoning are left out. */
   private static textOf(content: readonly unknown[]): string {

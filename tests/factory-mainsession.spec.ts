@@ -61,6 +61,12 @@ it('never takes a judge or a subagent as the main session', () => {
   expect(JudgeSessions.idOf('/p', 's').startsWith(JudgeSessions.PREFIX)).toBe(true)
 })
 
+it('takes a top-level session whose header says delegationDepth 0, as one DSH reloads from disk after a restart does', () => {
+  const { job, emit } = watched()
+  emit(session('reloaded', { delegationDepth: 0 }), user('Report.'))
+  expect(job.calls).toEqual(['main reloaded', 'in owner: Report.'])
+})
+
 it('records a subagent\'s report to the main session, and skips context the host injects', () => {
   const { job, emit } = watched()
   const main = session('main-1')

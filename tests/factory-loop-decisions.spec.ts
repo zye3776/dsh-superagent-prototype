@@ -110,6 +110,15 @@ describe.each(MODULES)('loop decisions with %s', (_name, moduleOf) => {
     expect(lines[1]).toMatchObject({ ref: 'loop-1', project, job_id: 'job-1', summary: 'paused at environment: probe `false` failed: fix the probe and resume' })
   })
 
+  it('the job gives back the line as it was written, masked, so the runner never keeps the unmasked one (review follow-up 5)', async () => {
+    const records = new FactoryRecordsModule(moduleOf(root))
+    const running = job(records, new LoopDecisionWriter(records))
+    const written = await running.loopDecided(decision({ background: `The token ${PLANTED} was in the probe's output.` }))
+    expect(written).toEqual(decisions()[0])
+    expect(written).toMatchObject({ decision_id: 'loop-1', choice: 'fix the probe and resume', by: 'super_agent' })
+    if (moduleOf(root) !== join(FACTORY, 'lib', 'dist', 'jobLog.js')) expect(written.background).not.toContain(PLANTED)
+  })
+
   it('the job rejects, and writes no loop_decision line, when the decision line is refused or there is no writer', async () => {
     const records = new FactoryRecordsModule(moduleOf(root))
     const running = job(records, new LoopDecisionWriter(records))

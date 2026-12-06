@@ -150,8 +150,8 @@ export interface LoopJob {
   batchStopped(project: string, summary: string): Promise<void>
   loopCommand(project: string, command: string, ms?: number): Promise<void>
   sessionStarted(project: string, handle: string): Promise<void>
-  /** Writes the decision's line, then its `loop_decision` job log line; rejects when the decision line was not written. */
-  loopDecided(line: LoopDecision): Promise<void>
+  /** Writes the decision's line, then its `loop_decision` job log line; rejects when the decision line was not written. Gives the line as written: the masked one. */
+  loopDecided(line: LoopDecision): Promise<LoopDecision>
 }
 
 /**
@@ -431,12 +431,17 @@ export class LoopRunner {
   get session(): string | undefined { return this.batchSession }
 
   /**
-   * Records `epics` as the batch the owner agreed, in their order, replacing any earlier batch. Each must be a plain epic name, once, and have
+   * Records `epics` as the batch the owner agreed, in their order, replacing any earlier batch; refused while a run of this job is live. Each must be a plain epic name, once, and have
    * stories in the project; an epic without any is named as needing planning first, and nothing is recorded. `sessionId` is the main session the owner
    * agreed it in; the line carries it so the loop watcher can wake that session, after a restart too.
    */
   agree(epics: unknown, sessionId?: string): Promise<readonly string[]> {
     return this.serial(async () => {
+      // A new batch over a live run would drop that run's waits from the report, and a restart would lose the run.
+      const live = this.live
+      if (live !== undefined) {
+        throw new LoopRefusal(`The run of ${live.epic}${live.run === undefined ? '' : ` (${live.run})`} is still live: finish or stop the current run first, then agree the new batch; nothing was agreed`)
+      }
       if (!Array.isArray(epics) || epics.length === 0 || epics.length > LoopRunner.MAX_EPICS) {
         throw new LoopRefusal(`A batch is a list of 1 to ${LoopRunner.MAX_EPICS} epic names`)
       }
@@ -943,6 +948,7 @@ export class LoopRunner {
         throw new LoopRefusal('No decision with that id was recorded for the open run: record it with decide_blocker, then carry it out under its id')
       }
       if (isOwnerWait(line)) throw new LoopRefusal(LoopRunner.WAITS)
+      this.notAwaited(live, [line.story], 'carried out')
       const words = LoopRunner.taskOf(task)
       const epicFolder = LoopRunner.epicFolder(live.project, live.epic)
       const marker = line.story === null ? undefined : LoopRunner.resolutionFile(live.project, live.run, line.story)
@@ -1054,6 +1060,7 @@ export class LoopRunner {
       const own = meeting !== undefined && (options === undefined || options === null) ? meeting.options : options
       const weighed = LoopRunner.optionsOf(own)
       const story = await this.storyOf(given.story)
+      this.notAwaited(live, [story], 'decided')
       let reason = text('reason')
       if (meeting !== undefined) reason += LoopRunner.againstTeam(meeting, given.option, given.against_team, weighed)
       const contradicts = LoopRunner.contradictsOf(given.contradicts)
@@ -1118,6 +1125,15 @@ export class LoopRunner {
       if (wait === undefined || !isOwnerWait(wait)) {
         throw new LoopRefusal('No wait for the owner with that id was recorded for the open run: record the question first with wait_for_owner, then the answer under its id')
       }
+      // One wait takes one answer: a second `by: owner` line would be a second decision that could be carried out.
+      const waits = this.waitsOf(live)
+      const earlier = waits.answers.get(wait.decision_id)
+      if (earlier !== undefined) {
+        throw new LoopRefusal(`Wait ${wait.decision_id} already has the owner's answer (${earlier}), so nothing was recorded: act under that id. For a new question, record a new wait with wait_for_owner`)
+      }
+      if (!waits.whole) {
+        throw new LoopRefusal(`The decisions of the open run could not all be read back from .factory/${FactoryFiles.DECISIONS}, so it cannot be checked that wait ${wait.decision_id} has no answer yet: nothing was recorded`)
+      }
       if (typeof answer === 'string' && answer.trim().length > LoopRunner.DECISION_CHARS) {
         throw new LoopRefusal(`The owner's message is too long to record (more than ${LoopRunner.DECISION_CHARS} characters), so nothing was recorded as their answer: ask the owner to send a shorter message`)
       }
@@ -1169,13 +1185,76 @@ export class LoopRunner {
 
   /** Writes `line` through the job (its line in `loop-decisions.jsonl`, then the `loop_decision` job log line) and keeps it for `clear` and `carryOut`. */
   private async record(line: LoopDecision, live: StartedRun & { run: string }): Promise<LoopDecision> {
-    try { await this.job.loopDecided(line) } catch (error) {
+    let written: LoopDecision
+    try { written = await this.job.loopDecided(line) } catch (error) {
       const said = error instanceof RecordsRefusal ? error.message : 'the line could not be appended'
       throw new LoopRefusal(`The decision was not recorded, so nothing may act on it: ${said}`)
     }
+    // Only the masked line, the one in the file, is kept and handed on: a helper's task file must never hold text the mask took out.
+    const kept = LoopRunner.maskedOf(written, line)
     this.decided.set(line.decision_id, live.run)
-    this.decisionLines.set(line.decision_id, line)
-    return line
+    this.decisionLines.set(line.decision_id, kept)
+    return kept
+  }
+
+  /** The line the job wrote for `asked`, the masked one, checked to be that decision; refused when the job gave none back, and then nothing may act on it. */
+  private static maskedOf(written: unknown, asked: LoopDecision): LoopDecision {
+    const line = written as Partial<LoopDecision> | null | undefined
+    if (line === null || typeof line !== 'object' || line.decision_id !== asked.decision_id || line.run !== asked.run
+      || typeof line.choice !== 'string' || typeof line.reason !== 'string' || (line.by !== 'owner' && line.by !== 'super_agent')
+      || (line.story !== null && typeof line.story !== 'string')) {
+      throw new LoopRefusal('The decision was written, but its masked line was not given back, so nothing may act on it')
+    }
+    return line as LoopDecision
+  }
+
+  /**
+   * The waits for the owner of the open run and their answers. The waits are among the decisions recorded for the run (`decided`, each read by
+   * `lineOf`: kept in this session, else from the file), the only ones `answerOwner` can answer. The answers are looked for there and in every line
+   * of the run in `.factory/loop-decisions.jsonl`, so one the job log lost is still seen. `open` are the waits no answer names yet, `answers` is
+   * wait id → the id of its first answer. `whole` is false when a recorded decision could not be read back or the file could not be read: a wait
+   * or an answer may then be missing.
+   */
+  private waitsOf(live: StartedRun & { run: string }): { open: LoopDecision[]; answers: Map<string, string>; whole: boolean } {
+    const recorded: LoopDecision[] = []
+    let whole = true
+    for (const [id, run] of this.decided) {
+      if (run !== live.run) continue
+      const line = this.lineOf(id, live)
+      if (line === undefined) whole = false
+      else recorded.push(line)
+    }
+    const filed = LoopRunner.recordLines(live.project, FactoryFiles.DECISIONS)
+    if (filed === undefined) whole = false
+    const inFile = (filed ?? []).filter((each): each is Record<string, unknown> & LoopDecision => {
+      const line = each as Partial<LoopDecision>
+      return line.run === live.run && typeof line.decision_id === 'string' && typeof line.choice === 'string' && typeof line.reason === 'string'
+    })
+    const answers = new Map<string, string>()
+    for (const line of [...recorded, ...inFile]) {
+      const waitId = waitAnsweredBy(line)
+      if (waitId !== undefined && !answers.has(waitId)) answers.set(waitId, line.decision_id)
+    }
+    const open = recorded.filter(line => isOwnerWait(line) && !answers.has(line.decision_id))
+    return { open, answers, whole }
+  }
+
+  /**
+   * Refuses an action on `stories` of the open run (`null` is the whole run) while the owner's answer to a wait is still awaited: a wait on one of
+   * these stories, or a wait on the whole run, which holds every story. An answered wait holds nothing, so the action under its answer goes on.
+   * `done` is the word for what was not done ("decided", "carried out", "cleared"). Also refused when the run's decisions cannot all be read back.
+   */
+  private notAwaited(live: StartedRun & { run: string }, stories: readonly (string | null)[], done: string): void {
+    const waits = this.waitsOf(live)
+    const wait = waits.open.find(each => each.story === null || stories.includes(each.story))
+    if (wait !== undefined) {
+      const where = wait.story === null ? 'a question about the whole run' : `story ${wait.story}`
+      throw new LoopRefusal(`The owner's answer is still awaited on ${where} (wait ${wait.decision_id}), so nothing was ${done}:`
+        + ' when the owner answers in this session, record it with answer_owner and act under the answer\'s id')
+    }
+    if (!waits.whole) {
+      throw new LoopRefusal(`The decisions of the open run could not all be read back from .factory/${FactoryFiles.DECISIONS}, so it cannot be checked that no answer of the owner is awaited: nothing was ${done}`)
+    }
   }
 
   /** The team's views of a meeting as a decision line keeps them: each starts with the option the member leans to (`leaningTo`). None without a meeting. */
@@ -1266,7 +1345,12 @@ export class LoopRunner {
         throw new LoopRefusal('No decision with that id was recorded for the open run: record it first with decide_blocker, then clear under its id')
       }
       const decided = this.lineOf(decisionId, live)
-      if (decided !== undefined && isOwnerWait(decided)) throw new LoopRefusal(LoopRunner.WAITS)
+      // A line that cannot be read back (after a restart, from a decisions file that is unreadable, too large or lacks it) could be a wait for the owner.
+      if (decided === undefined) {
+        throw new LoopRefusal(`Decision ${decisionId} could not be read back from .factory/${FactoryFiles.DECISIONS}, so it cannot be checked that it is no wait for the owner: nothing was cleared`)
+      }
+      if (isOwnerWait(decided)) throw new LoopRefusal(LoopRunner.WAITS)
+      this.notAwaited(live, [decided.story, typeof story === 'string' && story !== '' ? story : null], 'cleared')
       if (typeof row !== 'string' || !LoopRunner.CLEARING.includes(row)) throw new LoopRefusal(`clear_blocker runs only ${LoopRunner.CLEARING.join(', ')}`)
       const needsStory = LoopRunner.STORY_ROWS.includes(row)
       if (needsStory && (typeof story !== 'string' || story === '')) throw new LoopRefusal(`${row} needs the story it is for`)
@@ -1283,10 +1367,6 @@ export class LoopRunner {
           throw new LoopRefusal(`No resolution.json for story ${command.values.story} in the run's resolve folder (${marker}): carry the decision out first with carry_out_decision, then re-arm`)
         }
         // bmad-loop leaves the marker in place after a re-arm, so a story that pauses again still has its last one: it must be newer than this decision.
-        // A decision whose line cannot be read back (after a restart, from a decisions file that is unreadable, too large or lacks it) cannot be compared.
-        if (decided === undefined) {
-          throw new LoopRefusal(`Decision ${decisionId} could not be read back from .factory/${FactoryFiles.DECISIONS}, so the resolution.json for story ${command.values.story} cannot be checked to be newer than it: nothing was re-armed`)
-        }
         if (lstatSync(marker).mtimeMs < Date.parse(decided.ts)) {
           throw new LoopRefusal(`The resolution.json for story ${command.values.story} is older than decision ${decisionId}: an earlier pause left it. Carry this decision out first with carry_out_decision, then re-arm`)
         }

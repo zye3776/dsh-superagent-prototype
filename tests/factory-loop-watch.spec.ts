@@ -13,7 +13,7 @@ import { LoopRefusal, LoopRunner, LoopTable, LoopTools, type LoopJob } from '../
 import { DshSessionDelivery, LoopWatcher, type SessionDelivery } from '../src/factory/loopwatch.ts'
 import { LoopBlockerGuide } from '../src/factory/blockers.ts'
 import { MainSessionWatch } from '../src/factory/mainsession.ts'
-import type { JobLogLine } from '../src/factory/records.ts'
+import type { JobLogLine, LoopDecision } from '../src/factory/records.ts'
 import type { OrcaRun, OrcaRunner, RunOptions } from '../src/factory/talk.ts'
 
 const COMMANDS = `const ROWS = {
@@ -94,7 +94,7 @@ class FakeJob implements LoopJob {
   async batchStopped(project: string, summary: string) { this.push('batch_stopped', project, summary) }
   async loopCommand(project: string, command: string, ms?: number) { this.push('loop_command', project, command, ms === undefined ? {} : { ms }) }
   async sessionStarted(project: string, handle: string) { this.push('session_start', project, handle) }
-  async loopDecided(line: { project: string; decision_id: string; blocker: string; choice: string }) { this.push('loop_decision', line.project, `${line.blocker}: ${line.choice}`, { ref: line.decision_id }) }
+  async loopDecided(line: LoopDecision) { this.push('loop_decision', line.project, `${line.blocker}: ${line.choice}`, { ref: line.decision_id }); return line }
   async messageIn(from: string, text: string) { this.push('message_in', this.home, text, { from, to: 'super agent' }) }
   get news(): string[] { return this.lines.filter(line => line.kind === 'message_in').map(line => line.summary) }
   get commands(): string[] { return this.lines.filter(line => line.kind === 'loop_command').map(line => line.summary) }
@@ -624,14 +624,19 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       await started(before.runner)
       const run = world.last
       world.set(run, { status: 'paused', paused_stage: 'environment', paused_story_key: null })
-      const { decision_id: id } = await before.runner.decide(DECISION)
+      const first = await before.runner.decide(DECISION)
+      const id = first.decision_id
       const cleared = await before.runner.clear(id, 'resume')
       expect(cleared.moved).toBe(true)
       world.set(run, { status: 'paused', paused_stage: 'escalation', paused_story_key: '1.2' })
-      const { decision_id: again } = await before.runner.decide({ ...DECISION, story: '1.2' })
+      const second = await before.runner.decide({ ...DECISION, story: '1.2' })
+      const again = second.decision_id
       const reverified = await before.runner.clear(again, 'resolve-reverify', '1.2')
       expect(reverified.moved).toBe(true)
       world.set(run, { status: 'paused', paused_stage: 'epic-boundary', paused_story_key: null })
+      // The real job writes each decision's line to the project's file, where a restarted runner reads it back before it clears under it.
+      mkdirSync(join(project, '.factory'), { recursive: true })
+      writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`)
       restartTimers()
       const after = boot(before.job.lines, 'job-2')
       await after.watcher.restore()
@@ -710,7 +715,8 @@ describe.each(TABLES)('the loop watcher with %s', (_name, jobLogFile) => {
       await started(before.runner)
       const helper = await before.runner.startHelper(TASK)
       await before.runner.stop()
-      await before.runner.agree(['epic-two'])
+      // A job log from before a new batch was refused over a live run: the newer batch's line follows the stop.
+      await before.job.batchAgreed(project, ['epic-two'])
       restartTimers()
       const after = boot(before.job.lines, 'job-2')
       await after.watcher.restore()

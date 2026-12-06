@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LoopRefusal, LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
-import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait } from '../src/factory/records.ts'
+import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait, type LoopDecision } from '../src/factory/records.ts'
 import type { OrcaRun, OrcaRunner, RunOptions } from '../src/factory/talk.ts'
 
 const COMMANDS = `const ROWS = {
@@ -91,10 +91,13 @@ class FakeJob implements LoopJob {
   async batchStopped(project: string, summary: string) { this.lines.push({ kind: 'batch_stopped', project, summary }) }
   async loopCommand(project: string, command: string, ms?: number) { this.lines.push({ kind: 'loop_command', project, summary: command, ms }) }
   async sessionStarted(project: string, handle: string) { this.lines.push({ kind: 'session_start', project, summary: handle }) }
-  async loopDecided(line: { project: string; decision_id: string; blocker: string; choice: string }) {
+  /** What the records module's mask makes of a line before it is written; by default nothing changes. */
+  mask: (line: LoopDecision) => LoopDecision = line => line
+  async loopDecided(line: LoopDecision) {
     if (this.refuseDecisions !== undefined) throw new RecordsRefusal(503, this.refuseDecisions)
     this.decisions.push(line)
     this.lines.push({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id })
+    return this.mask(line)
   }
   get commands(): string[] { return this.lines.filter(line => line.kind === 'loop_command').map(line => line.summary) }
 }
@@ -520,6 +523,21 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     expect(done.problems).toEqual(['bmad-loop cleanup failed: tmux not found', 'Orca could not close the tab term_tab-2: no such terminal'])
     expect(runner.running).toEqual([])
     expect(done.batchDone).toBe(true)
+  })
+
+  it('refuses a new batch while a run of this job is live, also after the batch was stopped, and takes it once the run is closed (review follow-up 4)', async () => {
+    await runner.agree(['epic-one'])
+    const run = await runner.start('epic-one')
+    const said = `The run of epic-one (${run.run}) is still live: finish or stop the current run first, then agree the new batch; nothing was agreed`
+    await expect(runner.agree(['epic-two'])).rejects.toThrow(said)
+    expect(runner.agreed).toEqual(['epic-one'])
+    await runner.stop()
+    await expect(runner.agree(['epic-two'])).rejects.toThrow(said)
+    expect(job.lines.filter(line => line.kind === 'batch_agreed')).toHaveLength(1)
+    expect(runner.running).toHaveLength(1)
+    world.finish(run.run!)
+    await runner.finish()
+    expect(await runner.agree(['epic-two'])).toEqual(['epic-two'])
   })
 
   it('a new batch runs an epic again that an earlier batch of this job finished', async () => {
@@ -1237,7 +1255,7 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
         const fresh = make()
         await fresh.restore(project, { actions: async () => job.lines as never })
         const calls = world.calls.length
-        const said = `Decision ${line.decision_id} could not be read back from .factory/loop-decisions.jsonl, so the resolution.json for story 1.2 cannot be checked to be newer than it: nothing was re-armed`
+        const said = `Decision ${line.decision_id} could not be read back from .factory/loop-decisions.jsonl, so it cannot be checked that it is no wait for the owner: nothing was cleared`
         await expect(fresh.clear(line.decision_id, 'resolve-resume', '1.2')).rejects.toThrow(said)
         rmSync(file, { recursive: true })
         writeFileSync(file, `${JSON.stringify(line)}\n${' '.repeat(LoopRunner.DECISIONS_BYTES)}`)
@@ -1354,7 +1372,8 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           const wait = await runner.waitForOwner(HITL)
           await expect(runner.answerOwner('loop-made-up', 'Yes.')).rejects.toThrow('No wait for the owner with that id')
           await expect(runner.answerOwner(wait.decision_id, ' ')).rejects.toThrow('The owner\'s answer is needed')
-          const decided = await runner.decide({ ...DECISION, story: '1.3' })
+          // A decision on another story: story 1.3 itself takes none while its wait is open.
+          const decided = await runner.decide({ ...DECISION, story: '1.2' })
           await expect(runner.answerOwner(decided.decision_id, 'Yes.')).rejects.toThrow('No wait for the owner with that id')
           expect(job.decisions).toHaveLength(2)
           const answer = await answered(runner, wait.decision_id, 'I build it!')
@@ -1618,6 +1637,137 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           await again.helperLook()
           world.pause(wait.run, 'ticket-tree', 'only tickets this run did not start stand in the way: 1.3 (in-progress)', '1.3')
           expect(await again.finish(answer.decision_id)).toMatchObject({ ownerStory: '1.3' })
+        })
+
+        it('lets nothing be decided, carried out or cleared for a story whose wait the owner has not answered, and takes all three up again under the answer (review follow-up 1)', async () => {
+          await atHitl()
+          const early = await runner.decide({ ...DECISION, story: '1.3' })
+          const elsewhere = await runner.decide({ ...DECISION, story: '1.2' })
+          const wait = await runner.waitForOwner({ ...HITL, why: 'never-decide' })
+          const written = job.decisions.length
+          const calls = world.calls.length
+          const awaited = `The owner's answer is still awaited on story 1.3 (wait ${wait.decision_id})`
+          await expect(runner.decide({ ...DECISION, story: '1.3' })).rejects.toThrow(`${awaited}, so nothing was decided`)
+          await expect(runner.carryOut(early.decision_id, 'Fix the probe.')).rejects.toThrow(`${awaited}, so nothing was carried out`)
+          await expect(runner.clear(early.decision_id, 'confirm', '1.3')).rejects.toThrow(`${awaited}, so nothing was cleared`)
+          await expect(runner.clear(early.decision_id, 'resume')).rejects.toThrow(awaited)
+          // A decision of another story does not open the waiting story either.
+          await expect(runner.clear(elsewhere.decision_id, 'confirm', '1.3')).rejects.toThrow(awaited)
+          expect(job.decisions).toHaveLength(written)
+          expect(world.calls.length).toBe(calls)
+          expect(runner.helperAtWork).toBeUndefined()
+          // Only that story waits: another story is still decided and cleared.
+          const other = await runner.decide({ ...DECISION, story: '1.2' })
+          expect((await runner.clear(other.decision_id, 'confirm', '1.2')).command).toBe('bmad-loop confirm 1.2 --yes --reverify')
+          // Under the wait's own answer the story moves again.
+          const answer = await answered(runner, wait.decision_id, 'I signed in.')
+          const helper = await runner.carryOut(answer.decision_id, 'Check the sign-in.')
+          writeFileSync(helper.resultFile, 'checked')
+          await runner.helperLook()
+          expect((await runner.clear(answer.decision_id, 'confirm', '1.3')).command).toBe('bmad-loop confirm 1.3 --yes --reverify')
+          expect((await runner.decide({ ...DECISION, story: '1.3' })).story).toBe('1.3')
+        })
+
+        it('holds every story while a wait on the whole run is open, until the owner answers it (review follow-up 1)', async () => {
+          await atHitl()
+          const early = await runner.decide({ ...DECISION, story: '1.2' })
+          const { story: _story, ...wholeRun } = HITL
+          const wait = await runner.waitForOwner({ ...wholeRun, why: 'never-decide', question: 'May the run go on without the staging sign-in?' })
+          expect(wait.story).toBeNull()
+          const calls = world.calls.length
+          const awaited = `The owner's answer is still awaited on a question about the whole run (wait ${wait.decision_id})`
+          await expect(runner.decide({ ...DECISION, story: '1.2' })).rejects.toThrow(awaited)
+          await expect(runner.decide(DECISION)).rejects.toThrow(awaited)
+          await expect(runner.carryOut(early.decision_id, 'Fix the probe.')).rejects.toThrow(awaited)
+          await expect(runner.clear(early.decision_id, 'confirm', '1.2')).rejects.toThrow(awaited)
+          expect(world.calls.length).toBe(calls)
+          const answer = await answered(runner, wait.decision_id, 'Yes, go on.')
+          expect((await runner.clear(answer.decision_id, 'resume')).command).toContain('bmad-loop resume')
+          expect((await runner.clear(early.decision_id, 'confirm', '1.2')).command).toBe('bmad-loop confirm 1.2 --yes --reverify')
+        })
+
+        it('still holds a waiting story after a restart of DSH, from the wait in loop-decisions.jsonl (review follow-up 1)', async () => {
+          await atHitl()
+          const early = await runner.decide({ ...DECISION, story: '1.3' })
+          const wait = await runner.waitForOwner(HITL)
+          mkdirSync(join(project, '.factory'), { recursive: true })
+          writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify(early)}\n${JSON.stringify(wait)}\n`)
+          const fresh = make()
+          await fresh.restore(project, { actions: async () => job.lines as never })
+          await expect(fresh.clear(early.decision_id, 'confirm', '1.3')).rejects.toThrow(`still awaited on story 1.3 (wait ${wait.decision_id})`)
+          await expect(fresh.decide({ ...DECISION, story: '1.3' })).rejects.toThrow('still awaited on story 1.3')
+          // A file that cannot be read may hide a wait, so nothing is decided over it.
+          rmSync(join(project, '.factory', 'loop-decisions.jsonl'))
+          const blind = make()
+          await blind.restore(project, { actions: async () => job.lines as never })
+          await expect(blind.decide({ ...DECISION, story: '1.2' })).rejects.toThrow('could not all be read back from .factory/loop-decisions.jsonl, so it cannot be checked that no answer of the owner is awaited: nothing was decided')
+        })
+
+        it('takes one answer to a wait: a second message of the owner is refused, in this session and after a restart (review follow-up 2)', async () => {
+          await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const answer = await answered(runner, wait.decision_id, 'I build it.')
+          const written = job.decisions.length
+          const said = `Wait ${wait.decision_id} already has the owner's answer (${answer.decision_id}), so nothing was recorded`
+          await expect(answered(runner, wait.decision_id, 'The factory builds it.')).rejects.toThrow(said)
+          expect(job.decisions).toHaveLength(written)
+          // After a restart the answer is found in the file, also when the job log lost its line.
+          mkdirSync(join(project, '.factory'), { recursive: true })
+          writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify(wait)}\n${JSON.stringify(answer)}\n`)
+          const fresh = make()
+          await fresh.restore(project, { actions: async () => job.lines as never })
+          await expect(answered(fresh, wait.decision_id, 'The factory builds it.')).rejects.toThrow(said)
+          const lost = make()
+          await lost.restore(project, { actions: async () => job.lines.filter(line => line.ref !== answer.decision_id) as never })
+          await expect(answered(lost, wait.decision_id, 'The factory builds it.')).rejects.toThrow(said)
+          expect(job.decisions).toHaveLength(written)
+          // A new question on the same story is a new wait, with an answer of its own.
+          const next = await runner.waitForOwner(HITL)
+          expect((await answered(runner, next.decision_id, 'The factory builds it.')).choice).toBe('The factory builds it.')
+        })
+
+        it('keeps and hands on only the masked line the job wrote: a helper\'s task file never holds what the mask took out (review follow-up 5)', async () => {
+          await atHitl()
+          const SECRET = 'hunter2-planted-secret'
+          const masked = (text: string) => text.replaceAll(SECRET, '[masked]')
+          job.mask = line => ({ ...line, choice: masked(line.choice), reason: masked(line.reason), background: masked(line.background) })
+          const line = await runner.decide({ ...DECISION, story: '1.2', choice: `use the token ${SECRET}, then resume`, reason: `The probe wants ${SECRET}.`, background: `ATTENTION shows ${SECRET}.` })
+          expect(JSON.stringify(line)).not.toContain(SECRET)
+          expect(line.choice).toBe('use the token [masked], then resume')
+          const task = readFileSync((await runner.carryOut(line.decision_id, 'Fix the probe.')).taskFile, 'utf8')
+          expect(task).not.toContain(SECRET)
+          expect(task).toContain('use the token [masked], then resume')
+          expect(task).toContain('The probe wants [masked].')
+          writeFileSync(join(epicFolder(), `operator-${line.run}`, 'helper-1-result.md'), 'fixed')
+          await runner.helperLook()
+          // The owner's words are masked the same way before they are kept.
+          const wait = await runner.waitForOwner({ ...HITL, why: 'never-decide' })
+          const answer = await answered(runner, wait.decision_id, `Use ${SECRET}.`)
+          expect(JSON.stringify(answer)).not.toContain(SECRET)
+          expect(readFileSync((await runner.carryOut(answer.decision_id, 'Sign in.')).taskFile, 'utf8')).not.toContain(SECRET)
+          // A job that gives no written line back leaves nothing to act on.
+          job.mask = () => undefined as never
+          await expect(runner.decide({ ...DECISION, story: '1.2' })).rejects.toThrow('its masked line was not given back, so nothing may act on it')
+        })
+
+        it('refuses to clear under an id whose line cannot be read back, with any row: it could be a wait (review follow-up 6)', async () => {
+          await atHitl()
+          const wait = await runner.waitForOwner(HITL)
+          const decided = await runner.decide({ ...DECISION, story: '1.2' })
+          const fresh = make()
+          await fresh.restore(project, { actions: async () => job.lines as never })
+          const calls = world.calls.length
+          for (const id of [wait.decision_id, decided.decision_id]) {
+            const said = `Decision ${id} could not be read back from .factory/loop-decisions.jsonl, so it cannot be checked that it is no wait for the owner: nothing was cleared`
+            await expect(fresh.clear(id, 'resume')).rejects.toThrow(said)
+            await expect(fresh.clear(id, 'confirm', '1.3')).rejects.toThrow(said)
+          }
+          expect(world.calls.length).toBe(calls)
+          // Once the lines can be read, the wait is told as a wait and the decision clears.
+          mkdirSync(join(project, '.factory'), { recursive: true })
+          writeFileSync(join(project, '.factory', 'loop-decisions.jsonl'), `${JSON.stringify(wait)}\n${JSON.stringify(decided)}\n`)
+          await expect(fresh.clear(wait.decision_id, 'confirm', '1.3')).rejects.toThrow('That id is a wait for the owner\'s answer')
+          expect((await fresh.clear(decided.decision_id, 'confirm', '1.2')).command).toBe('bmad-loop confirm 1.2 --yes --reverify')
         })
 
         it('the two tools answer only the main session, tell the super agent to say the question now, and finish_loop takes owner_answer', async () => {

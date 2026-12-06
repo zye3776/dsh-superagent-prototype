@@ -30,7 +30,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { FactoryJob } from '../src/factory/job.ts'
 import { LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
 import { LoopWatcher } from '../src/factory/loopwatch.ts'
-import { FactoryRecordsModule, JobRecorder, LoopDecisionWriter } from '../src/factory/records.ts'
+import { FactoryRecordsModule, JobRecorder, LoopDecisionWriter, type LoopDecision } from '../src/factory/records.ts'
 import { ExecFileRunner, OrcaLauncher } from '../src/factory/talk.ts'
 
 const FACTORY = process.env.ZEES_FACTORY_DIR?.trim() ?? ''
@@ -69,7 +69,7 @@ class MemoryJob implements LoopJob {
   async batchStopped(_project: string, summary: string) { this.lines.push({ kind: 'batch_stopped', summary }) }
   async loopCommand(_project: string, command: string) { this.lines.push({ kind: 'loop_command', summary: command }) }
   async sessionStarted(_project: string, handle: string) { this.lines.push({ kind: 'session_start', summary: handle }) }
-  async loopDecided(line: { project: string; decision_id: string; blocker: string; choice: string }) { this.lines.push({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id } as never) }
+  async loopDecided(line: LoopDecision) { this.lines.push({ kind: 'loop_decision', project: line.project, summary: `${line.blocker}: ${line.choice}`, ref: line.decision_id } as never); return line }
 }
 
 describe.skipIf(!LIVE)(title, () => {

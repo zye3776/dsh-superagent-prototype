@@ -1,7 +1,8 @@
 /**
  * The report on the batch (the factory's architecture AD-12, story 8.12): what the super agent answers when the owner asks "report" in its dsh session.
  * The loop runner gathers the sources (`LoopRunner.report`): the batch the job agreed and when, each epic's tickets (`tickets.py status`), the open run's
- * `bmad-loop status --json`, the merges bmad-loop made (`git log --merges`), the loop decisions (`loop-decisions.jsonl`), the handover sessions the
+ * `bmad-loop status --json`, the commits that finish a story (`git log`: bmad-loop's merge commits, or its in-place story commits when the project
+ * works without branches), the loop decisions (`loop-decisions.jsonl`), the handover sessions the
  * document-managing skill started (`handovers.jsonl`) and the tabs Orca has open (`orca terminal list`). This file only turns them into text, in a fixed
  * order: the figures, then what needs the owner, then what was built and merged, what is running, what is left, and every decision in one line.
  * No report file is kept: the text is the tool's answer, and the super agent's reply to the owner is the job log's `message_out` line.
@@ -12,8 +13,13 @@ import { LOOP_WAIT_PREFIX, isOwnerWait, waitAnsweredBy, type LoopDecision } from
 export interface ReportTicket { ref: string; title: string; status: string; state: string; hitl: boolean }
 /** One epic of the batch and its tickets; `tickets` is left out when the ticket script could not be read. */
 export interface ReportEpic { epic: string; tickets?: ReportTicket[] }
-/** A story bmad-loop merged, read from its merge commit's subject (`Merge bmad-loop/<run>/<epic>/<story> into <branch> …`). */
-export interface ReportMerge { sha: string; at: string; run: string; epic: string; story: string }
+/**
+ * A story bmad-loop finished, read from a commit's subject. Either its merge commit (`Merge bmad-loop/<run>/<epic>/<story> into <branch> …`), which names
+ * the run and the epic, or, in a project whose `.bmad-loop/policy.toml` sets `[scm] isolation = "none"` (bmad-loop works in place and makes no branch
+ * and no merge), its in-place story commit (`story <story>: implemented and reviewed via bmad-loop`), which names only the story: `inPlace` marks it,
+ * and the report finds its epic from the batch's tickets.
+ */
+export interface ReportMerge { sha: string; at: string; run?: string; epic?: string; story: string; inPlace?: true }
 /** A handover session the document-managing skill started, and whether Orca still shows its tab (`undefined` when Orca could not be read). */
 export interface ReportHandover { orcaId: string; worktree: string; ts: string; open: boolean | undefined }
 /** A tab the loop runner opened and has not closed, what it is for, and whether Orca still shows it. */
@@ -59,18 +65,28 @@ export class LoopReport {
   static readonly SETTLED_STATES: readonly string[] = ['review', 'done', 'dropped']
   /** A merge commit's subject as bmad-loop writes it. */
   static readonly MERGE = /^Merge bmad-loop\/([^/\s]+)\/([^/\s]+)\/(\S+) into \S+/
+  /**
+   * An in-place story commit's subject as bmad-loop 0.13.2 writes it (`_base_commit_message` in its `engine.py`): "and reviewed" is there when review
+   * is on, and " (awaiting operator)" ends it when the story still owes the operator an action.
+   */
+  static readonly IN_PLACE = /^story (\S+): implemented(?: and reviewed)? via bmad-loop(?: \(awaiting operator\))?$/
 
   /** The follow-up one contradicted line calls for. */
   static followUp(contradicted: string): string {
     return LoopReport.FOLLOW_UPS.find(each => each.test.test(contradicted))?.text ?? LoopReport.OTHER_FOLLOW_UP
   }
 
-  /** One line of `git log --merges --format=%H%x09%cI%x09%s` read as a story bmad-loop merged; `undefined` for any other merge. */
+  /**
+   * One line of `git log --format=%H%x09%cI%x09%s` read as a story bmad-loop finished: its merge commit, or its in-place story commit;
+   * `undefined` for any other commit.
+   */
   static mergeOf(line: string): ReportMerge | undefined {
     const [sha, at, subject] = line.split('\t')
-    const match = subject === undefined ? null : LoopReport.MERGE.exec(subject)
-    if (sha === undefined || at === undefined || match === null) return undefined
-    return { sha, at, run: match[1]!, epic: match[2]!, story: match[3]! }
+    if (sha === undefined || at === undefined || subject === undefined) return undefined
+    const merge = LoopReport.MERGE.exec(subject)
+    if (merge !== null) return { sha, at, run: merge[1]!, epic: merge[2]!, story: merge[3]! }
+    const inPlace = LoopReport.IN_PLACE.exec(subject)
+    return inPlace === null ? undefined : { sha, at, story: inPlace[1]!, inPlace: true }
   }
 
   static build(sources: ReportSources): BatchReport {
@@ -78,10 +94,18 @@ export class LoopReport {
     const inBatch = (epic: string) => sources.batch.includes(epic)
     const key = (epic: string, story: string) => `${epic}\u0000${story}`
 
-    // Built and merged: each story of the batch bmad-loop merged since the batch was agreed, once, oldest first.
-    const merged = new Map<string, ReportMerge>()
+    // An in-place story commit does not name its epic: it is the one batch epic that has a ticket with that story's ref. None, or more than one, and the
+    // commit is not counted, since nothing says whose story it is.
+    const epicOf = (merge: ReportMerge) => {
+      if (merge.epic !== undefined) return merge.epic
+      const holders = sources.epics.filter(each => inBatch(each.epic) && each.tickets?.some(ticket => ticket.ref === merge.story) === true)
+      return holders.length === 1 ? holders[0]!.epic : undefined
+    }
+    // Built and merged: each story of the batch bmad-loop merged, or committed in place, since the batch was agreed, once, oldest first.
+    const merged = new Map<string, ReportMerge & { epic: string }>()
     for (const merge of [...sources.merges ?? []].reverse()) {
-      if (inBatch(merge.epic) && after(merge.at)) merged.set(key(merge.epic, merge.story), merge)
+      const epic = epicOf(merge)
+      if (epic !== undefined && inBatch(epic) && after(merge.at)) merged.set(key(epic, merge.story), { ...merge, epic })
     }
     const title = (epic: string, story: string) => sources.epics.find(each => each.epic === epic)?.tickets?.find(ticket => ticket.ref === story)?.title
 
@@ -138,7 +162,7 @@ export class LoopReport {
       '', 'Needs you:', ...LoopReport.orNone(needsOwner),
       '', 'Built and merged:', ...LoopReport.orNone([...merged.values()].map(merge => {
         const named = title(merge.epic, merge.story)
-        return `- ${merge.story} of ${merge.epic}${named === undefined ? '' : `: ${named}`} (merge ${merge.sha.slice(0, 7)}, ${LoopReport.when(merge.at)})`
+        return `- ${merge.story} of ${merge.epic}${named === undefined ? '' : `: ${named}`} (${merge.inPlace === true ? 'commit' : 'merge'} ${merge.sha.slice(0, 7)}, ${LoopReport.when(merge.at)})`
       })),
       '', 'Running:', ...LoopReport.running(sources, tasks, handovers),
       '', 'Left:', ...LoopReport.orNone(left),
@@ -184,7 +208,7 @@ export class LoopReport {
 
   private static question(wait: LoopDecision): string { return LoopReport.short(wait.choice.startsWith(LOOP_WAIT_PREFIX) ? wait.choice.slice(LOOP_WAIT_PREFIX.length) : wait.choice) }
   private static orNone(lines: string[]): string[] { return lines.length === 0 ? [LoopReport.NONE] : lines }
-  /** A time in UTC, to the minute: git gives merges in the machine's zone, the records give UTC. */
+  /** A time in UTC, to the minute: git gives commits in the machine's zone, the records give UTC. */
   private static when(ts: string): string {
     const at = Date.parse(ts)
     return (Number.isNaN(at) ? ts : new Date(at).toISOString()).slice(0, 16).replace('T', ' ')

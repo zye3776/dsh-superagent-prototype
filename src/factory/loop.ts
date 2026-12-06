@@ -793,8 +793,8 @@ export class LoopRunner {
 
   /**
    * The report on the newest batch this job agreed (story 8.12), built by `LoopReport` from: the `batch_agreed` line of the job log (`history`) and
-   * whether a `batch_stopped` line came after it; each epic's tickets (the `stories` row); the open run's `status --json`; the project's merges (the
-   * `merges` row); `.factory/loop-decisions.jsonl` and `.factory/handovers.jsonl`; and the tabs Orca has open (the `terminals` row). Every read is a
+   * whether a `batch_stopped` line came after it; each epic's tickets (the `stories` row); the open run's `status --json`; the project's commits (the
+   * `merges` row, which lists every commit: bmad-loop's merges, and its in-place story commits when the project works without branches); `.factory/loop-decisions.jsonl` and `.factory/handovers.jsonl`; and the tabs Orca has open (the `terminals` row). Every read is a
    * read: no job log line. A source that cannot be read is named in the report and the rest is still given. With no batch agreed it says so.
    */
   report(history: LoopHistory): Promise<BatchReport> {
@@ -834,7 +834,7 @@ export class LoopRunner {
       let merges: ReportMerge[] | undefined
       const log = await read('merges')
       if (log.ok) merges = log.stdout.split('\n').flatMap(line => LoopReport.mergeOf(line) ?? [])
-      else unread.push(`the project's merges (${LoopRunner.firstLine(log.error)})`)
+      else unread.push(`the project's commits (${LoopRunner.firstLine(log.error)})`)
 
       let open: Set<string> | undefined
       const listed = await read('terminals')
@@ -1967,7 +1967,7 @@ export class LoopTools {
    */
   static readonly TELL_OWNER = 'If the owner is in this session, tell them what this changed in one line now, unasked.'
   static readonly REPORT_DESCRIPTION = 'Report on the batch when the owner asks for a report or for progress: the factory reads bmad-loop\'s status,'
-    + ' each epic\'s tickets, the merges, the loop decisions, the handover sessions and Orca\'s open tabs, and gives the report in a fixed order:'
+    + ' each epic\'s tickets, the commits that finish a story, the loop decisions, the handover sessions and Orca\'s open tabs, and gives the report in a fixed order:'
     + ' the figures, what needs the owner (questions waiting for their answer, decisions that go against the plans with the follow-up each calls'
     + ' for, stories marked for a person, handover sessions waiting for them), then what was built and merged, what is running, what is left,'
     + ' and every decision in one line. Give it to the owner as your answer, in its order, adding nothing before what needs them. No file is kept.'

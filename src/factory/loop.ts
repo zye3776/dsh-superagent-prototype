@@ -49,6 +49,7 @@ import { LoopReport, type BatchReport, type ReportEpic, type ReportHandover, typ
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ExecFileRunner, type OrcaRun, type OrcaRunner } from './talk.ts'
+import type { DoorCaller } from './door.ts'
 
 /** A request the runner refuses: nothing was run, or the step that failed is named. The text is the runner's own words, safe to show the model. */
 export class LoopRefusal extends Error {
@@ -212,6 +213,11 @@ export interface LoopRunnerOptions {
   /** What the owner typed in the main session. Without it no owner's answer can be recorded: `answerOwner` refuses. */
   owner?: OwnerMessages
   runner?: OrcaRunner
+  /**
+   * The door to the Mac (`door.ts`), when DSH runs in a container copy: every row then goes to the door by its name and values and nothing runs
+   * here, so no `orca` is needed. Without it the rows run on this machine, as on the owner's Mac.
+   */
+  door?: DoorCaller
   now?: () => number
   /** Waits `ms`; tests give one that does not. */
   sleep?: (ms: number) => Promise<void>
@@ -386,6 +392,7 @@ export class LoopRunner {
   private readonly orca: string | undefined
   private readonly owner: OwnerMessages | undefined
   private readonly runner: OrcaRunner
+  private readonly door: DoorCaller | undefined
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly newId: () => string
@@ -418,6 +425,7 @@ export class LoopRunner {
     this.orca = options.orca
     this.owner = options.owner
     this.runner = options.runner ?? new ExecFileRunner()
+    this.door = options.door
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? (ms => new Promise(done => setTimeout(done, ms)))
     this.newId = options.newId ?? randomUUID
@@ -976,6 +984,10 @@ export class LoopRunner {
     const busy = this.helper
     if (busy !== undefined) {
       throw new LoopRefusal(`Helper ${busy.number} is still at work (Orca tab ${busy.handle}); one helper at a time, so wait until its result is told`)
+    }
+    if (this.door !== undefined) {
+      // A container copy sees the project read-only (the factory's AD-24) and the task file belongs in the project's epic folder.
+      throw new LoopRefusal('No helper can start from a container copy yet: a helper\'s task file goes into the project, which a copy sees read-only. The owner or the live super agent takes this blocker')
     }
     const live = this.live
     if (live?.run === undefined) throw new LoopRefusal('No bmad-loop run of this job is open with a known id, so a helper\'s task has no operator folder')
@@ -1677,8 +1689,10 @@ export class LoopRunner {
   /** Refuses with every problem the project shows: Orca does not know it, its files are not ready, or `bmad-loop validate` fails. */
   private async ready(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable): Promise<void> {
     const problems: string[] = []
-    if (this.orca === undefined) problems.push('Orca\'s command-line tool was not found, so no tab can open')
-    else {
+    // Through the door, Orca is the Mac's and the project is the Mac's folder, which this copy sees under another path, so Orca's list cannot be
+    // compared with it here: the door's own tab command names that folder, and a project Orca does not know fails there, in Orca's words.
+    if (this.door === undefined && this.orca === undefined) problems.push('Orca\'s command-line tool was not found, so no tab can open')
+    else if (this.door === undefined) {
       const repos = await this.oneShot(project, LoopCommands, LoopRunner.refused(() => table.fill('repos')))
       if (!repos.ok) problems.push(`Orca could not list its repositories: ${LoopRunner.firstLine(repos.error)}`)
       else if (!LoopRunner.orcaKnows(repos.stdout, project)) problems.push(`Orca does not know ${project}: the owner adds it to Orca`)
@@ -1729,9 +1743,11 @@ export class LoopRunner {
   private async openTab(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable, command: FilledLoopCommand): Promise<string> {
     const argv = LoopRunner.refused(() => table.tabOpen(project, LoopCommands.titleOf(command), command.argv))
     const text = LoopCommands.shellText(command.argv)
-    const orca = this.program()
+    const orca = this.door === undefined ? this.program() : undefined
     const started = this.now()
-    const result = await this.runner.run(orca, argv.slice(1), LoopRunner.ORCA_MS)
+    const result = orca === undefined
+      ? await this.door!.call(command.name, command.values, LoopRunner.ORCA_MS)
+      : await this.runner.run(orca, argv.slice(1), LoopRunner.ORCA_MS)
     const handle = result.ok ? LoopRunner.handleOf(result.stdout) : undefined
     const failure = !result.ok ? LoopRunner.firstLine(result.error) : handle === undefined ? 'Orca gave no terminal handle' : undefined
     await this.job.loopCommand(project, failure === undefined ? text : `${text} (not started: ${failure})`, this.now() - started)
@@ -1752,9 +1768,11 @@ export class LoopRunner {
   /** Closes the tab `handle` with the fixed `close` row and records it in the job log of `project`. Refused when Orca could not close it. */
   private async closeHandle(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], handle: string): Promise<void> {
     const close = LoopRunner.refused(() => new LoopCommands().fill('close', { handle }))
-    const orca = this.program()
+    const orca = this.door === undefined ? this.program() : undefined
     const started = this.now()
-    const result = await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
+    const result = orca === undefined
+      ? await this.door!.call(close.name, close.values, LoopRunner.ORCA_MS)
+      : await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
     const command = LoopCommands.shellText(close.argv)
     // A tab the owner closed by hand is gone already: Orca answers `terminal_handle_stale`, and the tab counts as closed.
     const gone = !result.ok && LoopRunner.firstLine(result.error) === LoopRunner.STALE
@@ -1768,13 +1786,20 @@ export class LoopRunner {
    * `orca` is the program Orca was found at.
    */
   private async oneShot(project: string, LoopCommands: LoopCommandsModule['LoopCommands'], command: FilledLoopCommand, record = true): Promise<OrcaRun> {
-    const [name, ...args] = command.argv
-    const program = name === 'orca' ? this.program() : name!
     const text = LoopCommands.shellText(command.argv)
     const started = this.now()
-    const result = await this.runner.run(program, args, LoopRunner.COMMAND_MS, { cwd: project })
+    const result = this.door !== undefined
+      ? await this.door.call(command.name, command.values, LoopRunner.COMMAND_MS)
+      : await this.localRun(project, command)
     if (record) await this.job.loopCommand(project, result.ok ? text : `${text} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
     return result
+  }
+
+  /** Runs a filled one-shot row here, in `project`; `orca` is the program Orca was found at. */
+  private localRun(project: string, command: FilledLoopCommand): Promise<OrcaRun> {
+    const [name, ...args] = command.argv
+    const program = name === 'orca' ? this.program() : name!
+    return this.runner.run(program, args, LoopRunner.COMMAND_MS, { cwd: project })
   }
 
   private async project(): Promise<string> {

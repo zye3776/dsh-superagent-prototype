@@ -271,14 +271,18 @@ it('refuses any method but POST, a Host header that is not loopback and a browse
 
 it('is a plugin that needs the web server and DSH\'s Session services, and mounts the route for the configured projects', () => {
   expect([plugin.name, plugin.inject]).toEqual(['dsh-superagent-factory', ['webServer', 'agents', 'sessionController', 'workspaceRegistry', 'permissionPresets', 'systemPrompt']])
-  expect(plugin.Config({ guardModule: '/factory/lib/dist/judgeGuard.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, guardModule: '/factory/lib/dist/judgeGuard.js', approvalSeconds: 120, review: {} })
+  expect(plugin.Config({ guardModule: '/factory/lib/dist/judgeGuard.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, guardModule: '/factory/lib/dist/judgeGuard.js', approvalSeconds: 120, review: {}, loop: { door: {} } })
   expect(() => plugin.Config({ guardModule: 'relative/judgeGuard.js' })).toThrow()
-  expect(plugin.Config({ projects: [project], tokenFile: tokenPath() })).toEqual({ projects: [project], tokenFile: tokenPath(), approvalSeconds: 120, review: {} })
-  expect(plugin.Config({ maskModule: maskPath() })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, maskModule: maskPath(), approvalSeconds: 120, review: {} })
+  expect(plugin.Config({ projects: [project], tokenFile: tokenPath() })).toEqual({ projects: [project], tokenFile: tokenPath(), approvalSeconds: 120, review: {}, loop: { door: {} } })
+  expect(plugin.Config({ maskModule: maskPath() })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, maskModule: maskPath(), approvalSeconds: 120, review: {}, loop: { door: {} } })
   expect(() => plugin.Config({ maskModule: 'relative/decisionMask.js' })).toThrow()
-  expect(plugin.Config({ tierModule: '/factory/lib/dist/gateTier.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, tierModule: '/factory/lib/dist/gateTier.js', approvalSeconds: 120, review: {} })
+  expect(plugin.Config({ tierModule: '/factory/lib/dist/gateTier.js' })).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, tierModule: '/factory/lib/dist/gateTier.js', approvalSeconds: 120, review: {}, loop: { door: {} } })
   expect(() => plugin.Config({ tierModule: 'relative/gateTier.js' })).toThrow()
-  expect(plugin.Config({})).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, approvalSeconds: 120, review: {} })
+  expect(plugin.Config({})).toEqual({ projects: [], tokenFile: SharedTokenFile.DEFAULT_PATH, approvalSeconds: 120, review: {}, loop: { door: {} } })
+  // The door to the Mac (epic 16, story 10): a loopback address of the copy and an absolute token file, or nothing.
+  const door = { url: 'http://127.0.0.1:7777/mcp', tokenFile: '/run/factory/door-token/value' }
+  expect(plugin.Config({ loop: { door } }).loop).toEqual({ door })
+  for (const wrong of [{ ...door, url: 'http://192.168.1.2:7777/mcp' }, { ...door, tokenFile: 'door-token/value' }]) expect(() => plugin.Config({ loop: { door: wrong } })).toThrow()
   expect(plugin.Config({ approvalSeconds: 600 }).approvalSeconds).toBe(600)
   for (const seconds of [0, 601, 1.5]) expect(() => plugin.Config({ approvalSeconds: seconds }), String(seconds)).toThrow()
   expect(plugin.Config({ review: { orca: '/opt/homebrew/bin/orca' } }).review).toEqual({ orca: '/opt/homebrew/bin/orca' })

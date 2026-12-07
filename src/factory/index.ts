@@ -26,6 +26,7 @@ import s from '@deepseek-ai/schemastery'
 import { PendingApprovals } from './approvals.ts'
 import { AssessRoute } from './assess.ts'
 import { DecisionWriter, FactoryMaskModule } from './decisions.ts'
+import { DoorClient } from './door.ts'
 import { EnvironmentsCloser, EnvironmentsLedger, EnvironmentsLogs, EnvironmentsRoute } from './environments.ts'
 import { GuidelineSection } from './guideline.ts'
 import { FactoryJob } from './job.ts'
@@ -68,6 +69,14 @@ export const Config = s.object({
     saveBranch: s.string().pattern(SaveBranchName.PATTERN)
       .description('The branch of the factory repository\'s remote that Accept and "Write trend report" save to: a plain branch name, such as main. Optional. The repository is always the factory repository, found through ZEES_FACTORY_DIR and its origin. Every save step uses this branch: the fetch, the commit the save starts from, the check that it did not move on, the version number, the merge request\'s target and the merge. While it is set, the decision guideline is read from this branch too: every session\'s starting guideline, the review page\'s versions and the trend report\'s input, so a session started after an Accept gets the new version. While it is unset, nothing is saved: Accept and "Write trend report" are refused, and the guideline is read from main. While Epic 3 is built it names a trial branch, and main or the remote\'s default branch is refused; it is switched to main only when the owner moves Epic 3 to main.'),
   }).default({}).description('The review page\'s review talk, its Accept and the branch Accept saves to.'),
+  loop: s.object({
+    door: s.object({
+      url: s.string().pattern(/^http:\/\/127\.0\.0\.1:\d+\//)
+        .description('The door\'s MCP address inside the container copy: the local port the copy\'s start script forwards to the door\'s socket.'),
+      tokenFile: s.string().pattern(/^\//)
+        .description('The file holding this copy\'s own door token, mounted read-only by the factory\'s app-containers server. Absolute path.'),
+    }).default({}).description('The door to the Mac (the factory\'s AD-22), set only in a container copy that has one. Optional; with both url and tokenFile set, every row of the loop runner goes to the door\'s loop_command tool by its name and values and runs on the Mac, and no orca is looked for here. Without them the rows run on this machine.'),
+  }).default({}).description('How the loop runner runs its table\'s rows.'),
 })
 export type FactoryConfig = ReturnType<typeof Config>
 export function apply(ctx: Context, config: FactoryConfig): void {
@@ -96,7 +105,11 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   watch.install(ctx)
   // The loop runner (AD-12): the main session's agree_batch, start_loop, finish_loop and stop_batch tools, with the factory's built files beside the job log's.
   const loopTable = LoopTable.beside(config.recordsModule)
-  const loop = new LoopRunner({ job, table: loopTable, orca: OrcaLauncher.find(config.review?.orca), owner: watch })
+  // In a container copy with a door, the rows run on the Mac through it, and this copy has no orca of its own to look for.
+  const doorUrl = config.loop?.door?.url
+  const doorToken = config.loop?.door?.tokenFile
+  const door = doorUrl === undefined || doorToken === undefined ? undefined : new DoorClient({ url: doorUrl, tokenFile: doorToken })
+  const loop = new LoopRunner({ job, table: loopTable, orca: door === undefined ? OrcaLauncher.find(config.review?.orca) : undefined, owner: watch, door })
   // Without a working records module there is no job log to take up or report on; the plugin says so once elsewhere.
   const loopHistory = { actions: async (project: string) => (await records.reader().catch(() => undefined))?.read(project).actions ?? [] }
   new LoopTools(loop, id => id === watch.mainSession, id => id.startsWith(JudgeSessions.PREFIX), loopHistory).install(ctx)
@@ -146,6 +159,7 @@ export {
   type CloseSender, type CopyMood, type EnvironmentLogLine, type EnvironmentsParts, type LedgerRead, type LedgerSource, type LogSource, type MemoryParts, type ProjectLog,
   type RunningRow, type SelectedPanel, type WaitingRow,
 } from './environments.ts'
+export { DoorClient, type DoorCaller, type DoorSettings } from './door.ts'
 export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher } from './docs.ts'
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'

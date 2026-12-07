@@ -13,6 +13,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LoopRefusal, LoopRunner, LoopTable, LoopTools, type LoopJob } from '../src/factory/loop.ts'
 import { LOOP_WAIT_PREFIX, RecordsRefusal, isOwnerWait, type LoopDecision } from '../src/factory/records.ts'
 import type { OrcaRun, OrcaRunner, RunOptions } from '../src/factory/talk.ts'
+import type { DoorCaller } from '../src/factory/door.ts'
 
 const COMMANDS = `const ROWS = {
   validate: ['bmad-loop', 'validate'], list: ['bmad-loop', 'list', '--json'], status: ['bmad-loop', 'status', '<run>', '--json'],
@@ -612,6 +613,82 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
     expect(world.calls.some(call => call.line.includes('terminal create'))).toBe(false)
     await expect(make({ table: LoopTable.beside(undefined) }).agree(['epic-one'])).rejects.toThrow('not configured')
     await expect(make({ table: new LoopTable(join(standInFolder, 'missing', 'x.js')) }).agree(['epic-one'])).rejects.toThrow('could not be loaded')
+  })
+
+  describe('through the door to the Mac (the factory\'s epic 16, story 10)', () => {
+    /**
+     * A stand-in door: it gets only a row's name and values, fills the row with the same table as the real door, and runs it in the scripted world
+     * in the project's folder; a tab row through Orca's tab command, as the real door does with the Mac's orca.
+     */
+    class StandInDoor implements DoorCaller {
+      readonly calls: { name: string; values: Record<string, string> }[] = []
+      unreachable: string | undefined
+      async call(name: string, values: Readonly<Record<string, string>>): Promise<OrcaRun> {
+        this.calls.push({ name, values: { ...values } })
+        if (this.unreachable !== undefined) return { ok: false, error: this.unreachable }
+        const { LoopCommands } = await table.module()
+        const commands = new LoopCommands()
+        const filled = commands.fill(name, values)
+        const argv = filled.tab ? commands.tabOpen(project, LoopCommands.titleOf(filled), filled.argv) : filled.argv
+        const [program, ...args] = argv
+        return world.run(program === 'orca' ? '/bin/orca' : program!, args, 0, filled.tab ? {} : { cwd: project })
+      }
+    }
+    let door: StandInDoor
+    let through: LoopRunner
+    beforeEach(() => {
+      door = new StandInDoor()
+      through = new LoopRunner({ job, table, orca: undefined, owner, runner: world, door, now: () => (clock += 5), sleep: async () => {}, newId: () => `id-${++ids}` })
+    })
+
+    it('starts a run with no orca of its own: each row goes to the door by name and values, and the job log reads as on the Mac', async () => {
+      await through.agree(['epic-one'])
+      const run = await through.start('epic-one')
+      const runId = world.runs[0]!.run_id
+      expect(door.calls).toEqual([
+        { name: 'stories', values: { epic: 'epic-one' } },
+        { name: 'validate', values: {} },
+        { name: 'list', values: {} },
+        { name: 'dry-run', values: { epic: 'epic-one' } },
+        { name: 'run', values: { epic: 'epic-one' } },
+        { name: 'list', values: {} },
+        { name: 'attach', values: { run: runId } },
+      ])
+      // Orca's repository list is not compared with the copy's own path for the project: the door's tab names the Mac's folder.
+      expect(world.calls.map(call => call.line)).not.toContain('/bin/orca repo list --json')
+      expect(run).toMatchObject({ epic: 'epic-one', handle: 'term_tab-1', attach: 'term_tab-2', run: runId })
+      expect(job.commands.slice(-3)).toEqual(['bmad-loop run --epic epic-one', 'bmad-loop list --json', `bmad-loop attach ${runId}`])
+    })
+
+    it('records a failed row with the door\'s error text, and a tab the owner closed already counts as closed', async () => {
+      await through.agree(['epic-one'])
+      const run = await through.start('epic-one')
+      world.failing.set('bmad-loop cleanup', 'boom')
+      world.failing.set(`/bin/orca terminal close --terminal ${run.attach} --tab`, 'terminal_handle_stale')
+      world.finish(run.run!)
+      const finished = await through.finish()
+      expect(job.commands).toContain('bmad-loop cleanup (failed: boom)')
+      expect(job.commands).toContain(`orca terminal close --terminal ${run.attach} --tab (already closed)`)
+      expect(finished.problems.some(problem => problem.includes('terminal_handle_stale'))).toBe(false)
+    })
+
+    it('refuses to start when the door does not answer, in the door\'s words, and opens no tab', async () => {
+      await through.agree(['epic-one'])
+      door.unreachable = 'the door to the Mac (http://127.0.0.1:7777/mcp) did not answer: fetch failed'
+      await expect(through.start('epic-one')).rejects.toThrow('the door to the Mac')
+      expect(world.calls.some(call => call.line.includes('terminal create'))).toBe(false)
+    })
+
+    it('starts no helper: the task file would go into the read-only project, so nothing is written and no tab opens', async () => {
+      const folder = join(project, '_bmad-output', 'initiative-x', 'tickets', 'epic-one')
+      mkdirSync(folder, { recursive: true })
+      await through.agree(['epic-one'])
+      const run = await through.start('epic-one')
+      const before = door.calls.length
+      await expect(through.startHelper('Fix broken.json.')).rejects.toThrow('No helper can start from a container copy yet')
+      expect(existsSync(join(folder, `operator-${run.run}`))).toBe(false)
+      expect(door.calls.length).toBe(before)
+    })
   })
 
   describe('a helper (story 8.6)', () => {

@@ -159,6 +159,7 @@ export {
   type CloseSender, type CopyMood, type EnvironmentLogLine, type EnvironmentsParts, type LedgerRead, type LedgerSource, type LogSource, type MemoryParts, type ProjectLog,
   type RunningRow, type SelectedPanel, type WaitingRow,
 } from './environments.ts'
+export { DoorClient, type DoorCaller, type DoorSettings } from './door.ts'
 export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher } from './docs.ts'
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'

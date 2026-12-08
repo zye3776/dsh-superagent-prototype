@@ -5,7 +5,8 @@
  * kind `fork`: `approve` with `choice` set to one offered option id, or `ask_owner` with no choice.
  *
  * This file holds what is particular to a fork: the check of the posted body (`ForkRequestShape`), the judge interface (`ForkJudge`), the stand-in
- * judge that answers until the real one is connected (`StandInForkJudge`, always the first option), the check of a judge's verdict
+ * judge for where no model is asked (`StandInForkJudge`, always the first option; the plugin wires the real one, `ModelForkJudge` in
+ * `forkverdict.ts`), the check of a judge's verdict
  * (`ForkVerdictShape`) and the one-line summary of the job log's `fork_answer` line (`ForkSummary`). The question and its options are kept in that
  * summary, not in a field of their own: the decision record holds why, the summary holds what was asked (factory epic-technical-forks, 2026-12-06).
  * It imports only Node's own modules and `decisions.ts`, so Node can run it straight from source.
@@ -74,7 +75,8 @@ export class ForkVerdictShape {
 }
 
 /**
- * Stands in for the fork judge until the real one is connected (factory story 13.2): it asks no model and always takes the first offered option.
+ * Stands in for the fork judge where no model is asked, as the route's default (the plugin wires `ModelForkJudge`, `forkverdict.ts`): it asks no
+ * model and always takes the first offered option.
  * It is low risk by its own grade, so the decision's tier is 3, set by the judge.
  */
 export class StandInForkJudge implements ForkJudge {
@@ -83,7 +85,7 @@ export class StandInForkJudge implements ForkJudge {
     const first = request.options[0]!
     return { decision_id: randomUUID(), request_id: request.request_id, kind: 'fork', decision: 'approve', choice: first.id, risk: 'low',
       ...TierChoice.of(null, 'low'),
-      reason: `Stand-in fork judge: it takes the first offered option until the real judge is connected (story ${request.story}, plan ${request.plan_ref}).`,
+      reason: `Stand-in fork judge: it asks no model and takes the first offered option (story ${request.story}, plan ${request.plan_ref}).`,
       alternative: '', cites: StandInForkJudge.CITES, reads: [], tokens: 0 }
   }
 }

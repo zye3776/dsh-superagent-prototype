@@ -217,7 +217,7 @@ export class JudgeAnswer {
       return {
         decision_id: randomUUID(), request_id: request.request_id, kind: 'permission', decision, choice: null, risk: this.risk, ...tier,
         reason: decision === 'ask_owner' ? `${this.reason} ${JudgeAnswer.HARD_TO_UNDO} ${broken.reason}` : broken.reason,
-        alternative: decision === 'deny' ? broken.alternative : '', cites: broken.cites, reads: this.readsOf(judge, reads, helperReads), tokens,
+        alternative: decision === 'deny' ? broken.alternative : '', cites: broken.cites, reads: JudgeAnswer.readsOf(this.listed, judge, reads, helperReads), tokens,
       }
     }
     return {
@@ -226,7 +226,7 @@ export class JudgeAnswer {
       // Only a deny says what to do instead; an alternative the judge wrote for another decision is left out.
       alternative: decision !== 'deny' ? '' : this.alternative === '' ? JudgeAnswer.ALTERNATIVE : this.alternative,
       cites: this.cites === '' ? JudgeAnswer.CITES : this.cites,
-      reads: this.readsOf(judge, reads, helperReads), tokens,
+      reads: JudgeAnswer.readsOf(this.listed, judge, reads, helperReads), tokens,
     }
   }
 
@@ -235,15 +235,16 @@ export class JudgeAnswer {
    * `used` is the judge's own word, and `false` for a file it read and did not list.
    * Then the files only its helpers read, marked `by: 'helper'`; a file the judge read itself is recorded once, as the judge's. A helper's file counts as used
    * when the judge listed it as used: the listed path, made full as the judge's own reads are (`pathOf`), is that exact file.
+   * `listed` is what the judge's answer says it read. The fork judge (`forkverdict.ts`) records its reads with this too.
    */
-  private readsOf(judge: Pick<AskedJudge, 'readPath' | 'pathOf'>, reads: readonly string[], helperReads: readonly string[] = []): DecisionRead[] {
+  static readsOf(listed: readonly DecisionRead[], judge: Pick<AskedJudge, 'readPath' | 'pathOf'>, reads: readonly string[], helperReads: readonly string[] = []): DecisionRead[] {
     const used = new Map<string, boolean>()
-    for (const read of this.listed) {
+    for (const read of listed) {
       const full = judge.readPath(read.path)
       if (full !== undefined) used.set(full, (used.get(full) ?? false) || read.used)
     }
     const own = [...new Set([...reads, ...used.keys()])]
-    const listedUsed = new Set(this.listed.filter(read => read.used).map(read => judge.pathOf(read.path)))
+    const listedUsed = new Set(listed.filter(read => read.used).map(read => judge.pathOf(read.path)))
     const helperUsed = (path: string) => listedUsed.has(path)
     return [...own.map(path => ({ path, used: used.get(path) ?? false })),
       ...[...new Set(helperReads)].filter(path => !own.includes(path)).map(path => ({ path, used: helperUsed(path), by: 'helper' as const }))]
@@ -254,8 +255,9 @@ export class JudgeAnswer {
    * after another object the judge quoted (such as the request), and inside braces that are not JSON themselves.
    * A second object with a `decision` makes the answer unusable: a worker can put such an object in its request, the judge may quote it, and no rule
    * could then tell which of the two is the judge's own. So does a field named twice, of which `JSON.parse` would silently keep the last.
+   * @param key - the text field that marks the answer: `decision` here, `choice` for the fork judge (`forkverdict.ts`).
    */
-  private static onlyObject(text: string): Record<string, unknown> {
+  static onlyObject(text: string, key = 'decision'): Record<string, unknown> {
     let found: Record<string, unknown> | undefined
     for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
       const end = JudgeAnswer.closingOf(text, start)
@@ -263,13 +265,13 @@ export class JudgeAnswer {
       const written = text.slice(start, end + 1)
       let value: unknown
       try { value = JSON.parse(written) } catch { continue /* braces that are not JSON: the next opening brace is tried */ }
-      if (value === null || typeof value !== 'object' || Array.isArray(value) || typeof (value as Record<string, unknown>).decision !== 'string') continue
-      if (found !== undefined) throw new UnusableAnswer('it holds more than one JSON object with a `decision`; answer with one object and quote no other')
+      if (value === null || typeof value !== 'object' || Array.isArray(value) || typeof (value as Record<string, unknown>)[key] !== 'string') continue
+      if (found !== undefined) throw new UnusableAnswer(`it holds more than one JSON object with a \`${key}\`; answer with one object and quote no other`)
       if (JudgeAnswer.namesFieldTwice(written)) throw new UnusableAnswer('its JSON object names a field more than once')
       found = value as Record<string, unknown>
       start = end // what is inside the answer is part of it, not a second answer
     }
-    if (found === undefined) throw new UnusableAnswer('it holds no JSON object with a `decision`')
+    if (found === undefined) throw new UnusableAnswer(`it holds no JSON object with a \`${key}\``)
     return found
   }
 
@@ -311,13 +313,13 @@ export class JudgeAnswer {
     return -1
   }
 
-  private static oneOf<Value extends string>(fields: Record<string, unknown>, name: string, values: readonly Value[]): Value {
+  static oneOf<Value extends string>(fields: Record<string, unknown>, name: string, values: readonly Value[]): Value {
     const value = fields[name]
     if (typeof value === 'string' && (values as readonly string[]).includes(value)) return value as Value
     throw new UnusableAnswer(`\`${name}\` must be one of ${values.map(one => `"${one}"`).join(', ')}`)
   }
 
-  private static textOf(value: unknown): string { return typeof value === 'string' ? value.trim() : '' }
+  static textOf(value: unknown): string { return typeof value === 'string' ? value.trim() : '' }
 
   /** The `temp` list the judge wrote, as far as it can be read: the entries with a path and an action as texts, without spaces around them and with the action in small letters. `TempRule` checks the actions. */
   private static tempOf(value: unknown): TempListed[] {
@@ -330,7 +332,7 @@ export class JudgeAnswer {
   }
 
   /** The `reads` the judge wrote, as far as they can be read: an entry is a path, or `{ path, used }`, where a missing `used` counts as used. */
-  private static listedOf(value: unknown): DecisionRead[] {
+  static listedOf(value: unknown): DecisionRead[] {
     if (!Array.isArray(value)) return []
     return value.flatMap((entry: unknown): DecisionRead[] => {
       if (typeof entry === 'string') return entry === '' ? [] : [{ path: entry, used: true }]
@@ -388,8 +390,8 @@ export class ModelJudge implements Judge {
     }
   }
 
-  /** The opened judge, unless the time is up first. A refusal of the open is passed on as it is; any other failure is a 503 that does not repeat the error's text. */
-  private static async opened(open: Promise<AskedJudge>, signal: AbortSignal): Promise<AskedJudge> {
+  /** The opened judge, unless the time is up first. The fork judge (`forkverdict.ts`) opens its judge through this too. A refusal of the open is passed on as it is; any other failure is a 503 that does not repeat the error's text. */
+  static async opened(open: Promise<AskedJudge>, signal: AbortSignal): Promise<AskedJudge> {
     const late = Promise.withResolvers<never>()
     const giveUp = () => { late.reject(new AssessRefusal(503, ModelJudge.TOO_SLOW)) }
     if (signal.aborted) giveUp()
@@ -405,7 +407,8 @@ export class ModelJudge implements Judge {
     }
   }
 
-  private static async asked(judge: AskedJudge, text: string | (() => string), signal: AbortSignal, options: ConsultOptions) {
+  /** The judge's reply to one question; a failure is a 503 that says whether the time was up. The fork judge (`forkverdict.ts`) asks through this too. */
+  static async asked(judge: AskedJudge, text: string | (() => string), signal: AbortSignal, options: ConsultOptions) {
     try { return await judge.consult(text, signal, options) }
     catch { throw new AssessRefusal(503, signal.aborted ? ModelJudge.TOO_SLOW : ModelJudge.NOT_ASKED) }
   }

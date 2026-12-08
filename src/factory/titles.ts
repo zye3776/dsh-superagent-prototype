@@ -41,6 +41,17 @@ export class SessionTitle {
     return request === undefined ? start : `${start}${SessionTitle.SEPARATOR}${SessionTitle.cut(SessionTitle.subjectOf(project, request))}`
   }
 
+  /** What a judge title puts before a fork's question. */
+  static readonly FORK = 'fork:'
+
+  /**
+   * The title of a judge thread while it answers a technical fork: `[judge] <folder> · fork: <question>`, the question cut as any subject is and
+   * without the project's full path. The judge thread is the worker session's own, the one that also decides its permission requests.
+   */
+  static fork(project: string, question: string): string {
+    return SessionTitle.judge(project, { reason: `${SessionTitle.FORK} ${question}` })
+  }
+
   /** The title of the thread that writes the trend report of guideline version `version` in `project`: `[trend] <folder> · guideline v3`. */
   static trend(project: string, version: number | string): string {
     return `${SessionTitle.TREND} ${SessionTitle.folderOf(project)}${SessionTitle.SEPARATOR}guideline v${version}`

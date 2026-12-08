@@ -408,19 +408,23 @@ export class JudgeSession {
       if (overBudget || session.id !== agent.session.id || !JudgeSession.STEP_EVENTS.includes(event.type)) return
       if (TokenTally.of(agent.session.snapshotEvents().slice(before)) <= budget) return
       overBudget = true
-      // DSH's own stop, as the executor stops a worker's turn (`executor/dsh.ts`); `stopActivity` is not used (see `shelve`).
-      agent.cancel({ kind: 'user' }, { keepInbox: false })
+      // DSH's own stop, as the executor stops a worker's turn (`executor/dsh.ts`); `stopActivity` is not used (see `shelve`). It runs after DSH has
+      // finished publishing this event, as the executor defers its own stop, because a write to the Session while DSH publishes is refused.
+      queueMicrotask(() => { agent.cancel({ kind: 'user' }, { keepInbox: false }) })
     })
     agent.followup(freezeMessage({ id: MessageId(`dsh-superagent-factory:${randomUUID()}`), role: 'user' as const, content: [{ type: 'text' as const, text }],
       source: { kind: 'dsh-superagent-factory' as const, form: 'relay' as const } }))
     const aborted = Promise.withResolvers<never>()
     const abort = () => { aborted.reject(signal.reason) }
     signal.addEventListener('abort', abort, { once: true })
+    const idle = agent.whenIdle()
+    // The budget is watched until the judge's turn ends, not until the caller stops waiting: a turn given up at the time limit keeps running, and its
+    // tokens are still held to the budget.
+    if (unwatch !== undefined) void idle.catch(() => {}).then(unwatch)
     try {
-      await Promise.race([agent.whenIdle(), aborted.promise])
+      await Promise.race([idle, aborted.promise])
     } finally {
       signal.removeEventListener('abort', abort)
-      unwatch?.()
       // From here on the question counts as answered: a helper still running for it is stopped, and its reads are not recorded.
       question.open = false
       question.closed.abort()

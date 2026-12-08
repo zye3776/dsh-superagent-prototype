@@ -246,6 +246,25 @@ describe('ModelForkJudge and the token budget (story 13.3)', () => {
     expect(asked()).toHaveLength(1)
   })
 
+  it('keeps holding a turn to the budget after the fork gave up waiting at its time limit', async () => {
+    // Slower than the time limit: the caller gets its 503 while the judge is still well under budget.
+    const slow: FakeReply = async (_text, _run, _call, turn) => {
+      for (let step = 1; !turn.cancelled.aborted; step++) {
+        if (step > 1000) throw new Error('the turn was never cancelled')
+        turn.record(JudgeEvents.message(turn.number, step, { message: STEP }, 'Still looking.'))
+        await new Promise(resolve => { setTimeout(resolve, 5) })
+      }
+      return 'cancelled'
+    }
+    const { judge, dsh } = forkJudge(slow, 20, 8 * STEP_TOKENS)
+    expect((await refusalOf(judge.decide(forkOf()))).status).toBe(503)
+    expect(threadOf(dsh).cancel).not.toHaveBeenCalled()
+    // The turn runs on after the caller left; plain code still stops it once it passes the budget, then stops listening.
+    for (let wait = 0; wait < 400 && threadOf(dsh).listening!() > 0; wait++) await new Promise(resolve => { setTimeout(resolve, 5) })
+    expect(threadOf(dsh).cancel).toHaveBeenCalledTimes(1)
+    expect(threadOf(dsh).listening!()).toBe(0)
+  })
+
   it('gives the repair question only what is left of the budget, and stops it there', async () => {
     let turn = 0
     const { judge, dsh, asked } = forkJudge((text, run, call, current) => ++turn === 1 ? inSteps('no idea', 3) : greedy(text, run, call, current), undefined, 3500)

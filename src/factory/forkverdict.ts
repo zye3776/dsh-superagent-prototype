@@ -158,18 +158,53 @@ export class ForkAnswer {
   }
 }
 
+/** Gives the token budget of one fork answer (`budget.fork_tokens`). It rejects with `AssessRefusal(503)` when there is none (`FactoryForkBudget`). */
+export interface ForkBudgetSource { tokens(): Promise<number> }
+
+/** The decision for a fork whose judge ran out of its token budget before it answered: plain code hands the fork to the owner. */
+export class ForkBudgetVerdict {
+  /** What the decision cites: the setting that set the budget. */
+  static readonly CITES = 'budget.fork_tokens'
+  /** The reason the decision gives, for a budget of `budget` tokens. */
+  static reason(budget: number): string {
+    return `The fork's token budget (budget.fork_tokens = ${budget}) ran out before the judge answered.`
+  }
+
+  /**
+   * `ask_owner` with no choice and high risk, the tier high risk gives, the files read as they were tallied (none counts as used: the judge never said)
+   * and the tokens spent.
+   */
+  static of(request: ForkRequest, budget: number, judge: Pick<AskedJudge, 'readPath' | 'pathOf'>, reads: readonly string[], tokens: number,
+    helperReads: readonly string[]): ForkVerdict {
+    return {
+      decision_id: randomUUID(), request_id: request.request_id, kind: 'fork', decision: 'ask_owner', choice: null, risk: 'high', ...TierChoice.of(null, 'high'),
+      reason: ForkBudgetVerdict.reason(budget), alternative: '', cites: ForkBudgetVerdict.CITES,
+      reads: JudgeAnswer.readsOf([], judge, reads, helperReads), tokens,
+    }
+  }
+}
+
 /**
  * Decides each fork by asking the judge thread of the asking worker session (AD-8), as `ModelJudge` decides a permission request: one question, one more
- * after an answer that cannot be used, and `AssessRefusal(503)` for every failure, so nothing is written: a judge that cannot be opened or asked, no
- * usable answer, or no answer within the time limit, which covers the opening and both questions together.
+ * after an answer that cannot be used, and `AssessRefusal(503)` for every failure, so nothing is written: no budget, a judge that cannot be opened or
+ * asked, no usable answer, or no answer within the time limit, which covers the opening and both questions together.
+ * The answer's tokens are held to `budget.fork_tokens` by plain code (story 13.3): each question may use only what is left of the budget, the judge's turn
+ * is cancelled once it runs past that, and the fork then goes to the owner (`ForkBudgetVerdict`), so the decision's `tokens` is at most the budget plus
+ * one step. A repair question is not asked when nothing is left.
  */
 export class ModelForkJudge implements ForkJudge {
-  /** @param now - the clock the fork's arrival is read from, so the judge's helper windows count from it; tests set it. */
-  constructor(private readonly judges: JudgeOpener, private readonly timeoutMs: number = ModelJudge.TIMEOUT_MS, private readonly now: () => number = Date.now) {}
+  /**
+   * @param budget - the token budget of one fork answer, read again for every fork.
+   * @param now - the clock the fork's arrival is read from, so the judge's helper windows count from it; tests set it.
+   */
+  constructor(private readonly judges: JudgeOpener, private readonly budget: ForkBudgetSource, private readonly timeoutMs: number = ModelJudge.TIMEOUT_MS,
+    private readonly now: () => number = Date.now) {}
 
   async decide(request: ForkRequest): Promise<ForkVerdict> {
     // The helper windows count from here, as for a permission request.
     const arrived = this.now()
+    // Without a budget no judge is asked and nothing is written.
+    const budget = await this.budget.tokens()
     const signal = AbortSignal.timeout(this.timeoutMs)
     const judge = await ModelJudge.opened(this.judges.open(request.project, request.session_id), signal)
     const question = new ForkQuestion(request)
@@ -180,11 +215,15 @@ export class ModelForkJudge implements ForkJudge {
     let tokens = 0
     let text: string | (() => string) = () => question.text(judge.brief())
     for (let attempt = 1; ; attempt++) {
+      const left = budget - tokens
+      if (left <= 0) return ForkBudgetVerdict.of(request, budget, judge, reads, tokens, helperReads)
       // A fork has no gate tier, so its first question may use helpers and lookups; the repair question uses no helpers.
-      const reply = await ModelJudge.asked(judge, text, signal, attempt === 1 ? { arrived, tier: null, title } : { arrived, tier: null, title, helpers: false })
+      const reply = await ModelJudge.asked(judge, text, signal,
+        attempt === 1 ? { arrived, tier: null, title, budgetTokens: left } : { arrived, tier: null, title, helpers: false, budgetTokens: left })
       for (const path of reply.reads) if (!reads.includes(path)) reads.push(path)
       for (const path of reply.helperReads ?? []) if (!helperReads.includes(path)) helperReads.push(path)
       tokens += reply.tokens
+      if (reply.overBudget === true) return ForkBudgetVerdict.of(request, budget, judge, reads, tokens, helperReads)
       try { return ForkAnswer.parse(reply.text).verdict(request, judge, reads, tokens, helperReads) }
       catch (error) {
         if (!(error instanceof UnusableAnswer)) throw error

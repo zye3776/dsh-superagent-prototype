@@ -109,6 +109,39 @@ it('holds no approval for a fork answer', async () => {
   expect(approvals.size).toBe(0)
 })
 
+/** Posts a claim to `/claim` as the factory's hook does: the call's key with the shared token. */
+function claim(body: Record<string, unknown>): Promise<Answer> {
+  const sent = Buffer.from(JSON.stringify(body))
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path: AssessRoute.CLAIM_PATH, method: 'POST',
+      headers: { [SharedTokenFile.HEADER]: TOKEN, 'content-length': String(sent.length) } }, res => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> }) }
+        catch (error) { reject(error as Error) }
+      })
+    })
+    req.on('error', reject)
+    req.end(sent)
+  })
+}
+
+it('lets no later permission request through: after a fork that chose an option, /claim holds nothing for that option\'s action (story 13.3)', async () => {
+  await serve()
+  const answer = await fork()
+  expect(answer.body).toMatchObject({ decision: 'approve', choice: 'a' })
+  // The hook's claim for the action option a names, in the same session, as it would post it when the worker runs that action.
+  for (const fields of [{}, { cwd: project, tier: null }, { cwd: project, tier: 3 }]) {
+    const claimed = await claim({ request_id: 'req-a', request_key: 'key-of-option-a-action', session_id: 's1', project, ...fields })
+    expect(claimed.status).toBe(200)
+    expect(claimed.body).toEqual({ claimed: false, request_id: 'req-a', decision_id: null, project })
+  }
+  // The fork's own decision id is never handed out as an approval either.
+  expect(JSON.stringify(log.permissions)).not.toContain(String(answer.body.decision_id))
+  expect(approvals.size).toBe(0)
+})
+
 it('refuses a fork without the ask key, with a wrong key, or with the key of another session, and writes nothing', async () => {
   await serve()
   for (const headers of [{ [AskKey.HEADER]: undefined }, { [AskKey.HEADER]: 'wrong' }, { [AskKey.HEADER]: keyFor('s2') },

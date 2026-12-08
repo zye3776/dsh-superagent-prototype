@@ -13,7 +13,13 @@ export type ToolCaller = (execution: FakeExecution) => Promise<string>
  * tool runs, and returns the refusal, or `undefined` when the call may run. `call` also runs a tool registered on the agent (`docs_lookup`, `ask_helper`)
  * when its guards let it. A promise makes the judge slow.
  */
-export type FakeReply = (text: string, run: GuardFunction, call: ToolCaller) => string | FakeAnswer | Promise<string | FakeAnswer>
+export type FakeReply = (text: string, run: GuardFunction, call: ToolCaller, turn: FakeTurn) => string | FakeAnswer | Promise<string | FakeAnswer>
+/**
+ * The turn a fake judge is answering in: its number, `record` to add a step's event to the Session while the turn runs (the agent's `session/event`
+ * listeners hear it at once, as DSH's are told after each append), and `cancelled`, aborted when the agent's `cancel` stopped the turn. A cancelled turn
+ * records no final answer.
+ */
+export interface FakeTurn { number: number; record(event: FakeEvent): void; cancelled: AbortSignal }
 /**
  * An answer that also says what the judge Session records for it, so a fake judge can report token usage. `events` are appended before the answer's
  * `assistant/message`, as the steps and attempts before the last one. `usage` and `stream` are put on that message, and `step` is its step in the turn (1 if left out).
@@ -33,6 +39,10 @@ export interface FakeAgent {
   /** Every tool registered on the agent's own scope, in order (the judge's `docs_lookup` and `ask_helper`). */
   registered: FakeTool[]
   session: { id: string; snapshotEvents(): FakeEvent[] }
+  /** Stops the turn that runs, as DSH's agent does; a `vi.fn`, so a test sees every call with its cause and options. */
+  cancel?(cause: { kind: string }, options?: { keepInbox?: boolean }): void
+  /** The number of `session/event` listeners now on the agent. */
+  listening?(): number
 }
 
 /** A tool registered on an agent, as the stand-in keeps it. */
@@ -70,9 +80,28 @@ export function fakeDsh(reply: FakeReply = text => `answer to: ${text}`, options
   const agentOf = (id: string): FakeAgent => {
     const events: FakeEvent[] = []
     let idle = Promise.resolve()
+    /** The agent's `session/event` listeners, told of each event after it is appended, as DSH tells agent-scoped ones. */
+    const listeners: ((session: { id: string }, event: FakeEvent) => void)[] = []
+    const record = (event: FakeEvent) => {
+      events.push(event)
+      for (const listener of [...listeners]) listener(agent.session, event)
+    }
+    /** Aborted by `cancel` while a turn runs. */
+    let running: AbortController | undefined
     const agent = { id, guards: [] as GuardFunction[], allowed: [] as string[][], asked: [] as string[], registered: [] as FakeTool[],
       session: { id, snapshotEvents: () => [...events] },
-      ctx: { tools: {
+      cancel: vi.fn((_cause: { kind: string }, _options?: { keepInbox?: boolean }) => { running?.abort() }),
+      ctx: {
+        on: vi.fn((name: string, listener: (session: { id: string }, event: FakeEvent) => void) => {
+          if (name !== 'session/event') throw new Error(`the stand-in has no event ${name}`)
+          listeners.push(listener)
+          return () => {
+            const at = listeners.indexOf(listener)
+            if (at >= 0) listeners.splice(at, 1)
+            return at >= 0
+          }
+        }),
+        tools: {
         restrict: vi.fn((filter: { allow: string[] }) => {
           const unknown = options.restrictable === undefined ? [] : filter.allow.filter(name => !options.restrictable!.includes(name))
           if (unknown.length > 0) throw new Error(`tools.restrict() names unknown global tools ${unknown.join(', ')}`)
@@ -82,20 +111,31 @@ export function fakeDsh(reply: FakeReply = text => `answer to: ${text}`, options
         register: vi.fn((tool: FakeTool) => { agent.registered.push(tool); return () => {} }),
         guard: vi.fn((guard: GuardFunction) => { agent.guards.push(guard); return () => {} }),
       } },
+      /** The number of `session/event` listeners now on the agent. */
+      listening: () => listeners.length,
       followup: vi.fn((message: { content: { type: string; text: string }[] }) => {
         const text = message.content.map(block => block.text).join('')
         agent.asked.push(text)
         order.push('send')
         // The turn is the number of the question, as a real Session starts a turn for each message it is sent.
         const turn = agent.asked.length
-        events.push({ type: 'user/message', data: { message } })
+        record({ type: 'user/message', data: { message } })
         idle = idle.then(async () => {
-          await new Promise(resolve => { setTimeout(resolve, 1) })
-          const replied = await reply(text, execution => guarded(agent, execution), execution => callTool(agent, execution))
-          const answer: FakeAnswer = typeof replied === 'string' ? { text: replied } : replied
-          events.push(...answer.events ?? [])
-          events.push({ type: 'assistant/message', data: { turn, step: answer.step ?? 1, message: { content: [{ type: 'text', text: answer.text }] },
-            stream: answer.stream ?? [], ...answer.usage === undefined ? {} : { usage: answer.usage } } })
+          const cancelled = new AbortController()
+          running = cancelled
+          try {
+            await new Promise(resolve => { setTimeout(resolve, 1) })
+            const replied = await reply(text, execution => guarded(agent, execution), execution => callTool(agent, execution),
+              { number: turn, record, cancelled: cancelled.signal })
+            // A cancelled turn ends where it was stopped: no final answer is recorded.
+            if (cancelled.signal.aborted) return
+            const answer: FakeAnswer = typeof replied === 'string' ? { text: replied } : replied
+            for (const event of answer.events ?? []) record(event)
+            record({ type: 'assistant/message', data: { turn, step: answer.step ?? 1, message: { content: [{ type: 'text', text: answer.text }] },
+              stream: answer.stream ?? [], ...answer.usage === undefined ? {} : { usage: answer.usage } } })
+          } finally {
+            running = undefined
+          }
         })
       }),
       whenIdle: () => idle }

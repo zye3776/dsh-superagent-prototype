@@ -41,6 +41,7 @@ import { ExecFileRunner, OrcaLauncher, ReviewTalks } from './talk.ts'
 import { FactoryTierModule } from './tier.ts'
 import { SharedTokenFile } from './token.ts'
 import { TrendWriter } from './trends.ts'
+import { FactoryForkBudget } from './forkbudget.ts'
 import { ModelForkJudge } from './forkverdict.ts'
 import { ModelJudge } from './verdict.ts'
 
@@ -128,7 +129,9 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   // A fork is answered by the same judge thread of the asking worker session as its permission requests (AD-8, AD-15).
   const route = new AssessRoute(config.projects ?? [], tokens, new ModelJudge(judges), undefined,
     new DecisionWriter(new FactoryMaskModule(config.maskModule)), new PendingApprovals(config.approvalSeconds ?? PendingApprovals.DEFAULT_SECONDS),
-    new FactoryTierModule(config.tierModule, text => ctx.logger.warn(text)), job, new ModelForkJudge(judges))
+    new FactoryTierModule(config.tierModule, text => ctx.logger.warn(text)), job,
+    // A fork answer's tokens are held to budget.fork_tokens, which the factory's built file beside the job log's reads from the owner's settings.
+    new ModelForkJudge(judges, FactoryForkBudget.beside(config.recordsModule)))
   ctx.effect(() => route.register(ctx), 'factory: assess, ask, claim and fork routes')
   ctx.logger.info('dsh-superagent-factory serves POST %s, %s, %s and %s for %d project(s)', AssessRoute.PATH, AssessRoute.ASK_PATH, AssessRoute.CLAIM_PATH,
     AssessRoute.FORK_PATH, route.projectCount)
@@ -192,4 +195,5 @@ export { FactoryTierModule, type GateTierOfAsk, type TierSortFields, type TierSo
 export { SharedTokenFile } from './token.ts'
 export { TokenTally, type TalliedEvent } from './usage.ts'
 export { JudgeAnswer, JudgeQuestion, ModelJudge, UnusableAnswer } from './verdict.ts'
-export { ForkAnswer, ForkQuestion, ModelForkJudge, OWNER_KINDS, type OwnerKind } from './forkverdict.ts'
+export { ForkAnswer, ForkBudgetVerdict, ForkQuestion, ModelForkJudge, OWNER_KINDS, type ForkBudgetSource, type OwnerKind } from './forkverdict.ts'
+export { FactoryForkBudget } from './forkbudget.ts'

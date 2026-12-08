@@ -59,6 +59,8 @@ export interface JudgeReply {
   /** The full paths of the files the judge's helpers read for this answer and the judge did not, in the order first read. */
   helperReads?: string[]
   model?: { provider: string; model: string }
+  /** Set when the answer ran past `ConsultOptions.budgetTokens` and plain code cancelled the judge's turn; `text` is then whatever the turn left. */
+  overBudget?: boolean
 }
 /** A judge as the one who asks it sees it: the brief, one question at a time, and whether it ever read a file. */
 export type AskedJudge = Pick<JudgeSession, 'brief' | 'consult' | 'readPath' | 'pathOf'>
@@ -79,7 +81,14 @@ interface Question { origin: number; helpersAllowed: boolean; helpers: number; l
  * gets no helper and no documentation lookup. `title`: what the judge's Session is called in DSH's sidebar while it answers this question
  * (`SessionTitle`, `titles.ts`); left out, the Session keeps the title it has.
  */
-export interface ConsultOptions { arrived?: number; helpers?: boolean; tier?: 1 | 2 | 3 | null; title?: string }
+export interface ConsultOptions {
+  arrived?: number; helpers?: boolean; tier?: 1 | 2 | 3 | null; title?: string
+  /**
+   * The most tokens this answer may use (a fork answer's budget, story 13.3). Plain code counts them with `TokenTally` after every step the judge's
+   * Session records; once they run past it the judge's turn is cancelled and the reply says `overBudget`. Left out, nothing is counted while it runs.
+   */
+  budgetTokens?: number
+}
 /**
  * What a judge does to its own DSH Session around each question, so the owner's sidebar shows what the judge is doing and holds no finished thread:
  * `restore` takes the Session out of DSH's archive, `rename` gives it a title, `archive` puts it away. `JudgeSessions` sets the real one
@@ -215,6 +224,8 @@ export class JudgeSession {
   static readonly TIER_3_HELPER = 'Refused: the gate sorted this request into tier 3 (low risk), which is judged from the request alone, so no helper is asked. Answer with what you have.'
   /** The refusal of a documentation lookup for such a request. */
   static readonly TIER_3_LOOKUP = 'Refused: the gate sorted this request into tier 3 (low risk), which is judged from the request alone, so nothing is looked up. Answer with what you have.'
+  /** The Session events that can change an answer's token count (`TokenTally`): a budget is checked again after each one. */
+  static readonly STEP_EVENTS: readonly string[] = ['assistant/message', 'assistant/attempt', TokenTally.RETRY_STARTED]
   /** The files this judge was allowed to read. */
   readonly ledger = new ReadLedger()
   /** Whether this judge has documentation lookups (the guard file has the judge variant); the first-contact brief says so. */
@@ -390,6 +401,16 @@ export class JudgeSession {
       helperReads: [], closed: new AbortController(), gateTier: options.tier ?? null }
     this.question = question
     const before = agent.session.snapshotEvents().length
+    // With a budget, plain code counts the answer's tokens after every event the judge's Session records, and stops the turn once they run past it.
+    const budget = options.budgetTokens
+    let overBudget = false
+    const unwatch = budget === undefined ? undefined : agent.ctx.on('session/event', (session, event) => {
+      if (overBudget || session.id !== agent.session.id || !JudgeSession.STEP_EVENTS.includes(event.type)) return
+      if (TokenTally.of(agent.session.snapshotEvents().slice(before)) <= budget) return
+      overBudget = true
+      // DSH's own stop, as the executor stops a worker's turn (`executor/dsh.ts`); `stopActivity` is not used (see `shelve`).
+      agent.cancel({ kind: 'user' }, { keepInbox: false })
+    })
     agent.followup(freezeMessage({ id: MessageId(`dsh-superagent-factory:${randomUUID()}`), role: 'user' as const, content: [{ type: 'text' as const, text }],
       source: { kind: 'dsh-superagent-factory' as const, form: 'relay' as const } }))
     const aborted = Promise.withResolvers<never>()
@@ -399,6 +420,7 @@ export class JudgeSession {
       await Promise.race([agent.whenIdle(), aborted.promise])
     } finally {
       signal.removeEventListener('abort', abort)
+      unwatch?.()
       // From here on the question counts as answered: a helper still running for it is stopped, and its reads are not recorded.
       question.open = false
       question.closed.abort()
@@ -413,7 +435,7 @@ export class JudgeSession {
     const model = typeof config?.provider === 'string' && typeof config.model === 'string' ? { model: { provider: config.provider, model: config.model } } : {}
     return { text: last?.type === 'assistant/message' ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : '',
       reads: [...reads], tokens: TokenTally.of(events),
-      helperReads: question.helperReads.filter(path => !reads.includes(path)), ...model }
+      helperReads: question.helperReads.filter(path => !reads.includes(path)), ...model, ...overBudget ? { overBudget } : {} }
   }
 
   /**

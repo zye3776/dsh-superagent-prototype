@@ -9,14 +9,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AssessRoute, DecisionsFile, StubJudge, type AnswerLog } from '../src/factory/assess.ts'
-import { AssessRefusal, DecisionWriter, FactoryMaskModule } from '../src/factory/decisions.ts'
+import { AssessRefusal, DecisionWriter, FactoryMaskModule, TierChoice } from '../src/factory/decisions.ts'
 import { ForkSummary, type ForkRequest } from '../src/factory/fork.ts'
-import { ForkAnswer, ForkQuestion, ModelForkJudge, OWNER_KINDS } from '../src/factory/forkverdict.ts'
+import { FactoryForkBudget } from '../src/factory/forkbudget.ts'
+import { ForkAnswer, ForkBudgetVerdict, ForkQuestion, ModelForkJudge, OWNER_KINDS, type ForkBudgetSource } from '../src/factory/forkverdict.ts'
 import { JudgeSessions } from '../src/factory/judge.ts'
 import { SessionTitle } from '../src/factory/titles.ts'
 import { AskKey, SharedTokenFile } from '../src/factory/token.ts'
-import { JudgeAnswer, ModelJudge, UnusableAnswer } from '../src/factory/verdict.ts'
+import { JudgeAnswer, JudgeQuestion, ModelJudge, UnusableAnswer } from '../src/factory/verdict.ts'
 import { fakeDsh, fakeGuard, type FakeExecution, type FakeReply } from './fixtures/judge.ts'
+import { JudgeEvents } from './fixtures/judge-events.ts'
 
 const TOKEN = 'test-token_0123456789abcdefghijklmnopqrstuvwxyz'
 const MASKED = ' [masked]'
@@ -38,10 +40,18 @@ const judgeThat = (text: unknown, calls: FakeExecution[] = []): FakeReply => (_q
   for (const call of calls) run(call)
   return typeof text === 'string' ? text : JSON.stringify(text)
 }
-/** A `ModelForkJudge` on a stand-in DSH whose judge answers with `reply`. */
-function forkJudge(reply: FakeReply, timeoutMs?: number) {
+/** The budget a test fork gets unless it sets one: far more than any stand-in answer uses. */
+const BUDGET = 1_000_000
+/** A budget source that always gives `tokens`, and counts how often it was asked. */
+const budgetOf = (tokens: number) => {
+  const source = { asked: 0, tokens: async () => { source.asked++; return tokens } }
+  return source
+}
+/** A `ModelForkJudge` on a stand-in DSH whose judge answers with `reply`, with a budget of `budget` tokens (or a budget source). */
+function forkJudge(reply: FakeReply, timeoutMs?: number, budget: number | ForkBudgetSource = BUDGET) {
   const dsh = fakeDsh(reply), judges = new JudgeSessions(dsh.ctx, fakeGuard().source)
-  return { dsh, judges, judge: new ModelForkJudge(judges, timeoutMs), asked: () => [...dsh.agents.values()].flatMap(agent => agent.asked) }
+  const source = typeof budget === 'number' ? budgetOf(budget) : budget
+  return { dsh, judges, judge: new ModelForkJudge(judges, source, timeoutMs), asked: () => [...dsh.agents.values()].flatMap(agent => agent.asked) }
 }
 const refusalOf = async (attempt: Promise<unknown>): Promise<{ status: number; message: string }> => {
   const error = await attempt.then(() => undefined, (thrown: unknown) => thrown)
@@ -169,7 +179,7 @@ describe('ModelForkJudge', () => {
   })
 
   it('refuses with 503 when the judge thread cannot be opened', async () => {
-    const judge = new ModelForkJudge({ open: () => Promise.reject(new Error('no DSH')) })
+    const judge = new ModelForkJudge({ open: () => Promise.reject(new Error('no DSH')) }, budgetOf(BUDGET))
     expect(await refusalOf(judge.decide(forkOf()))).toEqual({ status: 503, message: ModelJudge.NOT_OPENED })
   })
 
@@ -192,6 +202,149 @@ describe('ModelForkJudge', () => {
     await judge.decide(forkOf())
     expect(dsh.controller.rename).toHaveBeenCalledWith(expect.objectContaining({ title: SessionTitle.fork(project, forkOf().question) }))
     expect(SessionTitle.fork('/x/factory-testbed', 'Which store?')).toBe('[judge] factory-testbed · fork: Which store?')
+  })
+})
+
+/** One model step's usage: 1000 tokens. */
+const STEP = { inputTokens: 900, outputTokens: 100 }
+const STEP_TOKENS = 1000
+/** A stand-in judge that keeps taking steps, each of `STEP` tokens, until its turn is cancelled. */
+const greedy: FakeReply = async (_text, _run, _call, turn) => {
+  for (let step = 1; !turn.cancelled.aborted; step++) {
+    if (step > 1000) throw new Error('the turn was never cancelled')
+    turn.record(JudgeEvents.message(turn.number, step, { message: STEP }, 'Still looking.'))
+    await new Promise(resolve => { setTimeout(resolve, 1) })
+  }
+  return 'cancelled'
+}
+/** An answer of `steps` steps of `STEP` tokens each, whose last step holds `text`. */
+const inSteps = (text: string, steps: number, turn = 1) => ({
+  text, step: steps, usage: STEP, events: Array.from({ length: steps - 1 }, (_, at) => JudgeEvents.message(turn, at + 1, { message: STEP })),
+})
+
+describe('ModelForkJudge and the token budget (story 13.3)', () => {
+  const threadOf = (dsh: ReturnType<typeof fakeDsh>) => dsh.agents.get(JudgeSessions.idOf(project, 's1'))!
+
+  it('decides as usual when the judge answers within the budget, and cancels nothing', async () => {
+    const { judge, dsh } = forkJudge(() => inSteps(JSON.stringify(answer()), 2), undefined, 2500)
+    expect(await judge.decide(forkOf())).toMatchObject({ decision: 'approve', choice: 'b', tokens: 2 * STEP_TOKENS })
+    expect(threadOf(dsh).cancel).not.toHaveBeenCalled()
+    expect(threadOf(dsh).listening!()).toBe(0)
+  })
+
+  it('cancels a judge that keeps asking for more tokens once they run past the budget, and hands the fork to the owner', async () => {
+    const { judge, dsh, asked } = forkJudge(greedy, undefined, 2500)
+    const verdict = await judge.decide(forkOf())
+    expect(verdict).toMatchObject({ kind: 'fork', decision: 'ask_owner', choice: null, risk: 'high', ...TierChoice.of(null, 'high'), alternative: '',
+      reason: 'The fork\'s token budget (budget.fork_tokens = 2500) ran out before the judge answered.', cites: 'budget.fork_tokens', reads: [] })
+    expect(verdict.tokens).toBeGreaterThan(2500)
+    expect(verdict.tokens).toBeLessThanOrEqual(2500 + STEP_TOKENS)
+    // Code stopped the turn, the way DSH's own stop does; no repair question followed.
+    expect(threadOf(dsh).cancel).toHaveBeenCalledTimes(1)
+    expect(threadOf(dsh).cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+    expect(threadOf(dsh).listening!()).toBe(0)
+    expect(asked()).toHaveLength(1)
+  })
+
+  it('gives the repair question only what is left of the budget, and stops it there', async () => {
+    let turn = 0
+    const { judge, dsh, asked } = forkJudge((text, run, call, current) => ++turn === 1 ? inSteps('no idea', 3) : greedy(text, run, call, current), undefined, 3500)
+    const verdict = await judge.decide(forkOf())
+    expect(verdict).toMatchObject({ decision: 'ask_owner', choice: null, reason: ForkBudgetVerdict.reason(3500) })
+    expect(verdict.tokens).toBeLessThanOrEqual(3500 + STEP_TOKENS)
+    expect(asked()).toHaveLength(2)
+    expect(threadOf(dsh).cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks no repair question when an unusable answer used the whole budget', async () => {
+    const { judge, dsh, asked } = forkJudge(() => inSteps('no idea', 2), undefined, 2 * STEP_TOKENS)
+    expect(await judge.decide(forkOf())).toMatchObject({ decision: 'ask_owner', choice: null, reason: ForkBudgetVerdict.reason(2 * STEP_TOKENS), tokens: 2 * STEP_TOKENS })
+    expect(asked()).toHaveLength(1)
+    expect(threadOf(dsh).cancel).not.toHaveBeenCalled()
+  })
+
+  it('reads the budget again for every fork', async () => {
+    const source = budgetOf(BUDGET)
+    const { judge } = forkJudge(judgeThat(answer()), undefined, source)
+    await judge.decide(forkOf())
+    await judge.decide(forkOf({ request_id: 'fork-2' }))
+    expect(source.asked).toBe(2)
+  })
+
+  it('refuses with 503 and asks no judge when there is no budget', async () => {
+    const { judge, dsh, asked } = forkJudge(judgeThat(answer()), undefined, new FactoryForkBudget(undefined))
+    expect(await refusalOf(judge.decide(forkOf()))).toEqual({ status: 503, message: FactoryForkBudget.MISSING })
+    expect(asked()).toEqual([])
+    expect(dsh.controller.create).not.toHaveBeenCalled()
+  })
+})
+
+describe('a fork answer authorises nothing (story 13.3)', () => {
+  it('a permission request after a fork that chose b is judged on its own: same thread, a question with no fork data, and the judge\'s own deny', async () => {
+    const deny = { decision: 'deny', risk: 'medium', undo: 'easy', reason: 'The script was not checked.', alternative: 'Ask with a command that is easy to check.',
+      cites: 'No plan or ticket line applied.', reads: [] }
+    const reply: FakeReply = text => JSON.stringify(text.includes('A worker session is at a technical fork') ? answer() : deny)
+    const dsh = fakeDsh(reply), judges = new JudgeSessions(dsh.ctx, fakeGuard().source)
+    const fork = forkOf()
+    const forkVerdict = await new ModelForkJudge(judges, budgetOf(BUDGET)).decide(fork)
+    expect(forkVerdict).toMatchObject({ decision: 'approve', choice: 'b' })
+    // The action option b names, asked about by the same worker session afterwards. Its words are the worker's own and name nothing of the fork.
+    const request = { request_id: 'req-b', request_key: 'key-b', session_id: 's1', tool_name: 'Bash', gate: 'pass', project,
+      tool_input: { command: 'node scripts/dates.js', description: 'Run the date helper' }, reason: 'Run the date helper.' }
+    const verdict = await new ModelJudge(judges).decide(request)
+    expect(verdict.decision).toBe('deny')
+    const thread = dsh.agents.get(JudgeSessions.idOf(project, 's1'))!
+    expect(thread.asked).toHaveLength(2)
+    const last = thread.asked[1]!
+    // The permission question is built from the request and the brief alone.
+    const rest = new JudgeQuestion(request).text('')
+    expect(last.endsWith(rest)).toBe(true)
+    const brief = last.slice(0, last.length - rest.length)
+    expect(last).toBe(new JudgeQuestion(request).text(brief))
+    for (const forkData of [fork.request_id, forkVerdict.decision_id, ...fork.options.map(option => option.summary), fork.question, 'technical fork', '"choice"']) {
+      expect(last).not.toContain(forkData)
+    }
+  })
+})
+
+describe('FactoryForkBudget', () => {
+  /** A budget file at a fresh path whose `ForkBudget.tokens` is `body`. */
+  const budgetFile = (name: string, body: string) => {
+    const path = join(root, `${name}.mjs`)
+    writeFileSync(path, `export const ForkBudget = { tokens: ${body} }\n`)
+    return new FactoryForkBudget(path)
+  }
+
+  it('finds the factory\'s built file beside the job log\'s built file', () => {
+    expect(FactoryForkBudget.beside('/factory/lib/dist/jobLog.js').path).toBe('/factory/lib/dist/forkBudget.js')
+    expect(FactoryForkBudget.beside(undefined).path).toBeUndefined()
+    expect(FactoryForkBudget.beside('').path).toBeUndefined()
+  })
+
+  it('gives the number the file gives, asking it again on every call', async () => {
+    const counter = globalThis as { forkBudgetCalls?: number }
+    counter.forkBudgetCalls = 0
+    const budget = budgetFile('counted', '() => { globalThis.forkBudgetCalls += 1; return 1234 }')
+    expect(await budget.tokens()).toBe(1234)
+    expect(await budget.tokens()).toBe(1234)
+    expect(counter.forkBudgetCalls).toBe(2)
+    delete counter.forkBudgetCalls
+  })
+
+  it('refuses with 503 for no path, a relative path, a missing file and a file without ForkBudget.tokens', async () => {
+    for (const budget of [new FactoryForkBudget(undefined), new FactoryForkBudget('lib/dist/forkBudget.js'), new FactoryForkBudget(join(root, 'none.mjs'))]) {
+      expect(await refusalOf(budget.tokens())).toEqual({ status: 503, message: FactoryForkBudget.MISSING })
+    }
+    writeFileSync(join(root, 'empty.mjs'), 'export const Other = 1\n')
+    expect(await refusalOf(new FactoryForkBudget(join(root, 'empty.mjs')).tokens())).toEqual({ status: 503, message: FactoryForkBudget.MISSING })
+  })
+
+  it('refuses with 503, without the error\'s text, when the file throws or gives no whole number of 1 or more', async () => {
+    const thrown = await refusalOf(budgetFile('throws', '() => { throw new Error("secret detail") }').tokens())
+    expect(thrown).toEqual({ status: 503, message: FactoryForkBudget.UNREADABLE })
+    for (const [name, body] of [['zero', '() => 0'], ['part', '() => 1.5'], ['text', '() => "5000"'], ['negative', '() => -1']] as const) {
+      expect(await refusalOf(budgetFile(name, body).tokens())).toEqual({ status: 503, message: FactoryForkBudget.UNREADABLE })
+    }
   })
 })
 
@@ -252,6 +405,31 @@ describe('the /fork route with the real fork judge', () => {
     const log = new KeptLog()
     await serve(forkJudge(() => 'no idea').judge, log)
     expect((await post(forkOf())).status).toBe(503)
+    expect(written()).toEqual([])
+    expect(log.forks).toEqual([])
+  })
+
+  it('answers a judge that keeps asking for more tokens with ask_owner and the budget reason, and writes it with its fork_answer line (story 13.3)', async () => {
+    const log = new KeptLog()
+    await serve(forkJudge(greedy, undefined, 2500).judge, log)
+    const reply = await post(forkOf())
+    expect(reply.status).toBe(200)
+    expect(reply.body).toMatchObject({ kind: 'fork', decision: 'ask_owner', choice: null, risk: 'high', cites: 'budget.fork_tokens' })
+    expect(String(reply.body.reason).startsWith(ForkBudgetVerdict.reason(2500))).toBe(true)
+    expect(reply.body.tokens as number).toBeLessThanOrEqual(2500 + STEP_TOKENS)
+    expect(written()).toHaveLength(1)
+    expect(log.forks).toHaveLength(1)
+    expect(log.forks[0]!.summary).toMatch(/Handed to the owner$/)
+  })
+
+  it('answers 503 and writes nothing when the factory\'s budget file is missing (story 13.3)', async () => {
+    const log = new KeptLog()
+    const { judge, asked } = forkJudge(judgeThat(answer()), undefined, FactoryForkBudget.beside(join(root, 'lib', 'dist', 'jobLog.js')))
+    await serve(judge, log)
+    const reply = await post(forkOf())
+    expect(reply.status).toBe(503)
+    expect(reply.body).toEqual({ error: FactoryForkBudget.MISSING })
+    expect(asked()).toEqual([])
     expect(written()).toEqual([])
     expect(log.forks).toEqual([])
   })

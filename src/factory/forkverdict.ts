@@ -97,14 +97,15 @@ export class ForkAnswer {
   /**
    * Reads the answer from the judge's text: the one JSON object in it that has a `choice` text, found as `JudgeAnswer` finds a permission answer.
    * @throws UnusableAnswer when there is no such object or more than one, when `choice` or `reason` is empty, when `risk` is not one of its values, or when
-   * `owner_kinds` is not a list of the owner's kinds' names.
+   * `owner_kinds` is not a list of the owner's kinds' names (an `ask_owner` may leave it out).
    */
   static parse(text: string): ForkAnswer {
     const fields = JudgeAnswer.onlyObject(text, 'choice')
     const choice = JudgeAnswer.textOf(fields.choice)
     if (choice === '') throw new UnusableAnswer('`choice` is empty')
     const risk = JudgeAnswer.oneOf(fields, 'risk', JudgeAnswer.RISKS)
-    const kinds = ForkAnswer.kindsOf(fields.owner_kinds)
+    // The kinds matter only for a chosen option: an ask_owner that leaves them out is taken as it is, not asked again.
+    const kinds = choice === ForkQuestion.ASK_OWNER && fields.owner_kinds === undefined ? [] : ForkAnswer.kindsOf(fields.owner_kinds)
     const reason = JudgeAnswer.textOf(fields.reason)
     if (reason === '') throw new UnusableAnswer('`reason` is missing or empty')
     return new ForkAnswer(choice, risk, kinds, reason, JudgeAnswer.textOf(fields.cites), JudgeAnswer.listedOf(fields.reads))

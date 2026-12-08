@@ -113,14 +113,14 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true })
 })
 
-it('registers three exact, anonymous routes, removes them together, and refuses a web server that is not on loopback', async () => {
+it('registers four exact, anonymous routes, removes them together, and refuses a web server that is not on loopback', async () => {
   const route = await serve()
   expect({ kind: route.kind, path: route.path, auth: route.auth }).toEqual({ kind: 'exact', path: '/assess', auth: 'anonymous' })
-  expect([...routes.values()].map(({ kind, path, auth }) => ({ kind, path, auth }))).toEqual(['/assess', '/ask', '/claim'].map(path => ({ kind: 'exact', path, auth: 'anonymous' })))
+  expect([...routes.values()].map(({ kind, path, auth }) => ({ kind, path, auth }))).toEqual(['/assess', '/ask', '/claim', '/fork'].map(path => ({ kind: 'exact', path, auth: 'anonymous' })))
   const removed: string[] = []
   const counting = { webServer: { host: '127.0.0.1', port: 3083, register: (registered: Route) => () => { removed.push(registered.path) } } }
   new AssessRoute([project]).register(counting as never)()
-  expect(removed).toEqual(['/assess', '/ask', '/claim'])
+  expect(removed).toEqual(['/assess', '/ask', '/claim', '/fork'])
   const ctx = { webServer: { host: '192.168.1.5', port: 3083, register: () => () => {} } }
   expect(() => new AssessRoute([project]).register(ctx as never)).toThrow('loopback')
   expect(() => new AssessRoute(['relative/project'])).toThrow('absolute')
@@ -295,9 +295,9 @@ it('is a plugin that needs the web server and DSH\'s Session services, and mount
   const ctx = { webServer: { host: '127.0.0.1', port: 3083, register: (route: Route) => { registered.push(route); return dispose } },
     effect: (effect: () => () => void) => effect(), logger: { info: vi.fn(), warn: vi.fn() }, on: vi.fn(), inject: () => () => {}, tools: { guard: vi.fn(() => () => {}) } }
   plugin.apply(ctx as never, plugin.Config({ projects: [project] }))
-  // The review page's six addresses come after the assess, ask and claim routes (tests/factory-review.spec.ts), then the Test environments page's two
+  // The review page's six addresses come after the assess, ask, claim and fork routes (tests/factory-review.spec.ts), then the Test environments page's two
   // (tests/factory-environments.spec.ts).
-  expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim', '/review', '/review/comment', '/review/talk', '/review/proposal', '/review/answer', '/review/trends',
+  expect(registered.map(route => route.path)).toEqual(['/assess', '/ask', '/claim', '/fork', '/review', '/review/comment', '/review/talk', '/review/proposal', '/review/answer', '/review/trends',
     '/environments', '/environments/part', '/environments/close'])
   // Story 2.25: the judge's helpers are processes its own tool starts, not DSH agents, so the plugin puts no global guard on DSH's tools.
   expect(ctx.tools.guard).not.toHaveBeenCalled()

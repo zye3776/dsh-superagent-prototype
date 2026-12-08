@@ -127,8 +127,9 @@ export function apply(ctx: Context, config: FactoryConfig): void {
   const route = new AssessRoute(config.projects ?? [], tokens, new ModelJudge(judges), undefined,
     new DecisionWriter(new FactoryMaskModule(config.maskModule)), new PendingApprovals(config.approvalSeconds ?? PendingApprovals.DEFAULT_SECONDS),
     new FactoryTierModule(config.tierModule, text => ctx.logger.warn(text)), job)
-  ctx.effect(() => route.register(ctx), 'factory: assess, ask and claim routes')
-  ctx.logger.info('dsh-superagent-factory serves POST %s, %s and %s for %d project(s)', AssessRoute.PATH, AssessRoute.ASK_PATH, AssessRoute.CLAIM_PATH, route.projectCount)
+  ctx.effect(() => route.register(ctx), 'factory: assess, ask, claim and fork routes')
+  ctx.logger.info('dsh-superagent-factory serves POST %s, %s, %s and %s for %d project(s)', AssessRoute.PATH, AssessRoute.ASK_PATH, AssessRoute.CLAIM_PATH,
+    AssessRoute.FORK_PATH, route.projectCount)
   // A review talk's folder is outside every repository; its propose server is the factory's `lib/dist/proposeServer.js`, next to the job log file.
   const talks = new ReviewTalks({ records, tokenFile: tokens.path, words: ReviewPage, orca: new OrcaLauncher({ program: OrcaLauncher.find(config.review?.orca) }) })
   // A trend report is written by a one-off judge Session, read-only like every judge, with the guideline in its system prompt like every thread.
@@ -164,6 +165,7 @@ export { DocsLookup, type DocsLookupArgs, type DocumentationBodies, type Fetcher
 export { HelperFrame, HelperRunner, NodeSpawner, type HelperArgs, type HelperCommandBuilder, type HelperExit, type HelperJob, type HelperProcess, type HelperResult, type HelperSpawner, type ReadCheck } from './helpers.ts'
 export { GuidelineSection, type GuidelineAgent } from './guideline.ts'
 export { FactoryJob, type JobAnswer, type JobGuideline } from './job.ts'
+export { ForkRequestShape, ForkSummary, ForkVerdictShape, StandInForkJudge, type ForkJudge, type ForkOption, type ForkRequest, type ForkVerdict } from './fork.ts'
 export { LoopRefusal, LoopRunner, LoopTable, LoopTools, type FilledLoopCommand, type FinishedRun, type LoopCommandTable, type LoopJob, type LoopRunnerOptions, type OwnerMessages, type StartedRun, type StoryBuilder } from './loop.ts'
 export { MainSessionWatch, type MainSessionJob } from './mainsession.ts'
 export { DshSessionShelf, FactoryGuardModule, JudgeSession, JudgeSessions, ReadLedger, type SessionShelf, type AskedJudge, type ConsultOptions, type GuardSource, type HelperWindow, type JudgeGuard, type JudgeOpener, type JudgeReply, type JudgeTools, type JudgeToolCall } from './judge.ts'

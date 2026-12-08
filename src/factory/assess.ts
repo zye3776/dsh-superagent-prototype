@@ -26,6 +26,9 @@
  * when `/assess` decided holds nothing when its approve comes back. Only `/assess` does this, never an ask, and never a refused request.
  * `POST /claim` is for the factory's hook (shared token, as `/assess`): when the same call reaches the hook, it posts the call's key and gets the held
  * approval's `decision_id`, once, with no model call. With nothing to claim the hook posts to `/assess` as before.
+ * `POST /fork` is for a worker at a technical fork (`fork.ts`): it posts its question and options with its session's ask key, as an ask does, and
+ * the fork judge (`ForkJudge`) answers with one offered option or `ask_owner`. The route writes that decision as `/assess` does and tells the job
+ * log a `fork_answer` that points at it. A fork answer holds no approval: it never lets a later permission request through.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -34,6 +37,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { PendingApprovals, type ApprovalClaim } from './approvals.ts'
 import { AssessRefusal, DecisionWriter, TierChoice, type Decision, type DecisionLine, type Tier } from './decisions.ts'
+import { ForkRequestShape, ForkSummary, ForkVerdictShape, StandInForkJudge, type ForkJudge, type ForkRequest } from './fork.ts'
 import type { JobAnswer } from './job.ts'
 import { FactoryTierModule, type TierSource } from './tier.ts'
 import { AskKey, SharedTokenFile } from './token.ts'
@@ -137,8 +141,14 @@ interface AnonymousRoute {
 
 /** Where the route gets the shared token from, on every request. `undefined` means there is no usable token. */
 export interface TokenSource { read(): string | undefined }
-/** Where the route tells each decision it wrote, for the job log: the plugin's `FactoryJob`. It never rejects. */
-export interface AnswerLog { answered(answer: JobAnswer): Promise<void> }
+/**
+ * Where the route tells each decision it wrote, for the job log: the plugin's `FactoryJob`. A permission decision is `answered`, a fork decision
+ * `forkAnswered` with the line's summary. Neither ever rejects.
+ */
+export interface AnswerLog {
+  answered(answer: JobAnswer): Promise<void>
+  forkAnswered(project: string, decisionId: string, summary: string): Promise<void>
+}
 
 /**
  * Serves `POST /assess` on DSH's web server, for the factory on this machine only.
@@ -154,6 +164,7 @@ export class AssessRoute {
   static readonly PATH = '/assess'
   static readonly ASK_PATH = '/ask'
   static readonly CLAIM_PATH = '/claim'
+  static readonly FORK_PATH = '/fork'
   static readonly MAX_BODY_BYTES = 128 * 1024
   /** The addresses a caller on this machine connects from: IPv4, IPv6, and IPv4 as an IPv6 socket reports it. */
   static readonly LOOPBACK_ADDRESSES: ReadonlySet<string> = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
@@ -161,7 +172,8 @@ export class AssessRoute {
   constructor(projects: readonly string[], private readonly tokens: TokenSource = new SharedTokenFile(), private readonly judge: Judge = new StubJudge(),
     private readonly now: () => Date = () => new Date(), private readonly writer: DecisionWriter = new DecisionWriter(),
     private readonly approvals: PendingApprovals = new PendingApprovals(undefined, () => now().getTime()),
-    private readonly tiers: TierSource = new FactoryTierModule(), private readonly log?: AnswerLog) {
+    private readonly tiers: TierSource = new FactoryTierModule(), private readonly log?: AnswerLog,
+    private readonly forkJudge: ForkJudge = new StandInForkJudge()) {
     const relative = projects.filter(project => !isAbsolute(project))
     if (relative.length) throw new Error(`dsh-superagent-factory projects must be absolute paths: ${relative.join(', ')}`)
     // Normalised, so an entry written with a trailing slash or `..` still matches the absolute path a caller sends.
@@ -170,7 +182,7 @@ export class AssessRoute {
   /** How many projects the route may write into. */
   get projectCount(): number { return this.projects.size }
 
-  /** Adds the three routes (`/assess`, `/ask`, `/claim`) to the web server and returns the function that removes them. */
+  /** Adds the four routes (`/assess`, `/ask`, `/claim`, `/fork`) to the web server and returns the function that removes them. */
   register(ctx: Context): () => void {
     if (ctx.webServer.host !== '127.0.0.1') throw new Error('The factory /assess route requires a loopback Web server')
     const port = () => ctx.webServer.port
@@ -179,6 +191,7 @@ export class AssessRoute {
       { kind: 'exact', path: AssessRoute.PATH, auth: 'anonymous', handler: (req, res) => this.handle(req, res, port()) },
       { kind: 'exact', path: AssessRoute.ASK_PATH, auth: 'anonymous', handler: (req, res) => this.handleAsk(req, res, port()) },
       { kind: 'exact', path: AssessRoute.CLAIM_PATH, auth: 'anonymous', handler: (req, res) => this.handleClaim(req, res, port()) },
+      { kind: 'exact', path: AssessRoute.FORK_PATH, auth: 'anonymous', handler: (req, res) => this.handleFork(req, res, port()) },
     ]
     const removers = routes.map(route => ctx.webServer.register(route))
     return () => { for (const remove of removers) remove() }
@@ -224,6 +237,35 @@ export class AssessRoute {
     if (typeof sent !== 'string' || sent === '' || !SharedTokenFile.same(sent, AskKey.compute(token, session))) {
       throw new AssessRefusal(401, 'The ask key is missing or wrong for this session')
     }
+  }
+
+  /**
+   * Answers one `/fork` request: 200 with the decision line as written, or the status of the refusal with `{ error }`. The caller is a worker, so
+   * it is admitted as an ask is: no shared token, and the ask key of the body's `session_id`, checked once the body is read and before the fork
+   * judge is asked.
+   */
+  handleFork(req: IncomingMessage, res: ServerResponse, port: number): Promise<void> {
+    return this.answer(req, res, port, false, async body => {
+      const request = ForkRequestShape.requestOf(body)
+      this.checkAskKey(req, request.session_id)
+      return this.fork(request)
+    })
+  }
+
+  /**
+   * Answers one fork and has the decision masked and appended to its project's file, as `assess` does; returns the line as written. A verdict
+   * that does not answer this fork (`ForkVerdictShape`) is refused with 500 and not written. Once the decision is written, the job log gets a
+   * `fork_answer` line that points at it, whose summary holds the question and the options (`ForkSummary`). Nothing is held for a later claim.
+   */
+  async fork(request: ForkRequest): Promise<string> {
+    if (!this.projects.has(request.project)) throw new AssessRefusal(403, 'The project is not listed in the factory configuration')
+    const started = performance.now()
+    const verdict = await this.forkJudge.decide(request)
+    ForkVerdictShape.check(request, verdict)
+    const seconds = Math.round(performance.now() - started) / 1000
+    const written = await this.writer.write({ ...verdict, seconds, ts: this.now().toISOString(), project: request.project })
+    await this.log?.forkAnswered(request.project, verdict.decision_id, ForkSummary.of(request, verdict))
+    return written
   }
 
   /** Answers one `/claim` request: 200 with the claim reply and the shared token in its header, or the status of the refusal with `{ error }`. */

@@ -11,6 +11,8 @@
  * What is the owner's (story 8.9): a ticket marked for a person (`ticket-hitl`), an owed action on the never-decide list, and a judgement call the super
  * agent judges critical go to `wait_for_owner`, which records the question and clears nothing, so only that story waits; the owner's answer in the
  * session goes to `answer_owner`, and the story goes on under the answer. What the owner does in a run's own tab is left alone.
+ * A technical fork a worker could not settle (story 13.6, architecture AD-15) is the owner's too: the factory classifies its pause as `fork_owner`,
+ * and `FORK` sends it to `wait_for_owner` with why `fork`, with no team and no decision of the super agent's.
  * This file imports nothing, so a test can run it with plain Node straight from source.
  */
 
@@ -56,6 +58,17 @@ export class LoopBlockerGuide {
     + ' at ticket-tree because only tickets it did not start are left, and those are the owner\'s, finish_loop with owner_answer set to the answer\'s'
     + ' id: the run is stopped, closed as done, and the next epic starts. When they let the factory build it, the carry-out takes the story\'s'
     + ' hitl mark off and assigns it to nobody; then clear_blocker row resume, and bmad-loop builds it like any story.'
+  /**
+   * A technical fork that went to the owner (architecture AD-15): the worker asked which way to take, and the answer was `ask_owner`, or no answer
+   * came (`no-answer`). The factory's pause classification gives it the kind `fork_owner`, in place of the escalation it would otherwise be.
+   */
+  static readonly FORK = 'A technical fork the worker could not settle: the owner\'s, not yours or the team\'s. The worker asked which way to take,'
+    + ' and the fork went to the owner (ask_owner) or got no answer (no-answer). Call no team and decide nothing: no call_team, no decide_blocker.'
+    + ' read_run status: the paused reason holds the fork\'s question, its options and the reason. Then wait_for_owner with why fork, the story,'
+    + ' question set to the fork\'s question, options set to every option the worker offered, each written as `<id>: <summary>`, and reason set to'
+    + ' why it went to the owner. Only this story waits. ' + LoopBlockerGuide.OWNER + ' The owner answers here, in this session, naming the option'
+    + ' they take. The carry-out of their answer follows the rules of bmad-loop-resolve: it edits the story\'s spec so it says which way the fork'
+    + ' goes, and writes the story\'s resolution.json. When its result is told, clear_blocker row resolve-resume with the story.'
   static readonly ENVIRONMENT = 'Mechanical, clear it alone. A probe failed before a session started: tooling, auth or network, not the story.'
     + ' read_run status: the reason and the ATTENTION text name the probe. Have a helper fix the cause when something must change, then'
     + ' clear_blocker row resume.'
@@ -67,6 +80,8 @@ export class LoopBlockerGuide {
     + ' resolve-reverify with the story.'
     + ' If the reason is the parallel-attempts check (attempts.script.ts check), a worker left attempts behind: mechanical, clear it alone: '
     + LoopBlockerGuide.ATTEMPTS + ', and adds a missing run record to the story\'s plan file; then clear_blocker row resolve-reverify with the story.'
+    + ' A reason that names a technical fork for the owner (it holds "Technical fork for the owner" or "Technical fork with no answer") is not a'
+    + ' judgement call: it is the owner\'s, by wait_for_owner with why fork, and you call no team and decide nothing.'
     + ' Any other escalation (a spec gap or contradiction, a blocked plan, a story whose attempts are used up) is a judgement call, as follows. '
     + LoopBlockerGuide.SPEC_GAP
   static readonly CRASH = 'Mechanical, clear it alone. The engine died: read_run diagnose, have a helper fix the cause, then clear_blocker row resume.'
@@ -101,6 +116,7 @@ export class LoopBlockerGuide {
     ['task_awaiting_operator', LoopBlockerGuide.AWAITING],
     ['confirm_pending', LoopBlockerGuide.AWAITING],
     ['decisions_pending', LoopBlockerGuide.SWEEP],
+    ['fork_owner', LoopBlockerGuide.FORK],
 
   ])
 

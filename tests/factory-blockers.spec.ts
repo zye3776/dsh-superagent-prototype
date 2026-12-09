@@ -1,7 +1,7 @@
 /**
  * What the super agent is told to do about each kind of pause (story 8.7): the mechanical kinds of loop-operator's blocker table get their clearing
  * steps; the judgement kinds (story 8.8) get the team route and the row that clears them; what is the owner's (story 8.9: a ticket marked for a
- * person, an owed action on the never-decide list, a question judged critical) goes to wait_for_owner; a kind the guide does not know is not cleared alone. With ZEES_FACTORY_DIR set, the pauses also come from the factory's real `lib/dist/loopWatch.js`.
+ * person, an owed action on the never-decide list, a question judged critical; story 13.6: a technical fork the worker could not settle) goes to wait_for_owner; a kind the guide does not know is not cleared alone. With ZEES_FACTORY_DIR set, the pauses also come from the factory's real `lib/dist/loopWatch.js`.
  */
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -88,6 +88,26 @@ describe('the blocker guide', () => {
     expect(LoopBlockerGuide.SWEEP.startsWith(LoopBlockerGuide.TEAM)).toBe(true)
   })
 
+  it('keeps a technical fork that went to the owner with the owner: a wait with why fork, no team and no decision, then the carry-out and resolve-resume (story 13.6)', () => {
+    expect(guide.forPause({ kind: 'fork_owner', story: '1.2', text: 'fork for the owner story=1.2 why=ask_owner reason=CRITICAL escalation from dev session: Technical fork for the owner (ask_owner): Which store?' })).toBe(LoopBlockerGuide.FORK)
+    for (const part of ['read_run status', 'wait_for_owner with why fork, the story', 'question set to the fork\'s question', 'each written as `<id>: <summary>`', 'reason set to why it went to the owner',
+      'Call no team and decide nothing: no call_team, no decide_blocker.', 'Only this story waits.', LoopBlockerGuide.OWNER, 'The owner answers here, in this session',
+      'follows the rules of bmad-loop-resolve', 'clear_blocker row resolve-resume with the story']) {
+      expect(LoopBlockerGuide.FORK).toContain(part)
+    }
+    // It is not the team route, and it is an instruction the super agent acts on.
+    expect(LoopBlockerGuide.FORK).not.toContain(LoopBlockerGuide.TEAM)
+    expect(LoopBlockerGuide.FORK).not.toContain('decide_blocker with meeting')
+    expect(LoopBlockerGuide.acts(LoopBlockerGuide.FORK)).toBe(true)
+  })
+
+  it('says in the escalation instruction that a reason naming a technical fork for the owner is not a judgement call (story 13.6)', () => {
+    expect(LoopBlockerGuide.ESCALATION).toContain('A reason that names a technical fork for the owner (it holds "Technical fork for the owner" or "Technical fork with no answer") is not a judgement call')
+    expect(LoopBlockerGuide.ESCALATION).toContain('wait_for_owner with why fork, and you call no team and decide nothing')
+    // The sentence comes before the judgement route, so it is read first.
+    expect(LoopBlockerGuide.ESCALATION.indexOf('is not a judgement call')).toBeLessThan(LoopBlockerGuide.ESCALATION.indexOf(LoopBlockerGuide.SPEC_GAP))
+  })
+
   it.each(['finished', 'stopped', 'attention', 'unreadable', 'resolve_done', 'resolve_owner_needed'])('gives "%s" no instruction', kind => {
     expect(guide.forPause({ kind, text: kind })).toBeUndefined()
   })
@@ -125,5 +145,20 @@ describe.skipIf(FACTORY === '')('the blocker guide on the factory\'s real classi
     expect(guide.forPause(first({ status: 'paused', paused_stage: 'spec-approval', paused_reason: 'checkpoint', paused_story_key: '1.3', tasks: [] }))).toBe(LoopBlockerGuide.CHECKPOINT)
     expect(guide.forPause(first({ status: 'paused', paused_stage: 'escalation', paused_reason: 'CRITICAL escalation: spec gap', paused_story_key: '1.3', tasks: [{ story_key: '1.3', phase: 'escalated' }] }))).toBe(LoopBlockerGuide.ESCALATION)
 
+  })
+
+  it('gives a technical fork for the owner the fork instruction only, and any other pause of the same story its instruction as before (story 13.6)', async () => {
+    const { LoopWatch } = await import(pathToFileURL(join(FACTORY, 'lib', 'dist', 'loopWatch.js')).href) as {
+      LoopWatch: (new () => { pauses(s: unknown): { kind: string; story?: string; text: string }[] }) & { FORK_MARKERS: Record<'ask_owner' | 'no-answer', string> }
+    }
+    const watch = new LoopWatch()
+    const told = (stage: string, reason: string) => watch.pauses(snapshot({ status: 'paused', paused_stage: stage, paused_reason: reason, paused_story_key: '1.3', tasks: [{ story_key: '1.3', phase: 'escalated' }] }))
+      .map(pause => guide.forPause(pause))
+    for (const why of ['ask_owner', 'no-answer'] as const) {
+      // One pause, the fork: no escalation instruction reaches the story beside it.
+      expect(told('escalation', `CRITICAL escalation from dev session: ${LoopWatch.FORK_MARKERS[why]} Which store? Options: a: memory; b: disk. Reason: b adds a running cost.`)).toEqual([LoopBlockerGuide.FORK])
+    }
+    expect(told('escalation', 'CRITICAL escalation from dev session: the check failed')).toEqual([LoopBlockerGuide.ESCALATION, LoopBlockerGuide.ESCALATION])
+    expect(told('plan-checkpoint', `${LoopWatch.FORK_MARKERS.ask_owner} Which store?`)[0]).toBe(LoopBlockerGuide.CHECKPOINT)
   })
 })

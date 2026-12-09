@@ -152,6 +152,15 @@ it('refuses a fork without the ask key, with a wrong key, or with the key of ano
   expect([existsSync(file()), log.forks]).toEqual([false, []])
 })
 
+it('answers 503 and writes nothing when its token file is missing, without naming the file (story 13.7)', async () => {
+  await serve()
+  rmSync(tokenPath())
+  const answer = await fork()
+  expect([answer.status, answer.body]).toEqual([503, { error: 'The route has no usable token file, so it answers nobody' }])
+  expect(JSON.stringify(answer.body)).not.toContain(tokenPath())
+  expect([existsSync(file()), log.forks]).toEqual([false, []])
+})
+
 it('refuses with 400 a body it cannot read, and writes nothing', async () => {
   await serve()
   const bodies: unknown[] = [

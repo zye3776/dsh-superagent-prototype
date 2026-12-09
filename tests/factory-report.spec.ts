@@ -133,6 +133,41 @@ describe('the report', () => {
     expect(answered.figures.decisions).toBe(2)
   })
 
+  it('lists a technical fork that waits for the owner first and whole: its story, its question, every option and the reason (story 13.6)', () => {
+    const hitl = line('w1', { by: 'owner', story: '1.3', choice: `${LOOP_WAIT_PREFIX}Will you build story 1.3 yourself?`, reason: 'The story is marked for a person (hitl): bmad-loop never builds it, so it is the owner\'s.' })
+    const critical = line('w3', { by: 'owner', choice: `${LOOP_WAIT_PREFIX}Drop the epic?`, reason: 'The super agent judged the question critical, so the owner answers it.', critical: true })
+    // An option and a reason longer than a one-line entry shows: neither is cut.
+    const long = `b: Write it to disk, ${'and keep every entry there '.repeat(12)}(adds a running cost)`
+    const why = `${LoopReport.FORK_WHY} The fork judge handed it over: ${'option b adds a running cost. '.repeat(10)}That is the owner's call.`
+    const fork = line('w2', {
+      ts: '2026-12-04T03:00:00.000Z', by: 'owner', story: '1.2', choice: `${LOOP_WAIT_PREFIX}Which store holds\nthe cache?`, options: ['a: Keep it in memory', long], reason: why,
+    })
+    expect(long.length).toBeGreaterThan(LoopReport.LINE_CHARS)
+    expect(LoopReport.isForkWait(fork)).toBe(true)
+    expect(LoopReport.isForkWait(hitl)).toBe(false)
+    const epics = [{ epic: 'epic-one', tickets: [{ ref: '1.3', title: 'By hand', status: '', state: 'planned', hitl: true }] }]
+    // The fork is the newest line, and still comes first.
+    const report = LoopReport.build(sources({ decisions: [hitl, critical, fork], epics }))
+    expect(section(report.text, 'Needs you:')).toEqual([
+      `- Technical fork, question w2 on story 1.2 of epic-one: Which store holds the cache? Options: a: Keep it in memory | ${long}. Why it is yours: ${why}`,
+      '- Question w3 of epic-one (critical): Drop the epic? Why it is yours: The super agent judged the question critical, so the owner answers it.',
+      '- Story 1.3 of epic-one, "By hand", needs a person\'s hand (hitl): it is yours to build. Its question w1 waits for your answer.',
+    ])
+    expect(report.figures.needsOwner).toBe(3)
+    // Once the owner answered, the fork needs them no more.
+    const answer = line('a2', { ts: '2026-12-04T04:00:00.000Z', by: 'owner', story: '1.2', choice: 'Take a.', reason: 'The owner answered in the session (wait w2): Take a.' })
+    expect(section(LoopReport.build(sources({ decisions: [hitl, critical, fork, answer], epics })).text, 'Needs you:')).toHaveLength(2)
+  })
+
+  it('lists a fork that waits on a story marked for a person as the fork it is, beside the story\'s own line (story 13.6)', () => {
+    const fork = line('w2', { by: 'owner', story: '1.3', choice: `${LOOP_WAIT_PREFIX}Which store?`, options: ['a: memory', 'b: disk'], reason: LoopReport.FORK_WHY })
+    const needs = section(LoopReport.build(sources({ decisions: [fork], epics: [{ epic: 'epic-one', tickets: [{ ref: '1.3', title: 'By hand', status: '', state: 'planned', hitl: true }] }] })).text, 'Needs you:')
+    expect(needs).toEqual([
+      `- Technical fork, question w2 on story 1.3 of epic-one: Which store? Options: a: memory | b: disk. Why it is yours: ${LoopReport.FORK_WHY}`,
+      '- Story 1.3 of epic-one, "By hand", needs a person\'s hand (hitl): it is yours to build.',
+    ])
+  })
+
   it('names each source it could not read right under the figures', () => {
     const lines = LoopReport.build(sources({ unread: ['the tickets of epic-one (no list)'], epics: [{ epic: 'epic-one' }] })).text.split('\n')
     expect(lines[0]).toBe('Built and merged: 0 · Running: 0 · Left: 0 · Decisions: 0 · Needs you: 0')

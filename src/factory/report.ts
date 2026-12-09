@@ -4,7 +4,7 @@
  * `bmad-loop status --json`, the commits that finish a story (`git log`: bmad-loop's merge commits, or its in-place story commits when the project
  * works without branches), the loop decisions (`loop-decisions.jsonl`), the handover sessions the
  * document-managing skill started (`handovers.jsonl`) and the tabs Orca has open (`orca terminal list`). This file only turns them into text, in a fixed
- * order: the figures, then what needs the owner, then what was built and merged, what is running, what is left, and every decision in one line.
+ * order: the figures, then what needs the owner (a technical fork that waits for them first, with its question, its options and the reason), then what was built and merged, what is running, what is left, and every decision in one line.
  * No report file is kept: the text is the tool's answer, and the super agent's reply to the owner is the job log's `message_out` line.
  */
 import { LOOP_WAIT_PREFIX, isOwnerWait, waitAnsweredBy, type LoopDecision } from './records.ts'
@@ -55,6 +55,11 @@ export class LoopReport {
   static readonly NONE = '- none'
   /** The longest piece of a decision or a reason a one-line entry shows. */
   static readonly LINE_CHARS = 200
+  /**
+   * The first sentence of the reason of a wait for a technical fork the worker could not settle (architecture AD-15); the loop runner's
+   * `OWNER_WHY.fork` is this text. A wait whose reason starts with it is listed first, whole.
+   */
+  static readonly FORK_WHY = 'A technical fork the worker could not settle went to the owner (AD-15).'
   /** What a decision's `contradicts` entry calls for: the planning document's BMad skill (principle 8), by what the entry names. */
   static readonly FOLLOW_UPS: readonly { test: RegExp; text: string }[] = [
     { test: /\bPRD\b/i, text: 'update the PRD through bmad-prd' },
@@ -131,7 +136,7 @@ export class LoopReport {
         // Merged in this batch, or handed in, done or dropped: not left, and not the owner's to build.
         const settled = merged.has(key(epic.epic, ticket.ref)) || LoopReport.SETTLED_STATES.includes(ticket.state)
         if (ticket.hitl && !settled) {
-          const wait = openWaits.find(line => line.epic === epic.epic && line.story === ticket.ref)
+          const wait = openWaits.find(line => line.epic === epic.epic && line.story === ticket.ref && !LoopReport.isForkWait(line))
           hitl.push(`- Story ${ticket.ref} of ${epic.epic}, "${ticket.title}", needs a person's hand (hitl): it is yours to build.${wait === undefined ? '' : ` Its question ${wait.decision_id} waits for your answer.`}`)
         }
         if (!settled && !(sources.live?.epic === epic.epic && inRun.has(ticket.ref))) {
@@ -139,7 +144,13 @@ export class LoopReport {
         }
       }
     }
+    // A technical fork that waits for the owner comes first, whole: the story, the question, every option and the reason, none of it cut short.
+    for (const wait of openWaits.filter(line => LoopReport.isForkWait(line))) {
+      needsOwner.push(`- Technical fork, question ${wait.decision_id}${wait.story === null ? '' : ` on story ${wait.story}`} of ${wait.epic}: ${LoopReport.whole(LoopReport.asked(wait))}`
+        + ` Options: ${wait.options.map(option => LoopReport.whole(option)).join(' | ')}. Why it is yours: ${LoopReport.whole(wait.reason)}`)
+    }
     for (const wait of openWaits) {
+      if (LoopReport.isForkWait(wait)) continue
       if (hitl.some(text => text.includes(` ${wait.decision_id} `))) continue
       needsOwner.push(`- Question ${wait.decision_id}${wait.story === null ? '' : ` on story ${wait.story}`} of ${wait.epic}${wait.critical ? ' (critical)' : ''}: ${LoopReport.question(wait)} Why it is yours: ${LoopReport.firstSentence(wait.reason)}`)
     }
@@ -206,7 +217,16 @@ export class LoopReport {
     return lines
   }
 
-  private static question(wait: LoopDecision): string { return LoopReport.short(wait.choice.startsWith(LOOP_WAIT_PREFIX) ? wait.choice.slice(LOOP_WAIT_PREFIX.length) : wait.choice) }
+  /** Whether the wait `line` is for a technical fork that went to the owner: its reason starts with `FORK_WHY`. */
+  static isForkWait(line: Pick<LoopDecision, 'by' | 'choice' | 'reason'>): boolean {
+    return isOwnerWait(line) && line.reason.startsWith(LoopReport.FORK_WHY)
+  }
+
+  /** A wait's question as it was recorded, without the words that mark the line as a wait. */
+  private static asked(wait: LoopDecision): string { return wait.choice.startsWith(LOOP_WAIT_PREFIX) ? wait.choice.slice(LOOP_WAIT_PREFIX.length) : wait.choice }
+  private static question(wait: LoopDecision): string { return LoopReport.short(LoopReport.asked(wait)) }
+  /** A text on one line, whole: line breaks become spaces and nothing is cut. */
+  private static whole(text: string): string { return text.replace(/\s+/g, ' ').trim() }
   private static orNone(lines: string[]): string[] { return lines.length === 0 ? [LoopReport.NONE] : lines }
   /** A time in UTC, to the minute: git gives commits in the machine's zone, the records give UTC. */
   private static when(ts: string): string {
@@ -214,7 +234,7 @@ export class LoopReport {
     return (Number.isNaN(at) ? ts : new Date(at).toISOString()).slice(0, 16).replace('T', ' ')
   }
   private static short(text: string): string {
-    const one = text.replace(/\s+/g, ' ').trim()
+    const one = LoopReport.whole(text)
     return one.length <= LoopReport.LINE_CHARS ? one : `${one.slice(0, LoopReport.LINE_CHARS - 1)}…`
   }
   private static firstSentence(text: string): string {

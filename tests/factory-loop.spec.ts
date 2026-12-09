@@ -865,12 +865,11 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(line).toMatchObject({ decision_id: 'loop-id-1', run, epic: 'epic-one', story: '1.2', project, team: [], by: 'super_agent', contradicts: [], critical: false, ...DECISION })
       expect(job.decisions).toEqual([line])
       expect(job.lines.at(-1)).toMatchObject({ kind: 'loop_decision', ref: 'loop-id-1' })
-      // A decision on a story reads the run's status once, to see that no technical fork holds the story (story 13.6); the read is no job log line.
+      // A decision reads the run's status once, to see that no technical fork holds the story, or the story the run is paused on (story 13.6); the read is no job log line.
       expect(world.calls.slice(calls).map(call => call.line)).toEqual([`bmad-loop status ${run} --json`])
-      expect(job.commands).not.toContain(`bmad-loop status ${run} --json`)
-      const before = world.calls.length
       expect((await runner.decide(DECISION)).story).toBeNull()
-      expect(world.calls.length).toBe(before)
+      expect(world.calls.slice(calls).map(call => call.line)).toEqual([`bmad-loop status ${run} --json`, `bmad-loop status ${run} --json`])
+      expect(job.commands).not.toContain(`bmad-loop status ${run} --json`)
     })
 
     it.each([
@@ -904,9 +903,12 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
 
     it('clears under a recorded decision only, and only with a clearing row', async () => {
       await paused()
-      const calls = world.calls.length
+      let calls = world.calls.length
       await expect(runner.clear('loop-made-up', 'resume')).rejects.toThrow('record it first with decide_blocker')
+      expect(world.calls.length).toBe(calls)
       const { decision_id: id } = await runner.decide(DECISION)
+      // The decision read the run's status once (story 13.6); the refused clears below run and read nothing.
+      calls = world.calls.length
       await expect(runner.clear(id, 'cleanup')).rejects.toThrow('clear_blocker runs only resume, resume-accept-baseline, resolve-reverify, confirm')
       await expect(runner.clear(id, 'resolve-reverify')).rejects.toThrow('resolve-reverify needs the story it is for')
       await expect(runner.clear(id, 'confirm', '../x')).rejects.toThrow('story')
@@ -1483,6 +1485,91 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
           rmSync(join(project, FactoryRecordFile.FOLDER, FactoryRecordFile.ACTIONS))
           mkdirSync(join(project, FactoryRecordFile.FOLDER, FactoryRecordFile.ACTIONS))
           expect(await runner.decide({ ...DECISION, story: '1.2' })).toMatchObject({ by: 'super_agent' })
+        })
+
+        /** Writes the story's resolution.json now, as a carry-out does, so `resolve-resume` finds it newer than any decision so far. */
+        const carriedOut = (run: string, story = '1.2') => {
+          const marker = LoopRunner.resolutionFile(project, run, story)
+          mkdirSync(join(marker, '..'), { recursive: true })
+          writeFileSync(marker, JSON.stringify({ story_key: story, decision: 'done' }))
+        }
+
+        it.each(['resolve-resume', 'resolve-abandon', 'resolve-reverify'])('refuses to clear a held story with %s under an earlier decision of that story, running nothing; the owner\'s answer to the fork clears it', async row => {
+          // The story paused on a spec gap first, and the super agent decided it and carried it out.
+          const run = await pausedFor('CRITICAL escalation from dev session: the spec does not say where the cache lives')
+          const earlier = await runner.decide({ ...DECISION, story: '1.2' })
+          carriedOut(run)
+          // Driven again, the worker met a fork that went to the owner.
+          world.pause(run, 'escalation', reasonOf(MARKERS.ask_owner), '1.2')
+          const calls = world.calls.filter(call => /bmad-loop resolve|terminal create/.test(call.line)).length
+          await expect(runner.clear(earlier.decision_id, row, '1.2')).rejects.toThrow('Story 1.2 is held by a technical fork that went to the owner, so nothing was cleared')
+          expect(world.calls.filter(call => /bmad-loop resolve|terminal create/.test(call.line)).length).toBe(calls)
+          expect(world.paused.get(run)).toMatchObject({ paused_stage: 'escalation', paused_story_key: '1.2' })
+          // A row on another story is not the fork's.
+          const other = await runner.decide({ ...DECISION, story: '1.1' })
+          expect(await runner.clear(other.decision_id, 'confirm', '1.1')).toMatchObject({ command: 'bmad-loop confirm 1.1 --yes --reverify' })
+          // The owner's answer to the fork's wait is the one decision that clears the story.
+          const wait = await runner.waitForOwner(FORK)
+          const answer = await answered(runner, wait.decision_id, 'Take a.')
+          await expect(runner.clear(earlier.decision_id, row, '1.2')).rejects.toThrow('held by a technical fork')
+          carriedOut(run)
+          expect(await runner.clear(answer.decision_id, 'resolve-resume', '1.2')).toMatchObject({ command: `bmad-loop resolve ${run} --story 1.2 --no-interactive --resume`, moved: true })
+        })
+
+        it('refuses a decision on the whole run, and a resume under one, while the run is paused on a held story', async () => {
+          const run = await paused()
+          // Decided while the run was paused for something else: a decision on the whole run.
+          const whole = await runner.decide(DECISION)
+          world.pause(run, 'escalation', reasonOf(MARKERS['no-answer']), '1.2')
+          const lines = job.lines.length
+          await expect(runner.decide(DECISION)).rejects.toThrow('The run is paused on story 1.2, which is held by a technical fork that went to the owner, so nothing was decided')
+          expect(job.lines.length).toBe(lines)
+          for (const row of ['resume', 'resume-accept-baseline']) {
+            await expect(runner.clear(whole.decision_id, row)).rejects.toThrow('The run is paused on story 1.2, which is held by a technical fork that went to the owner, so nothing was cleared')
+          }
+          expect(world.calls.some(call => /bmad-loop resume/.test(call.line))).toBe(false)
+          // An answer of the owner's to another question is not the fork's answer either.
+          const owed = await runner.waitForOwner({ ...FORK, why: 'never-decide', story: '1.1' })
+          const done = await answered(runner, owed.decision_id, 'I signed in.')
+          await expect(runner.clear(done.decision_id, 'resume')).rejects.toThrow('held by a technical fork')
+          // Once the pause is no fork, the whole-run decision clears as before.
+          world.pause(run, 'environment', 'probe failed')
+          expect(await runner.clear(whole.decision_id, 'resume')).toMatchObject({ command: `bmad-loop resume ${run}`, moved: true })
+        })
+
+        it('does not hold a story for a fork an earlier run had, which the owner settled there', async () => {
+          // Run R1: the story's fork went to the owner, who answered; the lines are in the files, as a later session of DSH finds them.
+          mkdirSync(join(project, FactoryRecordFile.FOLDER), { recursive: true })
+          titled()
+          forkAnswered('Store the cache', 'ask_owner', 100)
+          const old = (id: string, at: number, extra: Partial<LoopDecision>): LoopDecision => ({
+            ts: new Date(at).toISOString(), project, decision_id: id, run: 'run-r1', epic: 'epic-one', story: '1.2', blocker: 'b', background: 'g', options: OPTIONS, team: [],
+            choice: 'c', reason: 'r', by: 'owner', contradicts: [], critical: false, ...extra,
+          })
+          const decisions = join(project, FactoryRecordFile.FOLDER, FactoryRecordFile.LOOP_DECISIONS)
+          writeFileSync(decisions, [
+            old('loop-r1-wait', 200, { choice: `${LOOP_WAIT_PREFIX}${QUESTION}`, reason: LoopRunner.OWNER_WHY.fork }),
+            old('loop-r1-answer', 300, { choice: 'Take a.', reason: 'The owner answered in the session (wait loop-r1-wait): Take a.' }),
+          ].map(line => JSON.stringify(line)).join('\n') + '\n')
+          // Run R2 pauses the same story on a failed check, with no marker and no decision line of its own yet.
+          const run = await pausedFor('CRITICAL escalation from dev session: the check `bun test` failed')
+          expect(run).not.toBe('run-r1')
+          titled()
+          expect(await runner.decide({ ...DECISION, story: '1.2' })).toMatchObject({ run, story: '1.2', by: 'super_agent' })
+          // A new fork of the story in R2 that goes to the owner holds it again.
+          forkAnswered('Store the cache', 'ask_owner')
+          await expect(runner.decide({ ...DECISION, story: '1.2' })).rejects.toThrow(HELD)
+        })
+
+        it('reads a fork as the story\'s only when the record names exactly its title: not a story whose longer title starts with it', async () => {
+          await pausedFor('CRITICAL escalation from dev session: blocked')
+          world.tickets['epic-one'] = [{ ref: '1.1', title: 'Store the cache: on disk' }, { ref: '1.2', title: 'Store the cache' }, { ref: '1.3', title: 'Store the cachet' }]
+          // Forks of the two other stories, whose titles start with this story's.
+          forkAnswered('Store the cache: on disk', 'ask_owner')
+          forkAnswered('Store the cachet', 'ask_owner', clock + 2)
+          expect(await runner.decide({ ...DECISION, story: '1.2' })).toMatchObject({ story: '1.2', by: 'super_agent' })
+          forkAnswered('Store the cache', 'ask_owner')
+          await expect(runner.decide({ ...DECISION, story: '1.2' })).rejects.toThrow(HELD)
         })
 
         it('does not hold a story for an old fork: after the owner answered, a later failed check of the same story is decided as before', async () => {

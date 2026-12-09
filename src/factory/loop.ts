@@ -1083,11 +1083,8 @@ export class LoopRunner {
       const weighed = LoopRunner.optionsOf(own)
       const story = await this.storyOf(given.story)
       this.notAwaited(live, [story], 'decided')
-      if (story !== null && await this.forkHeld(live, story)) {
-        throw new LoopRefusal(`Story ${story} is held by a technical fork that went to the owner, so nothing was decided: the fork is the owner's to settle, not`
-          + ' yours or the team\'s. Record it with wait_for_owner, why fork, with the fork\'s question, each option and the reason; when the owner has'
-          + ' answered in this session, record it with answer_owner and act under the answer\'s id')
-      }
+      const held = await this.forkHolds(live, story)
+      if (held !== undefined) throw new LoopRefusal(LoopRunner.forkRefusal(held, story === null, 'decided'))
       let reason = text('reason')
       if (meeting !== undefined) reason += LoopRunner.againstTeam(meeting, given.option, given.against_team, weighed)
       const contradicts = LoopRunner.contradictsOf(given.contradicts)
@@ -1101,44 +1098,60 @@ export class LoopRunner {
     })
   }
 
+  /** The refusal of an action a technical fork for the owner holds: on the story `held` itself, or on the whole run that is paused on it. */
+  private static forkRefusal(held: string, wholeRun: boolean, done: string): string {
+    const what = wholeRun ? `The run is paused on story ${held}, which is held by a technical fork that went to the owner` : `Story ${held} is held by a technical fork that went to the owner`
+    return `${what}, so nothing was ${done}: the fork is the owner's to settle, not yours or the team's. Record it with wait_for_owner, why fork, with the`
+      + ' fork\'s question, each option and the reason; when the owner has answered in this session, record it with answer_owner and act under the answer\'s id'
+  }
+
   /**
-   * Whether `story` of the open run is held by a technical fork that went to the owner (architecture AD-15), so the super agent must not decide it.
-   * It is held while the run is paused at `escalation` on that story and one of these is true:
+   * The story a technical fork for the owner holds (architecture AD-15), when an action on `story` of the open run would touch it; `undefined`
+   * when none does. `story` is the story the action names, or `null` for an action on the whole run, which touches whatever story the run is
+   * paused on. A story is held while the run is paused at `escalation` on it and one of these is true:
    * - the pause reason, read whole from `status --json`, holds one of the factory's fork markers (`LoopWatch.forkPause`); or
-   * - the record says so, for a worker that left the marker out: the newest `fork_answer` line of `.factory/actions.jsonl` whose summary opens
-   *   `Fork in story <the story's title>:` ends with `ForkSummary.TO_OWNER`, and is newer than the newest line this run has for the story in
-   *   `loop-decisions.jsonl`. The fork record names the story by its title only, so the title is read from the epic's tickets.
+   * - the record says so, for a worker that left the marker out: the newest `fork_answer` line of `.factory/actions.jsonl` for the story's title
+   *   ends with `ForkSummary.TO_OWNER`, and is newer than the newest line the story has in `loop-decisions.jsonl`, in any run of its epic: a fork
+   *   the owner settled in an earlier run holds nothing in this one.
    * Any other pause of the story (a failed check, a spec gap, an environment fault) is not held. A status, a ticket list or an actions file that
-   * cannot be read counts as not held. The reads change nothing and write no job log line.
+   * cannot be read counts as not held. The reads change nothing and write no job log line. `read`, when given, is the run as it was just read,
+   * used in place of a new status read.
    */
-  private async forkHeld(live: StartedRun & { run: string }, story: string): Promise<boolean> {
+  private async forkHolds(live: StartedRun & { run: string }, story: string | null, read?: RunRead): Promise<string | undefined> {
     const { LoopCommands } = await this.table.module()
     const table = new LoopCommands()
-    const read = (name: string, values: Record<string, string>) => this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill(name, values)), false)
-    const answer = await read('status', { run: live.run })
-    const status = answer.ok ? LoopRunner.json(answer.stdout) : undefined
-    if (status?.paused_stage !== 'escalation' || status.paused_story_key !== story) return false
+    const status = read === undefined ? (await this.readNow(live, LoopCommands, table, false)).status : read.status
+    const paused = status?.paused_story_key
+    if (status?.paused_stage !== 'escalation' || typeof paused !== 'string' || paused === '' || (story !== null && story !== paused)) return undefined
 
     // The marker, in the raw reason: nothing has clipped it here.
     let LoopWatch: LoopWatchModule['LoopWatch'] | undefined
     try { LoopWatch = (await this.table.watch()).LoopWatch } catch { LoopWatch = undefined }
-    if (typeof LoopWatch?.forkPause === 'function' && typeof status.paused_reason === 'string' && LoopWatch.forkPause(status.paused_reason) !== undefined) return true
+    if (typeof LoopWatch?.forkPause === 'function' && typeof status.paused_reason === 'string' && LoopWatch.forkPause(status.paused_reason) !== undefined) return paused
 
     // The record: the newest fork answer for this story went to the owner, and no loop decision line of the story came after it.
-    const listed = await read('stories', { epic: live.epic })
+    const listed = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('stories', { epic: live.epic })), false)
     const tickets = listed.ok ? LoopRunner.json(listed.stdout)?.tickets : undefined
-    const title = Array.isArray(tickets) ? tickets.flatMap(ticket => LoopRunner.ticketOf(ticket)).find(ticket => ticket.ref === story)?.title.trim() : undefined
-    if (title === undefined || title === '') return false
-    const opens = `Fork in story ${title}:`
-    const fork = LoopRunner.recordLines(live.project, FactoryRecordFile.ACTIONS)
-      ?.findLast(line => line.kind === 'fork_answer' && typeof line.summary === 'string' && line.summary.startsWith(opens))
-    if (fork === undefined || !(fork.summary as string).endsWith(ForkSummary.TO_OWNER)) return false
+    const titles = Array.isArray(tickets) ? tickets.flatMap(ticket => LoopRunner.ticketOf(ticket)).map(ticket => ({ ref: ticket.ref, title: ticket.title.trim() })).filter(ticket => ticket.title !== '') : []
+    const title = titles.find(ticket => ticket.ref === paused)?.title
+    if (title === undefined) return undefined
+    // The fork record has no story key: its summary names the story by the title of the worker's plan (or the plan's file name when the plan has
+    // none), then `: ` and the question (`ForkSummary.of`). So the summary must open with exactly this story's title, the colon and the space; and
+    // when another story's longer title opens it too (this one titled "X", that one "X: more"), the fork is the other story's, not this one's.
+    const opens = (name: string) => `Fork in story ${name}: `
+    const fork = LoopRunner.recordLines(live.project, FactoryRecordFile.ACTIONS)?.findLast(line => {
+      if (line.kind !== 'fork_answer' || typeof line.summary !== 'string' || !line.summary.startsWith(opens(title))) return false
+      const summary = line.summary
+      return !titles.some(other => other.title.length > title.length && summary.startsWith(opens(other.title)))
+    })
+    if (fork === undefined || !(fork.summary as string).endsWith(ForkSummary.TO_OWNER)) return undefined
     const forkAt = typeof fork.ts === 'string' ? Date.parse(fork.ts) : Number.NaN
-    if (Number.isNaN(forkAt)) return false
+    if (Number.isNaN(forkAt)) return undefined
+    // The story's lines of every run count, not only this run's: a fork an earlier run had, which the owner settled there, is older than they are.
     const times = [...LoopRunner.recordLines(live.project, FactoryFiles.DECISIONS) ?? [], ...this.decisionLines.values()]
-      .filter(line => line.run === live.run && line.story === story && typeof line.ts === 'string')
+      .filter(line => line.epic === live.epic && line.story === paused && typeof line.ts === 'string')
       .map(line => Date.parse(line.ts as string)).filter(at => !Number.isNaN(at))
-    return times.every(at => at < forkAt)
+    return times.every(at => at < forkAt) ? paused : undefined
   }
 
   /**
@@ -1405,6 +1418,8 @@ export class LoopRunner {
    * kept with the run, which `finish` closes), then reads `status --json` every `MOVE_WAIT_MS`, at most `MOVE_TRIES` times, until the run moves:
    * it no longer shows the pause it showed before, or reads running or finished. These reads are not job log lines. `story` is needed by the
    * `resolve-reverify` and `confirm` rows. Refused, with nothing run, without such a decision or for any other row.
+   * Refused too while a technical fork for the owner holds the story the row names, or, for a row on the whole run, the story the run is paused
+   * on (`forkHolds`), unless the decision is the owner's answer to the fork's wait on that story.
    */
   clear(decisionId: unknown, row: unknown, story?: unknown): Promise<ClearedBlocker> {
     return this.serial(async () => {
@@ -1441,6 +1456,13 @@ export class LoopRunner {
       }
       const text = LoopCommands.shellText(command.argv)
       const before = await this.readNow(live, LoopCommands, table)
+      // A story a technical fork for the owner holds is cleared only under the owner's answer to the fork's wait on that story: an earlier decision
+      // of the story, or a decision on the whole run, must not re-arm, drop or resume past it. A row on another story touches nothing of it.
+      const held = await this.forkHolds(live, needsStory ? story as string : null, before)
+      if (held !== undefined) {
+        const wait = this.waitOf(decided, live)
+        if (wait === undefined || LoopRunner.whyOf(wait) !== 'fork' || wait.story !== held) throw new LoopRefusal(LoopRunner.forkRefusal(held, !needsStory, 'cleared'))
+      }
       const watched = needsStory ? story as string : undefined
       let handle: string | undefined
       if (command.tab) {
@@ -1472,9 +1494,9 @@ export class LoopRunner {
    * The open run now, without a job log line: its `status --json`, and what `bmad-loop list` says of it. Only the list tells a live engine from a dead
    * one: a run whose engine died still reads `in-progress` in its status, and `interrupted` in the list. A part that cannot be read is left out.
    */
-  private async readNow(live: StartedRun & { run: string }, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable): Promise<RunRead> {
+  private async readNow(live: StartedRun & { run: string }, LoopCommands: LoopCommandsModule['LoopCommands'], table: LoopCommandTable, withList = true): Promise<RunRead> {
     const answer = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('status', { run: live.run })), false)
-    const listed = await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('list')), false)
+    const listed: OrcaRun = withList ? await this.oneShot(live.project, LoopCommands, LoopRunner.refused(() => table.fill('list')), false) : { ok: false, error: 'not read' }
     const status = answer.ok ? LoopRunner.json(answer.stdout) : undefined
     const engine = listed.ok ? LoopRunner.runsOf(listed.stdout)?.find(each => each.run_id === live.run)?.status : undefined
     return { ...(status === undefined ? {} : { status }), ...(engine === undefined ? {} : { listed: engine }) }

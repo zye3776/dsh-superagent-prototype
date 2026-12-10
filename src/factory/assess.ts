@@ -36,7 +36,7 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { PendingApprovals, type ApprovalClaim } from './approvals.ts'
-import { AssessRefusal, DecisionWriter, TierChoice, type Decision, type DecisionLine, type Tier } from './decisions.ts'
+import { AssessRefusal, DecisionWriter, TierChoice, type Decision, type DecisionAsked, type DecisionLine, type Tier } from './decisions.ts'
 import { ForkRequestShape, ForkSummary, ForkVerdictShape, StandInForkJudge, type ForkJudge, type ForkRequest } from './fork.ts'
 import type { JobAnswer } from './job.ts'
 import { FactoryTierModule, type TierSource } from './tier.ts'
@@ -315,13 +315,14 @@ export class AssessRoute {
    * `seconds` is the whole time the judge took: opening its Session, waiting behind earlier questions of the same worker session, the question and, when there
    * was one, the repair question. The caller is not watched: a decision that comes after the caller gave up is still written.
    * Once the decision is written, the job log gets a `permission_answer` line that points at it; a line that cannot be written changes nothing here.
+   * `asked` is given only for an ask (`ask`): it goes on the decision line, last, because an ask has no request line of its own.
    */
-  async assess(request: AssessRequest): Promise<string> {
+  async assess(request: AssessRequest, asked?: DecisionAsked): Promise<string> {
     if (!this.projects.has(request.project)) throw new AssessRefusal(403, 'The project is not listed in the factory configuration')
     const started = performance.now()
     const verdict = await this.judge.decide(request)
     const seconds = Math.round(performance.now() - started) / 1000
-    const written = await this.writer.write({ ...verdict, seconds, ts: this.now().toISOString(), project: request.project })
+    const written = await this.writer.write({ ...verdict, seconds, ts: this.now().toISOString(), project: request.project, ...(asked === undefined ? {} : { asked }) })
     await this.log?.answered({ project: request.project, requestId: request.request_id, decisionId: verdict.decision_id, decision: verdict.decision,
       tokens: verdict.tokens, seconds })
     return written
@@ -338,7 +339,8 @@ export class AssessRoute {
    * fields are masked with the factory's mask, as the hook masks a request, so the judge sees no secret and not who the owner is. Without the key
    * function or the mask the ask is refused with 503 before any judge is asked. The judged request has the shape of an `/assess` request, with a new
    * `request_id`, the worker's `description` as `reason`, and `context` when given. It carries no `temp`: a worker cannot state those facts itself,
-   * and the hook claims no approval for a request the temp-folder rule is about.
+   * and the hook claims no approval for a request the temp-folder rule is about. The decision line also carries, last, what was asked (`asked`: the key,
+   * the masked session id, tool, tool input and reason), because an ask has no request line in the factory's `requests.jsonl` for the review page to read.
    * The ask is also sorted into its checking tier here, before masking, on the raw tool input, the ask's `cwd` (the project when it names none) and
    * its `scratchpad_dir`, with the factory's own tier sorter (`tier.ts`): the same call the factory's hook makes for the real call. The judged
    * request then carries that `tier` and `tier_rule`, so the decision is recorded at the gate's tier (`tier_set_by: 'gate'`) unless the judge
@@ -357,9 +359,12 @@ export class AssessRoute {
     if (typeof session !== 'string' || session === '') throw new AssessRefusal(503, 'The request could not be masked, so it is not judged')
     if (ask.context !== undefined && typeof context !== 'string') throw new AssessRefusal(503, 'The request could not be masked, so it is not judged')
     const since = this.approvals.mark()
+    // What was asked, as the factory's request line would hold it, goes on the decision line: the review page reads it there.
+    const asked: DecisionAsked = { request_key: key, session_id: session, tool_name: String(masked.tool_name), tool_input: masked.tool_input,
+      reason: typeof masked.reason === 'string' ? masked.reason : '' }
     const line = await this.assess({ request_id: randomUUID(), request_key: key, project: ask.project, session_id: session, tool_name: masked.tool_name,
       tool_input: masked.tool_input, reason: masked.reason, ...(typeof context === 'string' ? { context } : {}),
-      ...(gate === null ? {} : { tier: gate.tier, tier_rule: gate.tier_rule }) })
+      ...(gate === null ? {} : { tier: gate.tier, tier_rule: gate.tier_rule }) }, asked)
     const decision = JSON.parse(line) as DecisionLine
     const until = decision.decision === 'approve'
       ? this.approvals.hold({ request_key: key, session_id: session, project: ask.project, decision_id: decision.decision_id, cwd,

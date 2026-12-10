@@ -61,8 +61,18 @@ export class TierChoice {
   }
 }
 
-/** A line of `decisions.jsonl`: the decision, the time it was written (ISO-8601, UTC) and the project's absolute path. */
-export type DecisionLine = Decision & { ts: string; project: string }
+/**
+ * What a worker asked about before it ran it (`POST /ask`), masked: the parts a request line of the factory's `requests.jsonl` holds. An ask has no
+ * request line, so its decision carries this, and the review page reads what was asked and finds what happened next from it. The shape is the
+ * factory's (`lib/decisionSchema`, `DecisionAsked`); this type follows it.
+ */
+export interface DecisionAsked { request_key: string; session_id: string; tool_name: string; tool_input: unknown; reason: string }
+
+/**
+ * A line of `decisions.jsonl`: the decision, the time it was written (ISO-8601, UTC) and the project's absolute path, and, last, on a decision about an
+ * ask, what was asked.
+ */
+export type DecisionLine = Decision & { ts: string; project: string; asked?: DecisionAsked }
 
 /**
  * Represents a refusal of one `/assess` request, with the HTTP status to answer.

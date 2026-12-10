@@ -548,6 +548,10 @@ it('judges an ask without a token, masked and keyed with the factory\'s function
     // The judge sees the masked input; the key is made of the raw one.
     tool_input: { masked: asking().tool_input },
     reason: `Run the tests of ticket 19${MASKED_REQUEST}`, context: `The plan lists this test run.${MASKED_REQUEST}` })
+  // The decision line carries, last, what was asked as the judge saw it, with the key of the raw call: an ask has no request line for the review page.
+  expect(Object.keys(decision).at(-1)).toBe('asked')
+  expect(decision.asked).toEqual({ request_key: keyOf('s1', 'Bash', asking().tool_input), session_id: 's1', tool_name: 'Bash',
+    tool_input: { masked: asking().tool_input }, reason: `Run the tests of ticket 19${MASKED_REQUEST}` })
 
   // The hook claims it: the ask's decision id, the token back, no judge asked, nothing written.
   const first = await claim()

@@ -223,7 +223,7 @@ export interface LoopRunnerOptions {
   owner?: OwnerMessages
   runner?: OrcaRunner
   /**
-   * The door to the Mac (`door.ts`), when DSH runs in a container copy: every row then goes to the door by its name and values and nothing runs
+   * The door to the Mac (`door.ts`), when DSH runs in a container copy: every row then goes to the door by its name, its values and the project it is for and nothing runs
    * here, so no `orca` is needed. Without it the rows run on this machine, as on the owner's Mac.
    */
   door?: DoorCaller
@@ -1824,7 +1824,7 @@ export class LoopRunner {
     const orca = this.door === undefined ? this.program() : undefined
     const started = this.now()
     const result = orca === undefined
-      ? await this.door!.call(command.name, command.values, LoopRunner.ORCA_MS)
+      ? await this.door!.call(command.name, command.values, LoopRunner.ORCA_MS, project)
       : await this.runner.run(orca, argv.slice(1), LoopRunner.ORCA_MS)
     const handle = result.ok ? LoopRunner.handleOf(result.stdout) : undefined
     const failure = !result.ok ? LoopRunner.firstLine(result.error) : handle === undefined ? 'Orca gave no terminal handle' : undefined
@@ -1849,7 +1849,7 @@ export class LoopRunner {
     const orca = this.door === undefined ? this.program() : undefined
     const started = this.now()
     const result = orca === undefined
-      ? await this.door!.call(close.name, close.values, LoopRunner.ORCA_MS)
+      ? await this.door!.call(close.name, close.values, LoopRunner.ORCA_MS, project)
       : await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
     const command = LoopCommands.shellText(close.argv)
     // A tab the owner closed by hand is gone already: Orca answers `terminal_handle_stale`, and the tab counts as closed.
@@ -1867,7 +1867,7 @@ export class LoopRunner {
     const text = LoopCommands.shellText(command.argv)
     const started = this.now()
     const result = this.door !== undefined
-      ? await this.door.call(command.name, command.values, LoopRunner.COMMAND_MS)
+      ? await this.door.call(command.name, command.values, LoopRunner.COMMAND_MS, project)
       : await this.localRun(project, command)
     if (record) await this.job.loopCommand(project, result.ok ? text : `${text} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
     return result

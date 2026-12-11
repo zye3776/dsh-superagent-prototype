@@ -631,9 +631,12 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
      */
     class StandInDoor implements DoorCaller {
       readonly calls: { name: string; values: Record<string, string> }[] = []
+      /** The project each call named, in order. */
+      readonly projects: string[] = []
       unreachable: string | undefined
-      async call(name: string, values: Readonly<Record<string, string>>): Promise<OrcaRun> {
+      async call(name: string, values: Readonly<Record<string, string>>, _timeoutMs: number, named: string): Promise<OrcaRun> {
         this.calls.push({ name, values: { ...values } })
+        this.projects.push(named)
         if (this.unreachable !== undefined) return { ok: false, error: this.unreachable }
         const { LoopCommands } = await table.module()
         const commands = new LoopCommands()
@@ -665,6 +668,8 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       ])
       // Orca's repository list is not compared with the copy's own path for the project: the door's tab names the Mac's folder.
       expect(world.calls.map(call => call.line)).not.toContain('/bin/orca repo list --json')
+      // Every row named the project the runner works in: one-shot rows and tab rows alike.
+      expect(door.projects).toEqual(door.calls.map(() => project))
       expect(run).toMatchObject({ epic: 'epic-one', handle: 'term_tab-1', attach: 'term_tab-2', run: runId })
       expect(job.commands.slice(-3)).toEqual(['bmad-loop run --epic epic-one', 'bmad-loop list --json', `bmad-loop attach ${runId}`])
     })
@@ -678,6 +683,8 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       const finished = await through.finish()
       expect(job.commands).toContain('bmad-loop cleanup (failed: boom)')
       expect(job.commands).toContain(`orca terminal close --terminal ${run.attach} --tab (already closed)`)
+      // The close rows named the project too.
+      expect(door.projects.every(named => named === project)).toBe(true)
       expect(finished.problems.some(problem => problem.includes('terminal_handle_stale'))).toBe(false)
     })
 

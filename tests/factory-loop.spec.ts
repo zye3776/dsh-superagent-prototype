@@ -95,8 +95,11 @@ class FakeJob implements LoopJob {
   readonly decisions: unknown[] = []
   refuseDecisions: string | undefined
   home: string | undefined
+  /** The session's own folder, when it is not the project itself: a worktree of it. */
+  root: string | undefined
   constructor(home: string) { this.home = home }
   async homeProject() { return this.home }
+  sourceRoot(project: string) { return this.root ?? project }
   async batchAgreed(project: string, epics: readonly string[]) { this.lines.push({ kind: 'batch_agreed', project, summary: epics.join(', ') }) }
   async batchStopped(project: string, summary: string) { this.lines.push({ kind: 'batch_stopped', project, summary }) }
   async loopCommand(project: string, command: string, ms?: number) { this.lines.push({ kind: 'loop_command', project, summary: command, ms }) }
@@ -631,9 +634,12 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
      */
     class StandInDoor implements DoorCaller {
       readonly calls: { name: string; values: Record<string, string> }[] = []
+      /** The project each call named, in order. */
+      readonly projects: string[] = []
       unreachable: string | undefined
-      async call(name: string, values: Readonly<Record<string, string>>): Promise<OrcaRun> {
+      async call(name: string, values: Readonly<Record<string, string>>, _timeoutMs: number, named: string): Promise<OrcaRun> {
         this.calls.push({ name, values: { ...values } })
+        this.projects.push(named)
         if (this.unreachable !== undefined) return { ok: false, error: this.unreachable }
         const { LoopCommands } = await table.module()
         const commands = new LoopCommands()
@@ -665,8 +671,19 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       ])
       // Orca's repository list is not compared with the copy's own path for the project: the door's tab names the Mac's folder.
       expect(world.calls.map(call => call.line)).not.toContain('/bin/orca repo list --json')
+      // Every row named the project the runner works in: one-shot rows and tab rows alike.
+      expect(door.projects).toEqual(door.calls.map(() => project))
       expect(run).toMatchObject({ epic: 'epic-one', handle: 'term_tab-1', attach: 'term_tab-2', run: runId })
       expect(job.commands.slice(-3)).toEqual(['bmad-loop run --epic epic-one', 'bmad-loop list --json', `bmad-loop attach ${runId}`])
+    })
+
+    it('tells the door the session\'s own folder, a worktree of the project, while the job log stays with the project', async () => {
+      job.root = '/Users/pat/orca/workspaces/app/feature'
+      await through.agree(['epic-one'])
+      await through.start('epic-one')
+      expect(door.calls.length).toBeGreaterThan(0)
+      expect(door.projects.every(named => named === '/Users/pat/orca/workspaces/app/feature')).toBe(true)
+      expect(job.lines.every(line => line.project === project)).toBe(true)
     })
 
     it('records a failed row with the door\'s error text, and a tab the owner closed already counts as closed', async () => {
@@ -678,6 +695,8 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       const finished = await through.finish()
       expect(job.commands).toContain('bmad-loop cleanup (failed: boom)')
       expect(job.commands).toContain(`orca terminal close --terminal ${run.attach} --tab (already closed)`)
+      // The close rows named the project too.
+      expect(door.projects.every(named => named === project)).toBe(true)
       expect(finished.problems.some(problem => problem.includes('terminal_handle_stale'))).toBe(false)
     })
 

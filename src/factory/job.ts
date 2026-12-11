@@ -23,7 +23,10 @@ export interface JobLoopDecisions { write(line: LoopDecision): Promise<string> }
 /**
  * Represents one job and writes its lines to the job log, in the order they are asked for, each through one promise chain.
  * - `job_start` is written once, at the first call of any method (`stop` too), so it is always the job's first line. It goes to the folder DSH was
- *   started in when that is a listed project, and carries the main session's id when `noteMainSession` came first. DSH opens its sessions only after
+ *   started in when that is a listed project. When it is not (a DSH that serves many projects starts in their parent folder), it goes to the first
+ *   listed project that is named to the job: the one the main session's folder belongs to (the project, a folder in it or a git worktree of it),
+ *   else the project of the request or step that is being written. The same holds when the start folder is gone. Until
+ *   one is named the job has no home, and each later call looks again. `job_start` carries the main session's id when `noteMainSession` came first. DSH opens its sessions only after
  *   it starts, so the id cannot be known when the plugin starts. With a `guideline`, it also carries the decision guideline version that session
  *   runs under, or, when no main session was noted, the version that was current when the job was made (DSH's start), not the one at its first line.
  * - `job_start`, `job_stop` and the two message kinds go to that same project (the "home" project); the other kinds go to the project they concern.
@@ -45,6 +48,10 @@ export class FactoryJob {
   private stopped = false
   private home: string | undefined
   private mainSession: string | undefined
+  /** The folder the main session works in, as DSH told it; it may or may not be a listed project. */
+  private sessionFolder: string | undefined
+  /** The folders `job_start` was already tried for, so a folder that failed once is not tried, or warned about, again. */
+  private readonly tried = new Set<string>()
   private readonly warned = new Set<string>()
   private readonly decisions: JobLoopDecisions | undefined
   constructor(
@@ -60,9 +67,13 @@ export class FactoryJob {
     this.id = newId()
   }
 
-  /** Notes the main session's id for `job_start`, when the job has not started yet, and starts it. Only the first id counts. */
-  noteMainSession(sessionId: string): Promise<void> {
+  /**
+   * Notes the main session's id for `job_start`, when the job has not started yet, and starts it. Only the first id counts. `folder` is the folder
+   * that session works in: when DSH was not started in a listed project, the listed project it names is the job's project.
+   */
+  noteMainSession(sessionId: string, folder?: string): Promise<void> {
     this.mainSession ??= sessionId
+    if (this.mainSession === sessionId) this.sessionFolder ??= folder
     return this.enqueue(async () => {})
   }
   /** A permission request answered by the judge: `ref` is the decision's id, `ms` the judge's time. */
@@ -98,20 +109,32 @@ export class FactoryJob {
     return this.step({ kind: 'loop_command', project, summary: command, ms })
   }
   /**
-   * The project the job's own lines go to, the listed project DSH was started in, once `job_start` is written; `undefined` when there is none. It
-   * starts the job when it has not started yet.
+   * The job's project, where the loop runner works: the listed project DSH was started in, once `job_start` is written. When DSH was not started
+   * in a listed project, it is the main session's project, else the project of the request that started the job. `undefined` when none of them
+   * names a listed project, or no `job_start` line could be written. It starts the job when it has not started yet.
    */
   async homeProject(): Promise<string | undefined> {
     await this.enqueue(async () => {})
-    return this.home
+    if (this.home === undefined || this.homeOf(this.folder) !== undefined) return this.home
+    // A request from another project may have started the job before the owner wrote in the main session: the session's project still counts first.
+    return this.homeOf(this.sessionFolder) ?? this.home
+  }
+  /**
+   * The source code folder a loop command for `project` runs in, which the door is told (`source_root`): the main session's own folder when it
+   * belongs to `project`, so a session in a git worktree of the project runs its commands in that worktree; else `project` itself.
+   */
+  sourceRoot(project: string): string {
+    const folder = this.sessionFolder
+    return folder !== undefined && this.homeOf(folder) === project ? folder : project
   }
   /**
    * The project the job's own lines go to, without starting the job: the one `job_start` went to once it is written, else the one it would go to.
    * The loop watcher reads the job log there when DSH starts, before the main session is known, so `job_start` can still carry that session.
    */
   plannedHome(): string | undefined {
-    if (this.started) return this.home
-    try { return this.folder === undefined ? undefined : this.recorder.homeOf(this.folder) } catch { return undefined }
+    if (this.home !== undefined) return this.home
+    const folder = this.homeFolder()
+    return folder === undefined ? undefined : this.homeOf(folder)
   }
   /** A message the super agent sent to steer a running session in `project`. */
   sessionSteered(project: string, summary: string): Promise<void> {
@@ -167,25 +190,46 @@ export class FactoryJob {
     return this.enqueue(async () => { if (this.home !== undefined) await this.recorded({ ...step, project: this.home, jobId: this.id }) })
   }
   private step(step: Omit<JobStep, 'jobId'>): Promise<void> {
-    return this.enqueue(() => this.recorded({ ...step, jobId: this.id }))
+    return this.enqueue(() => this.recorded({ ...step, jobId: this.id }), step.project)
   }
-  /** Runs `task` after every earlier one, with `job_start` written first. Nothing is run once the job has stopped. */
-  private enqueue(task: () => Promise<void>): Promise<void> {
+  /**
+   * Runs `task` after every earlier one, with `job_start` written first. Nothing is run once the job has stopped. `named` is the project the
+   * task is about, which can give the job its home when nothing before it did.
+   */
+  private enqueue(task: () => Promise<void>, named?: string): Promise<void> {
     if (this.stopped) return this.chain
     this.chain = this.chain.then(async () => {
-      await this.begin()
+      await this.begin(named)
       await task()
     }).catch(() => { /* `recorded` and `begin` never reject; this only keeps the chain alive */ })
     return this.chain
   }
-  private async begin(): Promise<void> {
-    if (this.started) return
+  /** Writes `job_start` once. A job that found no home at its first call looks again at each later one, with what was named since. */
+  private async begin(named?: string): Promise<void> {
+    if (this.home !== undefined) return
+    const found = this.homeFolder(named)
+    // Nothing new names a listed project: the first call has already said why no line was written.
+    if (this.started && found === undefined) return
     this.started = true
-    if (this.folder === undefined) return
+    // With the start folder gone, a session or a request can still name the job's project; the plugin has said the folder is gone.
+    const folder = found ?? this.folder
+    if (folder === undefined) return
+    this.tried.add(folder)
     const session = this.mainSession
     const guidelineVersion = session === undefined ? await this.startVersion : await FactoryJob.read(() => this.guideline?.versionOf(session))
-    const line = await this.recorder.start(this.folder, message => { this.once(message) }, { jobId: this.id, dshSessionId: this.mainSession, guidelineVersion })
+    const line = await this.recorder.start(folder, message => { this.once(message) }, { jobId: this.id, dshSessionId: this.mainSession, guidelineVersion })
     this.home = line?.project
+  }
+  /**
+   * The folder `job_start` goes to: the first of the folder DSH was started in, the main session's folder and `named` that is a listed project
+   * with its `.factory/` folder, and was not tried before.
+   */
+  private homeFolder(named?: string): string | undefined {
+    return [this.folder, this.sessionFolder, named].find(folder => folder !== undefined && !this.tried.has(folder) && this.homeOf(folder) !== undefined)
+  }
+  /** The listed project `folder` is, when it has its `.factory/` folder. A folder that cannot be looked at is no project. */
+  private homeOf(folder: string | undefined): string | undefined {
+    try { return folder === undefined ? undefined : this.recorder.homeOf(folder) } catch { return undefined }
   }
   /** A version lookup that never rejects: a failed one gives `undefined`, and the line is written without it. */
   private static async read(lookup: () => Promise<string | undefined> | undefined): Promise<string | undefined> {

@@ -124,7 +124,6 @@ it('writes no line, warns once and does not throw when the plugin starts anywher
   const noExport = recordsModule(root, 'export const Other = 1\n')
   const cases: [string, JobRecorder, string, string][] = [
     ['not listed', recorder(), other, 'is not a listed project'],
-    ['a folder inside a listed project', recorder(), join(project, FactoryRecordFile.FOLDER), 'is not a listed project'],
     ['no project listed', recorder(records(), []), project, 'is not a listed project'],
     ['no .factory folder', recorder(records(), [bare]), bare, `has no ${FactoryRecordFile.FOLDER} folder yet`],
     ['a symlink at .factory', recorder(records(), [linked]), linked, `has no ${FactoryRecordFile.FOLDER} folder yet`],

@@ -21,7 +21,8 @@ describe('the door client', () => {
   let url: string
   let folder: string
   let tokenFile: string
-  const seen: { name: unknown; values: unknown; authorization: string | undefined }[] = []
+  const seen: { name: unknown; values: unknown; sourceRoot: unknown; authorization: string | undefined }[] = []
+  const PROJECT = '/Users/pat/projects/app'
   let answers: Record<string, Answer> = {}
 
   const text = (value: unknown) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
@@ -43,8 +44,8 @@ describe('the door client', () => {
           return
         }
         if (message.method === 'tools/call') {
-          const args = (message.params?.arguments ?? {}) as { name?: unknown; values?: unknown }
-          seen.push({ name: args.name, values: args.values, authorization: request.headers.authorization })
+          const args = (message.params?.arguments ?? {}) as { name?: unknown; values?: unknown; source_root?: unknown }
+          seen.push({ name: args.name, values: args.values, sourceRoot: args.source_root, authorization: request.headers.authorization })
           const answer = answers[String(args.name)] ?? { result: text({ command: args.name, tab: false, exit_code: 0, stdout: 'ok', stderr: '' }) }
           if ('status' in answer) { response.writeHead(answer.status).end('door trouble'); return }
           reply(answer.result)
@@ -65,39 +66,46 @@ describe('the door client', () => {
   })
   beforeEach(() => { seen.length = 0; answers = {} })
 
-  it('sends only the row\'s name and values, with the token in the Authorization header, and gives the output of exit 0', async () => {
+  it('sends only the row\'s name, its values and the source root, with the token in the Authorization header, and gives the output of exit 0', async () => {
     answers.status = { result: text({ command: 'status', tab: false, exit_code: 0, stdout: '{"stopped":false}', stderr: '' }) }
-    const run = await new DoorClient({ url, tokenFile }).call('status', { run: 'abc' }, 5000)
+    const run = await new DoorClient({ url, tokenFile }).call('status', { run: 'abc' }, 5000, PROJECT)
     expect(run).toEqual({ ok: true, stdout: '{"stopped":false}' })
-    expect(seen).toEqual([{ name: 'status', values: { run: 'abc' }, authorization: `Bearer ${TOKEN}` }])
+    expect(seen).toEqual([{ name: 'status', values: { run: 'abc' }, sourceRoot: PROJECT, authorization: `Bearer ${TOKEN}` }])
+  })
+
+  it('names the source root with every call, each call its own, so the door of a copy that serves many projects knows where to run', async () => {
+    const door = new DoorClient({ url, tokenFile })
+    await door.call('list', {}, 5000, '/Users/pat/projects/one')
+    await door.call('close', { handle: 'term_x' }, 5000, '/Users/pat/projects/two')
+    expect(seen.map(each => [each.name, each.sourceRoot])).toEqual([['list', '/Users/pat/projects/one'], ['close', '/Users/pat/projects/two']])
   })
 
   it('gives a failed row\'s error text unchanged, so Orca\'s own words still read', async () => {
     answers.close = { result: text({ command: 'close', tab: false, exit_code: 1, stdout: '', stderr: 'terminal_handle_stale\nmore' }) }
-    expect(await new DoorClient({ url, tokenFile }).call('close', { handle: 'term_x' }, 5000)).toEqual({ ok: false, error: 'terminal_handle_stale\nmore' })
+    expect(await new DoorClient({ url, tokenFile }).call('close', { handle: 'term_x' }, 5000, PROJECT)).toEqual({ ok: false, error: 'terminal_handle_stale\nmore' })
   })
 
   it('gives the door\'s refusal words for a row the door refused', async () => {
     answers.init = { result: { ...text('"init" is not a command in the loop runner\'s table'), isError: true } }
-    expect(await new DoorClient({ url, tokenFile }).call('init', {}, 5000)).toEqual({ ok: false, error: '"init" is not a command in the loop runner\'s table' })
+    expect(await new DoorClient({ url, tokenFile }).call('init', {}, 5000, PROJECT)).toEqual({ ok: false, error: '"init" is not a command in the loop runner\'s table' })
   })
 
   it('names the door, never the token, when the door turns the request away or cannot be reached', async () => {
     answers.list = { status: 401 }
-    const refused = await new DoorClient({ url, tokenFile }).call('list', {}, 5000)
+    const refused = await new DoorClient({ url, tokenFile }).call('list', {}, 5000, PROJECT)
     expect(refused.ok).toBe(false)
     expect(!refused.ok && refused.error).toContain('the door to the Mac')
     expect(JSON.stringify(refused)).not.toContain(TOKEN)
-    const gone = await new DoorClient({ url: 'http://127.0.0.1:9/mcp', tokenFile }).call('list', {}, 5000)
+    const gone = await new DoorClient({ url: 'http://127.0.0.1:9/mcp', tokenFile }).call('list', {}, 5000, PROJECT)
     expect(!gone.ok && gone.error).toContain('the door to the Mac (http://127.0.0.1:9/mcp) did not answer')
   })
 
   it('refuses without asking the door when its token file is missing or empty', async () => {
-    const missing = await new DoorClient({ url, tokenFile: join(folder, 'none') }).call('list', {}, 5000)
+    const missing = await new DoorClient({ url, tokenFile: join(folder, 'none') }).call('list', {}, 5000, PROJECT)
     expect(missing).toEqual({ ok: false, error: `the door to the Mac could not be used: its token file ${join(folder, 'none')} could not be read` })
     const empty = join(folder, 'empty')
     writeFileSync(empty, '\n')
-    expect(await new DoorClient({ url, tokenFile: empty }).call('list', {}, 5000)).toMatchObject({ ok: false })
+    expect(await new DoorClient({ url, tokenFile: empty }).call('list', {}, 5000, PROJECT)).toMatchObject({ ok: false })
     expect(seen).toEqual([])
   })
 

@@ -10,9 +10,12 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { JudgeSessions } from './judge.ts'
 import type { OwnerMessages } from './loop.ts'
 
-/** What the watcher tells the job: the main session's id once, and each message in and out (`FactoryJob` in `job.ts`). */
+/**
+ * What the watcher tells the job: the main session's id once, with the folder that session works in when DSH says it, and each message in and out
+ * (`FactoryJob` in `job.ts`).
+ */
 export interface MainSessionJob {
-  noteMainSession(id: string): Promise<void>
+  noteMainSession(id: string, folder?: string): Promise<void>
   messageIn(from: string, text: string): Promise<void>
   messageOut(to: string, text: string): Promise<void>
 }
@@ -33,6 +36,8 @@ export class MainSessionWatch implements OwnerMessages {
   /** Whom the main session's replies go to. */
   static readonly OWNER = 'owner'
   private main: string | undefined
+  /** Whether the job was told the main session's folder: an adopted session is known by its id only, until its first message. */
+  private folderTold = false
   /** The newest text of the turn under way, by turn number. */
   private readonly replies = new Map<number, string>()
   /** The owner's newest messages in the main session, oldest first, with the time each came in. */
@@ -76,9 +81,14 @@ export class MainSessionWatch implements OwnerMessages {
   }
   private received(session: Session, message: Extract<SessionEvent, { type: 'user/message' }>['data']): void {
     const kind = (message.source as { kind?: unknown } | undefined)?.kind
-    if (this.main === undefined && kind === 'user' && MainSessionWatch.candidate(session)) {
-      this.main = session.id
-      void this.job.noteMainSession(session.id)
+    const fresh = this.main === undefined && kind === 'user' && MainSessionWatch.candidate(session)
+    if (fresh) this.main = session.id
+    if (session.id === this.main && !this.folderTold) {
+      const folder = MainSessionWatch.folderOf(session)
+      // Told once a folder was sent: a session whose first event carries none is asked again at its next message.
+      this.folderTold = folder !== undefined
+      // An adopted session was already noted by its id: it is noted again only to add its folder.
+      if (fresh || folder !== undefined) void this.job.noteMainSession(session.id, folder)
     }
     const from = typeof kind === 'string' ? MainSessionWatch.SENDERS[kind] : undefined
     if (session.id !== this.main || from === undefined) return
@@ -96,6 +106,11 @@ export class MainSessionWatch implements OwnerMessages {
   private static candidate(session: Session): boolean {
     const header = session.header as { origin?: string; delegationDepth?: number } | undefined
     return header?.origin !== 'subagent' && (header?.delegationDepth ?? 0) === 0 && !session.id.startsWith(JudgeSessions.PREFIX)
+  }
+  /** The folder a session was created in, from its header (`cwd`): DSH groups its sessions by project, so this is the session's project. */
+  private static folderOf(session: Session): string | undefined {
+    const cwd = (session.header as { cwd?: unknown } | undefined)?.cwd
+    return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
   }
   /** The text blocks of a message, joined by line breaks; tool calls and reasoning are left out. */
   private static textOf(content: readonly unknown[]): string {

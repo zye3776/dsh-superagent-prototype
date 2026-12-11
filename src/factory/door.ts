@@ -6,8 +6,8 @@
  * runs it on the Mac in that source code folder (a tab row through the Mac's own `orca`), then answers `{ exit_code, stdout, stderr }` as text.
  * So in door mode the runner sends only the row's name, its values and the source code folder it works in, never a command line, and the door's table
  * check stays the only one that counts. Every call names that folder (`source_root`: a project, or a git worktree of one, by its path on the
- * Mac): the live copy serves every project under the owner's ~/projects, and the door runs a row only in a folder that belongs to a served
- * project. A copy with one project still runs in that project's
+ * Mac): the live copy serves every project under the owner's ~/projects, and the door runs a row only in a folder inside the factory's
+ * project roots (its setting `app_containers.project_roots`, by default ~/projects and ~/orca/workspaces). A copy with one project still runs in that project's
  * folder on the Mac, which the door knows by itself. The answer becomes the runner's usual `OrcaRun`, with Orca's error text unchanged, so the runner reads it as it reads a local run.
  *
  *   const door = new DoorClient({ url: 'http://127.0.0.1:7777/mcp', tokenFile: '/run/factory/door-token/value' })

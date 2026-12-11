@@ -10,8 +10,8 @@
  * contract test and a test's child process can run it with Node straight from source.
  */
 import { randomUUID } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, writeSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, writeSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 /** What a job log line can say happened. The factory's `lib/jobLog` holds the list (`JobLogSchema.KINDS`); this type follows it. */
@@ -339,16 +339,50 @@ export class JobRecorder {
     try { warn(`No job_start line was written: ${reason}`) } catch { /* nothing more can be said */ }
     return undefined
   }
-  /** The project `start` would write the `job_start` line to for `folder`, without writing anything: a listed project with its `.factory/` folder. */
+  /**
+   * The project `start` would write the `job_start` line to for `folder`, without writing anything: the listed project `folder` belongs to
+   * (`listed`), when it has its `.factory/` folder.
+   */
   homeOf(folder: string): string | undefined {
     const project = this.listed(folder)
     return project !== undefined && FactoryRecordFile.hasFolder(project) ? project : undefined
   }
-  /** The listed project that `folder` is, or `undefined`. Compared as the system names each folder, so `/tmp/x` and `/private/tmp/x` are one folder on macOS. */
+  /**
+   * The listed project that `folder` belongs to, or `undefined`: the project itself, a folder inside it (the nearest project, when one lies in
+   * another), or a git worktree of it wherever that lies, such as Orca's worktree folder. Compared as the system names each folder, so `/tmp/x`
+   * and `/private/tmp/x` are one folder on macOS.
+   */
   private listed(folder: string): string | undefined {
     const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
     const started = real(folder)
-    return this.projects.find(project => real(project) === started)
+    const projects = this.projects.map(project => ({ project, at: real(project) }))
+    const holding = projects.filter(each => each.at === started || started.startsWith(`${each.at}/`)).sort((one, other) => other.at.length - one.at.length)[0]
+    if (holding !== undefined) return holding.project
+    const owner = JobRecorder.worktreeOwner(started)
+    return owner === undefined ? undefined : projects.find(each => each.at === owner)?.project
+  }
+  /**
+   * The main checkout of the git worktree that `folder` is, or lies in: read from git's own files, without running git. The nearest `.git` above
+   * `folder` is a file that says `gitdir: <main checkout>/.git/worktrees/<name>`; the folder two levels above that is the worktree's git common
+   * folder, and the main checkout holds it. `undefined` for a folder that is in no worktree. Only the records' place is chosen by this.
+   */
+  private static worktreeOwner(folder: string): string | undefined {
+    for (let at = folder; ; at = dirname(at)) {
+      try {
+        const git = join(at, '.git')
+        const kind = lstatSync(git)
+        // A `.git` folder is a main checkout: it is its own project, listed or not.
+        if (kind.isDirectory()) return undefined
+        if (kind.isFile()) {
+          const named = /^gitdir: (.+)$/m.exec(readFileSync(git, 'utf8'))?.[1]?.trim()
+          if (named === undefined || named === '') return undefined
+          const gitDir = realpathSync(resolve(at, named))
+          const common = dirname(dirname(gitDir))
+          return basename(dirname(gitDir)) === 'worktrees' && basename(common) === '.git' ? dirname(common) : undefined
+        }
+      } catch { /* no `.git` here, or one that cannot be read: look one folder up */ }
+      if (dirname(at) === at) return undefined
+    }
   }
 }
 

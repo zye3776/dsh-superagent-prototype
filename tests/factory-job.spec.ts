@@ -2,7 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -103,13 +103,13 @@ it('writes no line of its own while nothing names a listed project, says so once
   expect(warnings[0]).toContain('not a listed project')
 })
 
-it('writes no line of its own when the start folder is unknown, and says nothing more', async () => {
+it('writes no line of its own when the start folder is unknown and nothing names a project, and says nothing more', async () => {
   const warnings: string[] = []
   const running = job({ folder: undefined, warnings })
   await running.noteMainSession('session-1')
-  await running.answered(answer())
+  await running.messageIn('owner', 'Hello.')
   await running.stop()
-  expect(read()).toEqual([expect.objectContaining({ kind: 'permission_answer' })])
+  expect(read()).toEqual([])
   expect(warnings).toEqual([])
 })
 
@@ -219,6 +219,54 @@ it('keeps the project DSH was started in, whatever a session or a request names 
   expect(await running.homeProject()).toBe(project)
   expect(read().map(line => line.kind)).toEqual(['job_start'])
   expect(read(other).map(line => line.kind)).toEqual(['permission_answer'])
+})
+
+it('groups a session in a git worktree or a subfolder of a listed project under that project, and runs its commands in the session\'s own folder', async () => {
+  // A real worktree of `other`, outside every listed project, as Orca keeps them.
+  const git = (...args: string[]) => execFileSync('git', ['-C', other, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { stdio: 'pipe' })
+  git('init', '-q', '-b', 'main')
+  git('commit', '-q', '--allow-empty', '-m', 'first')
+  const worktree = join(root, 'workspaces', 'feature')
+  git('worktree', 'add', '-q', '-b', 'feature', worktree)
+  mkdirSync(join(worktree, 'src'))
+  const inWorktree = job({ folder: root })
+  await inWorktree.noteMainSession('session-1', join(worktree, 'src'))
+  expect(await inWorktree.homeProject()).toBe(other)
+  expect(read(other).map(line => line.kind)).toEqual(['job_start'])
+  // The door is told the session's own folder; a command for another project runs in that project.
+  expect(inWorktree.sourceRoot(other)).toBe(join(worktree, 'src'))
+  expect(inWorktree.sourceRoot(project)).toBe(project)
+
+  mkdirSync(join(project, 'packages', 'app'), { recursive: true })
+  const inSubfolder = job({ folder: root })
+  await inSubfolder.noteMainSession('session-2', join(project, 'packages', 'app'))
+  expect(await inSubfolder.homeProject()).toBe(project)
+  expect(inSubfolder.sourceRoot(project)).toBe(join(project, 'packages', 'app'))
+  expect(read().map(line => line.kind)).toEqual(['job_start'])
+
+  // A worktree of a repository that is not listed, and a plain folder elsewhere, name no project.
+  const stray = join(root, 'stray')
+  mkdirSync(stray)
+  execFileSync('git', ['-C', stray, 'init', '-q', '-b', 'main'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', stray, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'first'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', stray, 'worktree', 'add', '-q', '-b', 'side', join(root, 'workspaces', 'side')], { stdio: 'pipe' })
+  const elsewhere = job({ folder: root })
+  await elsewhere.noteMainSession('session-3', join(root, 'workspaces', 'side'))
+  expect(await elsewhere.homeProject()).toBeUndefined()
+  expect(elsewhere.sourceRoot(project)).toBe(project)
+})
+
+it('still gets its project from the session or a request when the folder DSH was started in is gone', async () => {
+  const bySession = job({ folder: undefined })
+  await bySession.noteMainSession('session-1', other)
+  expect(await bySession.homeProject()).toBe(other)
+  expect(read(other).map(line => line.kind)).toEqual(['job_start'])
+  const byRequest = job({ folder: undefined })
+  await byRequest.messageIn('owner', 'Hello.')
+  expect(await byRequest.homeProject()).toBeUndefined()
+  await byRequest.answered(answer())
+  expect(await byRequest.homeProject()).toBe(project)
+  expect(read().map(line => line.kind)).toEqual(['job_start', 'permission_answer'])
 })
 
 it('leaves no job_stop when the process is killed, and the reader still returns the job, ending at its last line', async () => {

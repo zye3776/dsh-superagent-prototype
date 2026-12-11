@@ -61,6 +61,15 @@ it('tells the job the folder the main session works in, once, and tells an adopt
   expect(job.calls).toEqual(['main main-2', 'main main-2 in /projects/one', 'in owner: Go on.', 'in owner: And on.'])
 })
 
+it('asks again for the folder of a main session whose first event carried none', () => {
+  const { job, emit } = watched()
+  emit(session('main-1'), user('First.'))
+  emit(session('main-1'), user('Second.'))
+  emit(session('main-1', { cwd: '/projects/one' }), user('Third.'))
+  emit(session('main-1', { cwd: '/projects/one' }), user('Fourth.'))
+  expect(job.calls).toEqual(['main main-1', 'in owner: First.', 'in owner: Second.', 'main main-1 in /projects/one', 'in owner: Third.', 'in owner: Fourth.'])
+})
+
 it('notes the main session once and keeps it: another top-level session the owner writes in later is not recorded', () => {
   const { job, emit } = watched()
   emit(session('main-1'), user('First.'))

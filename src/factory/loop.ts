@@ -153,6 +153,8 @@ export class LoopTable {
 /** What the runner tells the job log (`FactoryJob` in `job.ts`). */
 export interface LoopJob {
   homeProject(): Promise<string | undefined>
+  /** The source code folder a command for `project` runs in, told to the door: the session's own folder (a worktree) when it has one. */
+  sourceRoot?(project: string): string
   batchAgreed(project: string, epics: readonly string[], sessionId?: string): Promise<void>
   batchStopped(project: string, summary: string): Promise<void>
   loopCommand(project: string, command: string, ms?: number): Promise<void>
@@ -1824,7 +1826,7 @@ export class LoopRunner {
     const orca = this.door === undefined ? this.program() : undefined
     const started = this.now()
     const result = orca === undefined
-      ? await this.door!.call(command.name, command.values, LoopRunner.ORCA_MS, project)
+      ? await this.door!.call(command.name, command.values, LoopRunner.ORCA_MS, this.sourceRoot(project))
       : await this.runner.run(orca, argv.slice(1), LoopRunner.ORCA_MS)
     const handle = result.ok ? LoopRunner.handleOf(result.stdout) : undefined
     const failure = !result.ok ? LoopRunner.firstLine(result.error) : handle === undefined ? 'Orca gave no terminal handle' : undefined
@@ -1849,7 +1851,7 @@ export class LoopRunner {
     const orca = this.door === undefined ? this.program() : undefined
     const started = this.now()
     const result = orca === undefined
-      ? await this.door!.call(close.name, close.values, LoopRunner.ORCA_MS, project)
+      ? await this.door!.call(close.name, close.values, LoopRunner.ORCA_MS, this.sourceRoot(project))
       : await this.runner.run(orca, close.argv.slice(1), LoopRunner.ORCA_MS)
     const command = LoopCommands.shellText(close.argv)
     // A tab the owner closed by hand is gone already: Orca answers `terminal_handle_stale`, and the tab counts as closed.
@@ -1867,7 +1869,7 @@ export class LoopRunner {
     const text = LoopCommands.shellText(command.argv)
     const started = this.now()
     const result = this.door !== undefined
-      ? await this.door.call(command.name, command.values, LoopRunner.COMMAND_MS, project)
+      ? await this.door.call(command.name, command.values, LoopRunner.COMMAND_MS, this.sourceRoot(project))
       : await this.localRun(project, command)
     if (record) await this.job.loopCommand(project, result.ok ? text : `${text} (failed: ${LoopRunner.firstLine(result.error)})`, this.now() - started)
     return result
@@ -1880,6 +1882,10 @@ export class LoopRunner {
     return this.runner.run(program, args, LoopRunner.COMMAND_MS, { cwd: project })
   }
 
+  /** Where the door runs a row of `project`: the session's own folder when the job names one (a worktree of the project), else the project. */
+  private sourceRoot(project: string): string {
+    return this.job.sourceRoot?.(project) ?? project
+  }
   private async project(): Promise<string> {
     const project = await this.job.homeProject()
     if (project === undefined) throw new LoopRefusal('This job has no project: neither the folder DSH was started in, its main session, nor the request that started the job names a listed project, so no loop command runs')

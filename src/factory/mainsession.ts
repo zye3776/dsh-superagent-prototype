@@ -84,8 +84,9 @@ export class MainSessionWatch implements OwnerMessages {
     const fresh = this.main === undefined && kind === 'user' && MainSessionWatch.candidate(session)
     if (fresh) this.main = session.id
     if (session.id === this.main && !this.folderTold) {
-      this.folderTold = true
       const folder = MainSessionWatch.folderOf(session)
+      // Told once a folder was sent: a session whose first event carries none is asked again at its next message.
+      this.folderTold = folder !== undefined
       // An adopted session was already noted by its id: it is noted again only to add its folder.
       if (fresh || folder !== undefined) void this.job.noteMainSession(session.id, folder)
     }

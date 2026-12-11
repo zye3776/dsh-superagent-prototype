@@ -24,7 +24,8 @@ export interface JobLoopDecisions { write(line: LoopDecision): Promise<string> }
  * Represents one job and writes its lines to the job log, in the order they are asked for, each through one promise chain.
  * - `job_start` is written once, at the first call of any method (`stop` too), so it is always the job's first line. It goes to the folder DSH was
  *   started in when that is a listed project. When it is not (a DSH that serves many projects starts in their parent folder), it goes to the first
- *   listed project that is named to the job: the folder of the main session, else the project of the request or step that is being written. Until
+ *   listed project that is named to the job: the one the main session's folder belongs to (the project, a folder in it or a git worktree of it),
+ *   else the project of the request or step that is being written. The same holds when the start folder is gone. Until
  *   one is named the job has no home, and each later call looks again. `job_start` carries the main session's id when `noteMainSession` came first. DSH opens its sessions only after
  *   it starts, so the id cannot be known when the plugin starts. With a `guideline`, it also carries the decision guideline version that session
  *   runs under, or, when no main session was noted, the version that was current when the job was made (DSH's start), not the one at its first line.
@@ -119,6 +120,14 @@ export class FactoryJob {
     return this.homeOf(this.sessionFolder) ?? this.home
   }
   /**
+   * The source code folder a loop command for `project` runs in, which the door is told (`source_root`): the main session's own folder when it
+   * belongs to `project`, so a session in a git worktree of the project runs its commands in that worktree; else `project` itself.
+   */
+  sourceRoot(project: string): string {
+    const folder = this.sessionFolder
+    return folder !== undefined && this.homeOf(folder) === project ? folder : project
+  }
+  /**
    * The project the job's own lines go to, without starting the job: the one `job_start` went to once it is written, else the one it would go to.
    * The loop watcher reads the job log there when DSH starts, before the main session is known, so `job_start` can still carry that session.
    */
@@ -197,12 +206,14 @@ export class FactoryJob {
   }
   /** Writes `job_start` once. A job that found no home at its first call looks again at each later one, with what was named since. */
   private async begin(named?: string): Promise<void> {
-    if (this.home !== undefined || this.folder === undefined) { this.started = true; return }
+    if (this.home !== undefined) return
     const found = this.homeFolder(named)
     // Nothing new names a listed project: the first call has already said why no line was written.
     if (this.started && found === undefined) return
     this.started = true
+    // With the start folder gone, a session or a request can still name the job's project; the plugin has said the folder is gone.
     const folder = found ?? this.folder
+    if (folder === undefined) return
     this.tried.add(folder)
     const session = this.mainSession
     const guidelineVersion = session === undefined ? await this.startVersion : await FactoryJob.read(() => this.guideline?.versionOf(session))

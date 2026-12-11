@@ -95,8 +95,11 @@ class FakeJob implements LoopJob {
   readonly decisions: unknown[] = []
   refuseDecisions: string | undefined
   home: string | undefined
+  /** The session's own folder, when it is not the project itself: a worktree of it. */
+  root: string | undefined
   constructor(home: string) { this.home = home }
   async homeProject() { return this.home }
+  sourceRoot(project: string) { return this.root ?? project }
   async batchAgreed(project: string, epics: readonly string[]) { this.lines.push({ kind: 'batch_agreed', project, summary: epics.join(', ') }) }
   async batchStopped(project: string, summary: string) { this.lines.push({ kind: 'batch_stopped', project, summary }) }
   async loopCommand(project: string, command: string, ms?: number) { this.lines.push({ kind: 'loop_command', project, summary: command, ms }) }
@@ -672,6 +675,15 @@ describe.each(TABLES)('the loop runner with %s', (_name, jobLogFile) => {
       expect(door.projects).toEqual(door.calls.map(() => project))
       expect(run).toMatchObject({ epic: 'epic-one', handle: 'term_tab-1', attach: 'term_tab-2', run: runId })
       expect(job.commands.slice(-3)).toEqual(['bmad-loop run --epic epic-one', 'bmad-loop list --json', `bmad-loop attach ${runId}`])
+    })
+
+    it('tells the door the session\'s own folder, a worktree of the project, while the job log stays with the project', async () => {
+      job.root = '/Users/pat/orca/workspaces/app/feature'
+      await through.agree(['epic-one'])
+      await through.start('epic-one')
+      expect(door.calls.length).toBeGreaterThan(0)
+      expect(door.projects.every(named => named === '/Users/pat/orca/workspaces/app/feature')).toBe(true)
+      expect(job.lines.every(line => line.project === project)).toBe(true)
     })
 
     it('records a failed row with the door\'s error text, and a tab the owner closed already counts as closed', async () => {

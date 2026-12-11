@@ -1882,7 +1882,7 @@ export class LoopRunner {
 
   private async project(): Promise<string> {
     const project = await this.job.homeProject()
-    if (project === undefined) throw new LoopRefusal('This job has no project: DSH was not started in a listed project, so no loop command runs')
+    if (project === undefined) throw new LoopRefusal('This job has no project: neither the folder DSH was started in, its main session, nor the request that started the job names a listed project, so no loop command runs')
     return project
   }
   private program(): string {

@@ -2,11 +2,12 @@
  * The door to the Mac (the factory's architecture AD-22): how the loop runner runs its table's rows when DSH runs in a container copy.
  * A copy has no `bmad-loop`, no `orca` and no Mac shell. The factory's app-containers server mounts the door's socket and a token of this copy's
  * own into a copy whose definition asks for the door, and the copy's start script forwards a local port to that socket, since an MCP client
- * cannot name a socket. The door is an MCP server with a tool `loop_command(name, values, project)`: it fills the row with the same table and
- * runs it on the Mac in the project's folder (a tab row through the Mac's own `orca`), then answers `{ exit_code, stdout, stderr }` as text.
- * So in door mode the runner sends only the row's name, its values and the project it works in, never a command line, and the door's table
- * check stays the only one that counts. Every call names its project: the live copy serves every project under the owner's ~/projects, each at
- * its own Mac path, and the door runs a row only in a served project the call names. A copy with one project still runs in that project's
+ * cannot name a socket. The door is an MCP server with a tool `loop_command(name, values, source_root)`: it fills the row with the same table and
+ * runs it on the Mac in that source code folder (a tab row through the Mac's own `orca`), then answers `{ exit_code, stdout, stderr }` as text.
+ * So in door mode the runner sends only the row's name, its values and the source code folder it works in, never a command line, and the door's table
+ * check stays the only one that counts. Every call names that folder (`source_root`: a project, or a git worktree of one, by its path on the
+ * Mac): the live copy serves every project under the owner's ~/projects, and the door runs a row only in a folder that belongs to a served
+ * project. A copy with one project still runs in that project's
  * folder on the Mac, which the door knows by itself. The answer becomes the runner's usual `OrcaRun`, with Orca's error text unchanged, so the runner reads it as it reads a local run.
  *
  *   const door = new DoorClient({ url: 'http://127.0.0.1:7777/mcp', tokenFile: '/run/factory/door-token/value' })
@@ -22,9 +23,9 @@ import type { OrcaRun } from './talk.ts'
 /** Where the door is reached from inside the copy: its MCP address and the file holding this copy's token. */
 export interface DoorSettings { url: string; tokenFile: string }
 
-/** Runs one row of the factory's table on the Mac, for the project `project` (its path as this copy sees it); tests give a fake. */
+/** Runs one row of the factory's table on the Mac, in the source code folder `sourceRoot` (a project or a worktree of one, by its path on the Mac); tests give a fake. */
 export interface DoorCaller {
-  call(name: string, values: Readonly<Record<string, string>>, timeoutMs: number, project: string): Promise<OrcaRun>
+  call(name: string, values: Readonly<Record<string, string>>, timeoutMs: number, sourceRoot: string): Promise<OrcaRun>
 }
 
 /** What a `tools/call` answers, as far as the door's answer is read. */
@@ -40,7 +41,7 @@ export class DoorClient implements DoorCaller {
     private readonly readToken: (file: string) => string = file => readFileSync(file, 'utf8').trim(),
   ) {}
 
-  async call(name: string, values: Readonly<Record<string, string>>, timeoutMs: number, project: string): Promise<OrcaRun> {
+  async call(name: string, values: Readonly<Record<string, string>>, timeoutMs: number, sourceRoot: string): Promise<OrcaRun> {
     let token: string
     try {
       token = this.readToken(this.settings.tokenFile)
@@ -52,7 +53,7 @@ export class DoorClient implements DoorCaller {
     const transport = new StreamableHTTPClientTransport(new URL(this.settings.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } })
     try {
       await client.connect(transport)
-      const answer = await client.callTool({ name: DoorClient.TOOL, arguments: { name, values: { ...values }, project } }, { timeout: timeoutMs })
+      const answer = await client.callTool({ name: DoorClient.TOOL, arguments: { name, values: { ...values }, source_root: sourceRoot } }, { timeout: timeoutMs })
       return DoorClient.answer(answer as ToolAnswer)
     } catch (error) {
       const said = error instanceof Error ? error.message : String(error)

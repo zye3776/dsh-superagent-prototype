@@ -9,11 +9,11 @@ import { MainSessionWatch, type MainSessionJob } from '../src/factory/mainsessio
 /** A job that only notes what it is told, in order. */
 class NotedJob implements MainSessionJob {
   readonly calls: string[] = []
-  async noteMainSession(id: string): Promise<void> { this.calls.push(`main ${id}`) }
+  async noteMainSession(id: string, folder?: string): Promise<void> { this.calls.push(folder === undefined ? `main ${id}` : `main ${id} in ${folder}`) }
   async messageIn(from: string, text: string): Promise<void> { this.calls.push(`in ${from}: ${text}`) }
   async messageOut(to: string, text: string): Promise<void> { this.calls.push(`out ${to}: ${text}`) }
 }
-type Header = { origin?: string; delegationDepth?: number }
+type Header = { origin?: string; delegationDepth?: number; cwd?: string }
 const session = (id: string, header: Header = {}) => ({ id, header })
 const text = (words: string) => ({ type: 'text', text: words })
 const user = (words: string, kind = 'user') =>
@@ -40,6 +40,25 @@ it('takes the first session the owner writes in as the main one, and records its
   emit(main, assistant(1, [{ type: 'reasoning', text: 'thinking' }, text('Story 3 is built.')]))
   emit(main, turnEnd(1))
   expect(job.calls).toEqual(['main main-1', 'in owner: Build story 3.', 'out owner: Story 3 is built.'])
+})
+
+it('tells the job the folder the main session works in, once, and tells an adopted session\'s folder at its first message', () => {
+  const first = watched()
+  const main = session('main-1', { cwd: '/projects/one' })
+  first.emit(main, user('First.'))
+  first.emit(main, user('Again.'))
+  expect(first.job.calls).toEqual(['main main-1 in /projects/one', 'in owner: First.', 'in owner: Again.'])
+
+  // After a restart the session is adopted by its id alone; its folder is known only when an event of it comes.
+  const ctx = new Context()
+  const job = new NotedJob()
+  const watch = new MainSessionWatch(job)
+  watch.install(ctx)
+  watch.adopt('main-2')
+  ctx.emit('session/event', session('other', { cwd: '/projects/two' }) as unknown as Session, user('Elsewhere.'))
+  ctx.emit('session/event', session('main-2', { cwd: '/projects/one' }) as unknown as Session, user('Go on.'))
+  ctx.emit('session/event', session('main-2', { cwd: '/projects/one' }) as unknown as Session, user('And on.'))
+  expect(job.calls).toEqual(['main main-2', 'main main-2 in /projects/one', 'in owner: Go on.', 'in owner: And on.'])
 })
 
 it('notes the main session once and keeps it: another top-level session the owner writes in later is not recorded', () => {

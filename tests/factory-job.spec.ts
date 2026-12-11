@@ -88,14 +88,16 @@ it('writes a permission answer to its own project and the job\'s own lines to th
   expect(read(other)).toEqual([expect.objectContaining({ kind: 'permission_answer', project: other, job_id: 'job-1', ref: 'decision-1' })])
 })
 
-it('writes no line of its own when DSH was started outside the listed projects, says so once, and still records answers', async () => {
+it('writes no line of its own while nothing names a listed project, says so once, and starts in the project of the first request', async () => {
   const warnings: string[] = []
   const running = job({ folder: root, warnings })
   await running.messageIn('owner', 'Hello.')
   await running.answered(answer())
   await running.messageOut('owner', 'Hi.')
   await running.stop()
-  expect(read()).toEqual([expect.objectContaining({ kind: 'permission_answer', job_id: 'job-1' })])
+  // The message before the request had no project to go to; the request's project is the job's from then on.
+  expect(read().map(line => line.kind)).toEqual(['job_start', 'permission_answer', 'message_out', 'job_stop'])
+  expect(read().every(line => line.job_id === 'job-1')).toBe(true)
   expect(read(root)).toEqual([])
   expect(warnings).toHaveLength(1)
   expect(warnings[0]).toContain('not a listed project')
@@ -163,6 +165,60 @@ it('tells its home project once job_start is written, and none without one', asy
   const running = job()
   expect(await running.homeProject()).toBe(project)
   expect(read().map(line => line.kind)).toEqual(['job_start'])
+})
+
+it('takes the main session\'s project as its own when DSH was started in the parent folder of its projects', async () => {
+  const warnings: string[] = []
+  const running = job({ folder: root, warnings })
+  expect(running.plannedHome()).toBeUndefined()
+  await running.noteMainSession('session-1', other)
+  expect(await running.homeProject()).toBe(other)
+  expect(running.plannedHome()).toBe(other)
+  await running.messageIn('owner', 'Build story 3.')
+  expect(read(other).map(line => line.kind)).toEqual(['job_start', 'message_in'])
+  expect(read(other)[0]).toMatchObject({ job_id: 'job-1', dsh_session_id: 'session-1' })
+  expect(read()).toEqual([])
+  expect(warnings).toEqual([])
+})
+
+it('takes the project of the request that started it when no session names one, and the session\'s project once one does', async () => {
+  const warnings: string[] = []
+  const running = job({ folder: root, warnings })
+  // Nothing names a project yet: no line, one warning, and no project for the loop runner.
+  await running.messageIn('owner', 'Hello.')
+  expect(await running.homeProject()).toBeUndefined()
+  expect(warnings).toEqual([`No job_start line was written: the folder DSH was started in (${root}) is not a listed project`])
+  // A permission request from a listed project starts the job there.
+  await running.answered(answer())
+  expect(read().map(line => line.kind)).toEqual(['job_start', 'permission_answer'])
+  expect(await running.homeProject()).toBe(project)
+  // The owner then writes in a session of another project: the loop runner works there, and the job's own lines stay where job_start is.
+  await running.noteMainSession('session-1', other)
+  expect(await running.homeProject()).toBe(other)
+  await running.messageIn('owner', 'Run the batch.')
+  expect(read().map(line => line.kind)).toEqual(['job_start', 'permission_answer', 'message_in'])
+  expect(read(other)).toEqual([])
+  expect(warnings).toHaveLength(1)
+})
+
+it('has no project when neither the start folder, the session nor a request names a listed project', async () => {
+  const warnings: string[] = []
+  const running = job({ folder: root, warnings })
+  await running.noteMainSession('session-1', join(root, 'not-listed'))
+  await running.answered(answer({ project: join(root, 'elsewhere') }))
+  expect(await running.homeProject()).toBeUndefined()
+  expect(running.plannedHome()).toBeUndefined()
+  expect(read()).toEqual([])
+  expect(warnings.filter(message => message.startsWith('No job_start'))).toHaveLength(1)
+})
+
+it('keeps the project DSH was started in, whatever a session or a request names later', async () => {
+  const running = job()
+  await running.noteMainSession('session-1', other)
+  await running.answered(answer({ project: other }))
+  expect(await running.homeProject()).toBe(project)
+  expect(read().map(line => line.kind)).toEqual(['job_start'])
+  expect(read(other).map(line => line.kind)).toEqual(['permission_answer'])
 })
 
 it('leaves no job_stop when the process is killed, and the reader still returns the job, ending at its last line', async () => {

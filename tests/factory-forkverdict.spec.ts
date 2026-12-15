@@ -183,18 +183,19 @@ describe('ModelForkJudge', () => {
     expect(await refusalOf(judge.decide(forkOf()))).toEqual({ status: 503, message: ModelJudge.NOT_OPENED })
   })
 
-  it('asks the judge thread of the asking session: two forks of one session share it, another session gets its own', async () => {
+  it('asks each fork in a fresh judge thread of its own, even two forks of one session, and keeps none of them', async () => {
     const { judge, judges, dsh } = forkJudge(judgeThat(answer()))
     await judge.decide(forkOf())
     await judge.decide(forkOf({ request_id: 'fork-2' }))
-    expect(judges.count).toBe(1)
-    const thread = JudgeSessions.idOf(project, 's1')
-    expect(dsh.agents.get(thread)!.asked).toHaveLength(2)
-    // Only the first question carries the first-contact brief; the second one is asked in the same, already briefed thread.
-    expect(dsh.agents.get(thread)!.asked[1]).toContain('No file you read with the read tool has changed since')
     await judge.decide(forkOf({ request_id: 'fork-3', session_id: 's2' }))
-    expect(judges.count).toBe(2)
-    expect(dsh.agents.get(JudgeSessions.idOf(project, 's2'))!.asked).toHaveLength(1)
+    const threads = [JudgeSessions.idOf(project, 's1', 'fork-1'), JudgeSessions.idOf(project, 's1', 'fork-2'), JudgeSessions.idOf(project, 's2', 'fork-3')]
+    expect([...dsh.agents.keys()]).toEqual(threads)
+    // Each thread holds one question, and each starts with the first-contact brief: no earlier request is sent again.
+    for (const thread of threads) {
+      expect(dsh.agents.get(thread)!.asked).toHaveLength(1)
+      expect(dsh.agents.get(thread)!.asked[0]).not.toContain('No file you read with the read tool has changed since')
+    }
+    expect(judges.count).toBe(0)
   })
 
   it('names the fork in the judge thread\'s title while it answers', async () => {
@@ -223,7 +224,7 @@ const inSteps = (text: string, steps: number, turn = 1) => ({
 })
 
 describe('ModelForkJudge and the token budget (story 13.3)', () => {
-  const threadOf = (dsh: ReturnType<typeof fakeDsh>) => dsh.agents.get(JudgeSessions.idOf(project, 's1'))!
+  const threadOf = (dsh: ReturnType<typeof fakeDsh>) => dsh.agents.get(JudgeSessions.idOf(project, 's1', 'fork-1'))!
 
   it('decides as usual when the judge answers within the budget, and cancels nothing', async () => {
     const { judge, dsh } = forkJudge(() => inSteps(JSON.stringify(answer()), 2), undefined, 2500)
@@ -299,7 +300,7 @@ describe('ModelForkJudge and the token budget (story 13.3)', () => {
 })
 
 describe('a fork answer authorises nothing (story 13.3)', () => {
-  it('a permission request after a fork that chose b is judged on its own: same thread, a question with no fork data, and the judge\'s own deny', async () => {
+  it('a permission request after a fork that chose b is judged on its own: its own thread, a question with no fork data, and the judge\'s own deny', async () => {
     const deny = { decision: 'deny', risk: 'medium', undo: 'easy', reason: 'The script was not checked.', alternative: 'Ask with a command that is easy to check.',
       cites: 'No plan or ticket line applied.', reads: [] }
     const reply: FakeReply = text => JSON.stringify(text.includes('A worker session is at a technical fork') ? answer() : deny)
@@ -312,9 +313,11 @@ describe('a fork answer authorises nothing (story 13.3)', () => {
       tool_input: { command: 'node scripts/dates.js', description: 'Run the date helper' }, reason: 'Run the date helper.' }
     const verdict = await new ModelJudge(judges).decide(request)
     expect(verdict.decision).toBe('deny')
-    const thread = dsh.agents.get(JudgeSessions.idOf(project, 's1'))!
-    expect(thread.asked).toHaveLength(2)
-    const last = thread.asked[1]!
+    // The request gets a fresh thread of its own: the fork's thread is not asked again.
+    expect(dsh.agents.get(JudgeSessions.idOf(project, 's1', fork.request_id))!.asked).toHaveLength(1)
+    const thread = dsh.agents.get(JudgeSessions.idOf(project, 's1', 'req-b'))!
+    expect(thread.asked).toHaveLength(1)
+    const last = thread.asked[0]!
     // The permission question is built from the request and the brief alone.
     const rest = new JudgeQuestion(request).text('')
     expect(last.endsWith(rest)).toBe(true)

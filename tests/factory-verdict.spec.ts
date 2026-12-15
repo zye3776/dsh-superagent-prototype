@@ -326,7 +326,7 @@ describe('ModelJudge', () => {
     expect([approved.decision, approved.alternative, approved.cites]).toEqual(['approve', '', JudgeAnswer.CITES])
   })
 
-  it('lists only files the judge really read: a claimed read is dropped, an unlisted read is not used, and a file read for an earlier request counts', async () => {
+  it('lists only files the judge really read: a claimed read is dropped, an unlisted read is not used, and a file read for an earlier request does not count', async () => {
     let turn = 0
     const { judge } = modelJudge((_question, run) => {
       turn++
@@ -335,11 +335,11 @@ describe('ModelJudge', () => {
         run(readOf(RecordedRequests.SOURCE))
         return JSON.stringify(answer({ reads: [{ path: RecordedRequests.SCRIPT, used: true }, { path: 'docs/never-read.md', used: true }, { path: RecordedRequests.SCRIPT }] }))
       }
-      // The second request reads nothing new and rests on a file read for the first.
+      // The second request reads nothing and rests on a file read for the first, in another thread: its judge never read it.
       return JSON.stringify(answer({ reads: [{ path: inProject(RecordedRequests.SOURCE), used: true }, { path: 'docs/never-read.md', used: false }, 'README.md', 7, { used: true }] }))
     })
     expect((await judge.decide(requests.plain('req-1'))).reads).toEqual([{ path: inProject(RecordedRequests.SCRIPT), used: true }, { path: inProject(RecordedRequests.SOURCE), used: false }])
-    expect((await judge.decide(requests.plain('req-2'))).reads).toEqual([{ path: inProject(RecordedRequests.SOURCE), used: true }])
+    expect((await judge.decide(requests.plain('req-2'))).reads).toEqual([])
     // Anything but a list of reads counts as none listed.
     const loose = await modelJudge(judgeThat(answer({ reads: 'scripts/build.sh' }), [readOf(RecordedRequests.SCRIPT)]).reply).judge.decide(requests.plain())
     expect(loose.reads).toEqual([{ path: inProject(RecordedRequests.SCRIPT), used: false }])
@@ -398,12 +398,11 @@ describe('ModelJudge', () => {
       return JSON.stringify(answer({ reason: `turn ${turn}` }))
     }, fakeGuard(), 40)
     expect(await refusalOf(judge.decide(requests.plain('req-slow')))).toEqual({ status: 503, message: ModelJudge.TOO_SLOW })
-    // A new judge for the same sessions, with time enough: its question waits for the slow turn to end and gets its own answer.
-    expect(turn).toBe(1)
+    // A new judge for the same sessions, with time enough: the next request has a thread of its own, so it gets its own answer.
     const patient = new ModelJudge(judges)
     expect((await patient.decide(requests.plain('req-next'))).reason).toBe('turn 2')
-    // The second question carries the later brief, not the orientation again.
-    expect(asked()[1]).toMatch(/^No file you read with the read tool has changed since\./)
+    // A fresh thread gets the first-contact brief again.
+    expect(asked()[1]).not.toMatch(/^No file you read with the read tool has changed since\./)
   })
 
   it('refuses with 503 when the open and each question are in time but all of them together are not', async () => {

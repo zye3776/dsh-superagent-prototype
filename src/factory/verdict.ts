@@ -363,7 +363,7 @@ export class ModelJudge implements Judge {
     // The helper windows count from here: a question that waits behind another one, or a repair question, gets no fresh 30-second budget.
     const arrived = this.now()
     const signal = AbortSignal.timeout(this.timeoutMs)
-    const judge = await ModelJudge.opened(this.judges.open(request.project, request.session_id), signal)
+    const judge = await ModelJudge.opened(this.judges.open(request.project, request.session_id, request.request_id), signal)
     const question = new JudgeQuestion(request)
     const tier = TierChoice.gateTierOf(request)
     // What the judge's thread is called in DSH's sidebar while it decides this request; the request is already masked.

@@ -325,8 +325,8 @@ it('is a plugin that reads the shared token from the configured token file, mask
   const accepted = direct('127.0.0.1', { [SharedTokenFile.HEADER]: OTHER_TOKEN })
   await registered[0]!.handler(accepted.req, accepted.res)
   expect([accepted.answer.status, accepted.answer.headers[SharedTokenFile.HEADER]]).toEqual([200, OTHER_TOKEN])
-  // The request opened the judge Session of its worker session, guarded by the configured module.
-  const judgeId = JudgeSessions.idOf(project, 's1')
+  // The request opened a judge Session of its own, guarded by the configured module.
+  const judgeId = JudgeSessions.idOf(project, 's1', 'req-1')
   expect([...dsh.agents.keys()]).toEqual([judgeId])
   expect(dsh.run(judgeId, { name: 'write', arguments: {} })).toBe('Refused: write')
   // The decision is the judge's own, not the stub's: the plugin asked the judge one question.
@@ -456,21 +456,21 @@ it('throws away the upload of a caller it refuses before the body, so the caller
   expect(existsSync(file())).toBe(false)
 })
 
-it('sends two requests of one session_id to one judge Session and gives another session_id its own, and asks the judge one question for each request', async () => {
+it('gives every request a fresh judge Session of its own, also two requests of one session_id that arrive together, and asks each one question', async () => {
   const dsh = fakeDsh(judgeReply), judges = new JudgeSessions(dsh.ctx, fakeGuard().source)
   await serve([project], writer(), new ModelJudge(judges))
   const [first, together] = await Promise.all([call('POST', sample()), call('POST', sample({ request_id: 'req-2' }))])
   expect([first.status, together.status]).toEqual([200, 200])
   expect((await call('POST', sample({ request_id: 'req-3' }))).status).toBe(200)
-  const own = JudgeSessions.idOf(project, 's1')
-  expect([...dsh.agents.keys()]).toEqual([own])
-  expect(dsh.controller.create).toHaveBeenCalledTimes(1)
   expect((await call('POST', sample({ request_id: 'req-4', session_id: 's2' }))).status).toBe(200)
-  expect([...dsh.agents.keys()]).toEqual([own, JudgeSessions.idOf(project, 's2')])
-  expect(judges.count).toBe(2)
-  // The judge decides, not the stub: every line is its answer, and each request was one question to the judge of its session.
+  expect([...dsh.agents.keys()].sort()).toEqual([JudgeSessions.idOf(project, 's1', 'req-1'), JudgeSessions.idOf(project, 's1', 'req-2'),
+    JudgeSessions.idOf(project, 's1', 'req-3'), JudgeSessions.idOf(project, 's2', 'req-4')].sort())
+  expect(dsh.controller.create).toHaveBeenCalledTimes(4)
+  // No judge of a finished request is kept.
+  expect(judges.count).toBe(0)
+  // The judge decides, not the stub: every line is its answer, and each request was one question to its own judge.
   expect(lines().map(line => (JSON.parse(line) as { decision: string }).decision)).toEqual(['approve', 'approve', 'approve', 'approve'])
-  expect([...dsh.agents.values()].map(agent => agent.asked.length)).toEqual([3, 1])
+  expect([...dsh.agents.values()].map(agent => agent.asked.length)).toEqual([1, 1, 1, 1])
 })
 
 it('opens no judge Session for a project that is not listed, and answers 503 and writes nothing when the Session cannot be opened', async () => {

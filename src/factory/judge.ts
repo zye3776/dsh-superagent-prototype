@@ -1,5 +1,7 @@
 /**
- * The judge sessions of the factory's `/assess` route: one long-lived DSH Session for each worker session of a project, which can read the project and change nothing.
+ * The judge sessions of the factory's `/assess` route: a fresh DSH Session for each request (owner, 2026-12-15), which can read the project and change nothing.
+ * A long-lived Session per worker session re-sent every earlier request on every model step, so a fork in a session with three earlier requests spent its
+ * whole token budget on its first step. `open` with a request id gives a new, short thread; without one it keeps the pair's long-lived Session.
  * A judge Session is created with the bundle's `dsh-superagent-judge` preset, set to DSH's `read-only` permission preset, limited to the tools `read`, `grep`, `glob` and
  * `bash`, and every tool call it makes is checked by the factory's own guard. This package does not copy that guard: it loads the factory's built file
  * `lib/dist/judgeGuard.js` from the absolute path in the plugin's `guardModule` setting. Without a working guard no judge Session is opened: the request is refused with 503.
@@ -65,7 +67,10 @@ export interface JudgeReply {
 /** A judge as the one who asks it sees it: the brief, one question at a time, and whether it ever read a file. */
 export type AskedJudge = Pick<JudgeSession, 'brief' | 'consult' | 'readPath' | 'pathOf'>
 /** Opens the judge Session of one worker session. `ModelJudge` (`verdict.ts`) knows only this much of `JudgeSessions`. */
-export interface JudgeOpener { open(project: string, sessionId: string): Promise<AskedJudge> }
+export interface JudgeOpener {
+  /** The judge of `sessionId` in `project`: a fresh one for `requestId` alone when it is given, else the pair's long-lived one. */
+  open(project: string, sessionId: string, requestId?: string): Promise<AskedJudge>
+}
 /** What the factory's built guard file exports: `JudgeToolGuard.forHome()` gives the guard of this machine's owner. */
 interface GuardModuleExports { JudgeToolGuard?: { forHome?: unknown; forJudge?: unknown }; DocumentationQuery?: Record<string, unknown>; HelperCommand?: { forHome?: unknown } }
 /**
@@ -497,24 +502,29 @@ export class JudgeSessions implements JudgeOpener {
 
   /** How every judge Session's id begins, so other code can tell a judge from the owner's own Sessions. */
   static readonly PREFIX = 'factory-judge-'
-  /** The DSH Session id of one pair: the same on every run, and it says nothing of the project's path. */
-  static idOf(project: string, sessionId: string): string {
-    return `${JudgeSessions.PREFIX}${createHash('sha256').update(`${project}\n${sessionId}`).digest('hex').slice(0, 16)}`
+  /** The DSH Session id of one pair, or of one request of it: the same on every run, and it says nothing of the project's path. */
+  static idOf(project: string, sessionId: string, requestId?: string): string {
+    const named = requestId === undefined ? `${project}\n${sessionId}` : `${project}\n${sessionId}\n${requestId}`
+    return `${JudgeSessions.PREFIX}${createHash('sha256').update(named).digest('hex').slice(0, 16)}`
   }
   /** How many judges were opened so far. */
   get count(): number { return this.judges.size }
 
-  /** The judge of `sessionId` in `project`, made on first use. It rejects with `AssessRefusal(503)` when the guard or the Session cannot be had. */
-  open(project: string, sessionId: string): Promise<JudgeSession> {
-    const key = JudgeSessions.idOf(project, sessionId)
+  /**
+   * The judge of `sessionId` in `project`, made on first use. With `requestId` it is a new judge Session for that one request: it starts with no earlier
+   * request in its thread, and it is not kept here once it is opened, so the judges of finished requests are not held in memory. It rejects with
+   * `AssessRefusal(503)` when the guard or the Session cannot be had.
+   */
+  open(project: string, sessionId: string, requestId?: string): Promise<JudgeSession> {
+    const key = JudgeSessions.idOf(project, sessionId, requestId)
     const underWay = this.opening.get(key)
     if (underWay) return underWay
-    const opened = this.attach(key, project, sessionId).finally(() => { if (this.opening.get(key) === opened) this.opening.delete(key) })
+    const opened = this.attach(key, project, sessionId, requestId !== undefined).finally(() => { if (this.opening.get(key) === opened) this.opening.delete(key) })
     this.opening.set(key, opened)
     return opened
   }
 
-  private async attach(key: string, project: string, sessionId: string): Promise<JudgeSession> {
+  private async attach(key: string, project: string, sessionId: string, oneRequest: boolean): Promise<JudgeSession> {
     // First, so that without a guard no Session is made at all.
     const guard = await this.guards.guard()
     // The judge variant, when the guard file has one; any failure leaves the judge with the four read tools.
@@ -553,7 +563,7 @@ export class JudgeSessions implements JudgeOpener {
       judge.shelf = new DshSessionShelf(ctx, id as SessionId)
       // Only a Session made now is titled here: one that DSH kept has the title of its last question, or the one it got before this change.
       if (createdNow) await judge.shelf.rename(SessionTitle.judge(project)).catch(() => {})
-      this.judges.set(key, judge)
+      if (!oneRequest) this.judges.set(key, judge)
       return judge
     } catch (error) {
       // A judge that was already known stays, with its ledger: the failure may pass.

@@ -1,7 +1,7 @@
 /**
  * How the judge answers a technical fork (factory architecture AD-15, story 13.2).
- * `ModelForkJudge` opens the judge thread of the asking worker session, the same one that decides that session's permission requests (AD-8), so the
- * judge decides with that worker's story and plan in mind. It asks one question and turns the answer into a decision of kind `fork`. `ForkQuestion`
+ * `ModelForkJudge` opens a fresh judge thread for each fork (owner, 2026-12-15; it was the worker session's long-lived thread, AD-8), so no earlier
+ * request is re-sent on its steps; the plan the fork names gives the judge the worker's story. It asks one question and turns the answer into a decision of kind `fork`. `ForkQuestion`
  * writes the question: the brief, the fork as one line of JSON, what always goes to the owner, and the answer's shape. `ForkAnswer` reads the answer,
  * one JSON object, and holds it to rules that plain code checks, so that a model that drifts cannot break them: a `choice` that was not offered becomes
  * `ask_owner`, and so does an offered option the judge says touches one of the owner's kinds (a dependency, a running cost, the user experience, an
@@ -185,7 +185,7 @@ export class ForkBudgetVerdict {
 }
 
 /**
- * Decides each fork by asking the judge thread of the asking worker session (AD-8), as `ModelJudge` decides a permission request: one question, one more
+ * Decides each fork by asking a fresh judge thread of its own, as `ModelJudge` decides a permission request: one question, one more
  * after an answer that cannot be used, and `AssessRefusal(503)` for every failure, so nothing is written: no budget, a judge that cannot be opened or
  * asked, no usable answer, or no answer within the time limit, which covers the opening and both questions together.
  * The answer's tokens are held to `budget.fork_tokens` by plain code (story 13.3): each question may use only what is left of the budget, the judge's turn
@@ -206,7 +206,7 @@ export class ModelForkJudge implements ForkJudge {
     // Without a budget no judge is asked and nothing is written.
     const budget = await this.budget.tokens()
     const signal = AbortSignal.timeout(this.timeoutMs)
-    const judge = await ModelJudge.opened(this.judges.open(request.project, request.session_id), signal)
+    const judge = await ModelJudge.opened(this.judges.open(request.project, request.session_id, request.request_id), signal)
     const question = new ForkQuestion(request)
     // What the judge's thread is called in DSH's sidebar while it answers this fork; the question is already masked by the factory's lib/askFork.
     const title = SessionTitle.fork(request.project, request.question)

@@ -69,3 +69,19 @@ describe('TokenTally', () => {
     expect(TokenTally.of([JudgeEvents.message(1, 1, { message: broken })])).toBe(10)
   })
 })
+
+describe('TokenTally with what the thread carried', () => {
+  it('takes what the thread held before off each step\'s prompt, never below zero, and always counts the output', () => {
+    const steps = [JudgeEvents.message(1, 1, { message: { inputTokens: 300, cacheReadTokens: 1000, outputTokens: 50 } }),
+      JudgeEvents.message(1, 2, { message: { inputTokens: 200, cacheReadTokens: 1200, outputTokens: 30 } })]
+    expect(TokenTally.of(steps)).toBe(2780)
+    expect(TokenTally.of(steps, 1000)).toBe(780)
+    expect(TokenTally.of([JudgeEvents.message(1, 1, { message: { inputTokens: 10, outputTokens: 5 } })], 1000)).toBe(5)
+  })
+
+  it('gives what a thread holds after its events: the last sample\'s prompt and output, or 0 for a new thread', () => {
+    expect(TokenTally.carriedBy([])).toBe(0)
+    expect(TokenTally.carriedBy([JudgeEvents.message(1, 1, { message: { inputTokens: 100, outputTokens: 10 } }),
+      JudgeEvents.message(2, 1, { message: { inputTokens: 40, cacheReadTokens: 600, cacheWriteTokens: 5, outputTokens: 20 } })])).toBe(665)
+  })
+})

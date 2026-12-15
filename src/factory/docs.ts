@@ -34,8 +34,12 @@ export class DocsLookup {
   static readonly TOOL = 'docs_lookup'
   /** The longest answer text the judge is given, in characters. */
   static readonly MAX_TEXT = 6000
-  /** How long one whole lookup may take: it starts within the first 10 seconds of a question, so it ends well inside the factory hook's 30-second wait. */
-  static readonly TIMEOUT_MS = 10_000
+  /**
+   * How long one whole lookup may take. A DeepWiki answer alone took 9 to 13 seconds when measured (2026-12-15), so 10 seconds cut most of them off. A lookup
+   * starts within the first 10 seconds of a question, so it ends within 35 seconds, inside the factory's default waits (`superagent.timeout_seconds` = 90,
+   * `superagent.fork_timeout_seconds` = 120).
+   */
+  static readonly TIMEOUT_MS = 25_000
   static readonly DESCRIPTION = 'Look up the public documentation of a tool or library. Send only its name and one general question (at most 300 characters, one line):'
     + ' no code, path, file name, project name, id or anything from the request. service "deepwiki" takes a GitHub owner/repo such as facebook/react;'
     + ' service "context7" takes a library name such as Next.js or a Context7 id such as /vercel/next.js.'

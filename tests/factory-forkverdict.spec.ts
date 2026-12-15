@@ -282,6 +282,43 @@ describe('ModelForkJudge and the token budget (story 13.3)', () => {
     expect(threadOf(dsh).cancel).not.toHaveBeenCalled()
   })
 
+  /** A budget of `BUDGET` for the first fork, which fills the thread, and of `tokens` for every fork after it. */
+  const firstLarge = (tokens: number): ForkBudgetSource => { let asked = 0; return { tokens: async () => ++asked === 1 ? BUDGET : tokens } }
+
+  it('leaves out of the budget what the judge thread held before the fork, so a fork in an old thread costs no more than in a new one', async () => {
+    // The worker's judge thread already holds 100000 tokens of earlier requests: every step of the fork sends them again, from the cache.
+    const HISTORY = 100_000
+    const resent = { inputTokens: 900, cacheReadTokens: HISTORY, outputTokens: 100 }
+    let turn = 0
+    const { judge, dsh } = forkJudge(() => ++turn === 1
+      ? { text: JSON.stringify(answer()), usage: { inputTokens: HISTORY - 100, outputTokens: 100 } }
+      : { text: JSON.stringify(answer()), step: 2, usage: resent, events: [JudgeEvents.message(2, 1, { message: resent })] }, undefined, firstLarge(2500))
+    await judge.decide(forkOf())
+    const verdict = await judge.decide(forkOf({ request_id: 'fork-2' }))
+    // Two steps of 1000 new tokens each fit the budget of 2500; the decision still records every token spent.
+    expect(verdict).toMatchObject({ decision: 'approve', choice: 'b', tokens: 2 * (HISTORY + STEP_TOKENS) })
+    expect(threadOf(dsh).cancel).not.toHaveBeenCalled()
+  })
+
+  it('still stops a fork in an old thread once what it adds runs past the budget', async () => {
+    const HISTORY = 100_000
+    let turn = 0
+    const { judge, dsh } = forkJudge(async (text, run, call, current) => {
+      if (++turn === 1) return { text: JSON.stringify(answer()), usage: { inputTokens: HISTORY - 100, outputTokens: 100 } }
+      // Each step re-sends the history and adds 1000 tokens of its own.
+      for (let step = 1; !current.cancelled.aborted; step++) {
+        if (step > 1000) throw new Error('the turn was never cancelled')
+        current.record(JudgeEvents.message(current.number, step, { message: { inputTokens: 900 * step, cacheReadTokens: HISTORY + 100 * (step - 1), outputTokens: 100 } }))
+        await new Promise(resolve => { setTimeout(resolve, 1) })
+      }
+      return 'cancelled'
+    }, undefined, firstLarge(2500))
+    await judge.decide(forkOf())
+    const verdict = await judge.decide(forkOf({ request_id: 'fork-2' }))
+    expect(verdict).toMatchObject({ decision: 'ask_owner', choice: null, reason: ForkBudgetVerdict.reason(2500) })
+    expect(threadOf(dsh).cancel).toHaveBeenCalledTimes(1)
+  })
+
   it('reads the budget again for every fork', async () => {
     const source = budgetOf(BUDGET)
     const { judge } = forkJudge(judgeThat(answer()), undefined, source)

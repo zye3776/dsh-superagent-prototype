@@ -189,8 +189,10 @@ export class ForkBudgetVerdict {
  * after an answer that cannot be used, and `AssessRefusal(503)` for every failure, so nothing is written: no budget, a judge that cannot be opened or
  * asked, no usable answer, or no answer within the time limit, which covers the opening and both questions together.
  * The answer's tokens are held to `budget.fork_tokens` by plain code (story 13.3): each question may use only what is left of the budget, the judge's turn
- * is cancelled once it runs past that, and the fork then goes to the owner (`ForkBudgetVerdict`), so the decision's `tokens` is at most the budget plus
- * one step. A repair question is not asked when nothing is left.
+ * is cancelled once it runs past that, and the fork then goes to the owner (`ForkBudgetVerdict`). A repair question is not asked when nothing is left.
+ * The budget counts only what the fork adds: each step re-sends the worker's judge thread, and what that thread held before the question (its earlier
+ * permission requests) is left out (`JudgeReply.budgeted`), so the fork costs the same in a thread of many requests as in a new one. The decision's `tokens`
+ * still records every token spent, so in an old thread it can be well over the budget; the budgeted count is at most the budget plus one step.
  */
 export class ModelForkJudge implements ForkJudge {
   /**
@@ -212,17 +214,23 @@ export class ModelForkJudge implements ForkJudge {
     const title = SessionTitle.fork(request.project, request.question)
     const reads: string[] = []
     const helperReads: string[] = []
+    // `tokens` is every token spent, for the decision; `counted` is what the budget holds, without the thread's earlier requests (`JudgeReply.budgeted`).
     let tokens = 0
+    let counted = 0
+    // What the thread held before the fork's first question; the repair question leaves out the same, so the first answer's own tokens count again.
+    let carried: number | undefined
     let text: string | (() => string) = () => question.text(judge.brief())
     for (let attempt = 1; ; attempt++) {
-      const left = budget - tokens
+      const left = budget - counted
       if (left <= 0) return ForkBudgetVerdict.of(request, budget, judge, reads, tokens, helperReads)
       // A fork has no gate tier, so its first question may use helpers and lookups; the repair question uses no helpers.
       const reply = await ModelJudge.asked(judge, text, signal,
-        attempt === 1 ? { arrived, tier: null, title, budgetTokens: left } : { arrived, tier: null, title, helpers: false, budgetTokens: left })
+        attempt === 1 ? { arrived, tier: null, title, budgetTokens: left } : { arrived, tier: null, title, helpers: false, budgetTokens: left, ...carried === undefined ? {} : { carried } })
       for (const path of reply.reads) if (!reads.includes(path)) reads.push(path)
       for (const path of reply.helperReads ?? []) if (!helperReads.includes(path)) helperReads.push(path)
       tokens += reply.tokens
+      counted += reply.budgeted ?? reply.tokens
+      carried ??= reply.carried
       if (reply.overBudget === true) return ForkBudgetVerdict.of(request, budget, judge, reads, tokens, helperReads)
       try { return ForkAnswer.parse(reply.text).verdict(request, judge, reads, tokens, helperReads) }
       catch (error) {

@@ -61,6 +61,13 @@ export interface JudgeReply {
   model?: { provider: string; model: string }
   /** Set when the answer ran past `ConsultOptions.budgetTokens` and plain code cancelled the judge's turn; `text` is then whatever the turn left. */
   overBudget?: boolean
+  /**
+   * With `ConsultOptions.budgetTokens`: the tokens held to the budget, which leave out what each step re-sent of the thread from before the question
+   * (`TokenTally.carriedBy`). `tokens` still counts every token.
+   */
+  budgeted?: number
+  /** With `ConsultOptions.budgetTokens`: the tokens of the thread left out of `budgeted` (`ConsultOptions.carried`, else what the thread held before the question). */
+  carried?: number
 }
 /** A judge as the one who asks it sees it: the brief, one question at a time, and whether it ever read a file. */
 export type AskedJudge = Pick<JudgeSession, 'brief' | 'consult' | 'readPath' | 'pathOf'>
@@ -85,9 +92,16 @@ export interface ConsultOptions {
   arrived?: number; helpers?: boolean; tier?: 1 | 2 | 3 | null; title?: string
   /**
    * The most tokens this answer may use (a fork answer's budget, story 13.3). Plain code counts them with `TokenTally` after every step the judge's
-   * Session records; once they run past it the judge's turn is cancelled and the reply says `overBudget`. Left out, nothing is counted while it runs.
+   * Session records, leaving out what each step re-sends of the thread from before the question; once they run past it the judge's turn is cancelled and
+   * the reply says `overBudget`. Left out, nothing is counted while it runs.
    */
   budgetTokens?: number
+  /**
+   * With `budgetTokens`: how much of the thread to leave out of the count, when the question follows up an earlier one of the same request (a fork's repair
+   * question gives its first question's `JudgeReply.carried`, so what that first answer added is counted again). Left out, it is what the thread held before
+   * this question.
+   */
+  carried?: number
 }
 /**
  * What a judge does to its own DSH Session around each question, so the owner's sidebar shows what the judge is doing and holds no finished thread:
@@ -400,13 +414,16 @@ export class JudgeSession {
     const question: Question = { origin: Math.min(started, options.arrived ?? started), helpersAllowed: options.helpers !== false, helpers: 0, lookups: 0, open: true,
       helperReads: [], closed: new AbortController(), gateTier: options.tier ?? null }
     this.question = question
-    const before = agent.session.snapshotEvents().length
+    const earlier = agent.session.snapshotEvents()
+    const before = earlier.length
     // With a budget, plain code counts the answer's tokens after every event the judge's Session records, and stops the turn once they run past it.
+    // Each step sends the whole thread again; what the thread held before this question is not counted again, so an old thread costs no more than a new one.
     const budget = options.budgetTokens
+    const carried = budget === undefined ? 0 : options.carried ?? TokenTally.carriedBy(earlier)
     let overBudget = false
     const unwatch = budget === undefined ? undefined : agent.ctx.on('session/event', (session, event) => {
       if (overBudget || session.id !== agent.session.id || !JudgeSession.STEP_EVENTS.includes(event.type)) return
-      if (TokenTally.of(agent.session.snapshotEvents().slice(before)) <= budget) return
+      if (TokenTally.of(agent.session.snapshotEvents().slice(before), carried) <= budget) return
       overBudget = true
       // DSH's own stop, as the executor stops a worker's turn (`executor/dsh.ts`); `stopActivity` is not used (see `shelve`). It runs after DSH has
       // finished publishing this event, as the executor defers its own stop, because a write to the Session while DSH publishes is refused.
@@ -438,7 +455,7 @@ export class JudgeSession {
     const config = agent.session.requestHeader?.()?.config
     const model = typeof config?.provider === 'string' && typeof config.model === 'string' ? { model: { provider: config.provider, model: config.model } } : {}
     return { text: last?.type === 'assistant/message' ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : '',
-      reads: [...reads], tokens: TokenTally.of(events),
+      reads: [...reads], tokens: TokenTally.of(events), ...budget === undefined ? {} : { budgeted: TokenTally.of(events, carried), carried },
       helperReads: question.helperReads.filter(path => !reads.includes(path)), ...model, ...overBudget ? { overBudget } : {} }
   }
 
